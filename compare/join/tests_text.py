@@ -20,6 +20,7 @@ priv fn at(x: f64, y: f64) -> Point2 {
 }
 
 // SplitMix64.
+@derive(Copy)
 priv struct TestRandom {
     state: u64
 }
@@ -247,6 +248,7 @@ test "lists of rings and areas that don't fit" {
     assert area_error(four.to_vec(), [4u64], [0u64, 1u64]) == wrong
     assert area_error(four.to_vec(), [4u64], [1u64, 1u64]) == wrong
     assert area_error(four.to_vec(), [2u64, 4u64], [1u64]) == wrong
+    assert area_error(four.to_vec(), [2u64, 4u64], [2u64]) == wrong
     assert area_error(four.to_vec(), [0u64, 4u64], [2u64]) == wrong
     assert area_error(six.to_vec(), [6u64, 3u64], [2u64]) == wrong
     assert area_error(six.to_vec(), [3u64, 6u64], [2u64, 1u64]) == wrong
@@ -563,6 +565,7 @@ fn lists_of_rings_and_areas_that_dont_fit() {
     assert_eq!(area_error(four, &[4], &[0, 1]), wrong);
     assert_eq!(area_error(four, &[4], &[1, 1]), wrong);
     assert_eq!(area_error(four, &[2, 4], &[1]), wrong);
+    assert_eq!(area_error(four, &[2, 4], &[2]), wrong);
     assert_eq!(area_error(four, &[0, 4], &[2]), wrong);
     assert_eq!(area_error(six, &[6, 3], &[2]), wrong);
     assert_eq!(area_error(six, &[3, 6], &[2, 1]), wrong);
@@ -674,5 +677,170 @@ fn a_large_map_answers_in_reasonable_time() {
     let areas = made_up_areas(77, 20_000, 400_000, 20);
     let points = made_up_points(78, 250_000, 400_000, &areas.points);
     assert_eq!(areas.index().locate(&points, 4).unwrap().len(), 250_000);
+}
+'''
+
+
+BLOOD_NEAR_HEAD = '''
+priv fn expect_near(
+    points: Vec<Point2>,
+    ring_ends: Vec<u64>,
+    area_ends: Vec<u64>,
+    reach: f64,
+    asked: Vec<Point2>,
+    wanted: Vec<Option<u64>>,
+)
+    needs { std.tasks.Tasks }
+    fails { IndexError }
+{
+    let index = AreaIndex.build(points, ring_ends, area_ends)?
+    assert index.locate_near(asked, reach, 1u64)? == wanted
+    assert index.locate_near(asked, reach, 3u64)? == wanted
+}
+
+priv fn expect_near_map(
+    areas: TestAreas,
+    reach: f64,
+    seed: u64,
+    asked: u64,
+    world: u64,
+    wanted_none: u64,
+    wanted_digest: u64,
+)
+    needs { std.tasks.Tasks }
+    fails { IndexError }
+{
+    let index = AreaIndex.build(areas.points, areas.ring_ends, areas.area_ends)?
+    let points = made_up_points(seed, asked, world, areas.points)
+    let one = index.locate_near(points, reach, 1u64)?
+    let none = 0u64
+    let digest = 0xCBF29CE484222325u64
+    for answer in one {
+        none += if answer is .None { 1u64 } else { 0u64 }
+        add_to_digest(mut digest, answer ?? u64.MAX)
+    }
+    assert one.len() == asked
+    assert none == wanted_none
+    assert digest == wanted_digest
+    assert index.locate_near(points, reach, 4u64)? == one
+}
+'''
+
+BLOOD_NEAR_TAIL = '''test "near is no help to points that aren't finite" {
+    let index = AreaIndex.build([at(-5.0, -5.0), at(5.0, -5.0), at(5.0, 5.0), at(-5.0, 5.0)], [4u64], [1u64])?
+    let nan = std.f64.NAN
+    let far = std.f64.INFINITY
+    provide { std.tasks.PoolTasks } {
+        let asked = [at(nan, 0.0), at(0.0, nan), at(far, 0.0), at(0.0, -far), at(6.0, 0.0)]
+        assert index.locate_near(asked, 1e100, 1u64)? == [.None, .None, .None, .None, .Some(0u64)]
+        assert index.locate(asked, 1u64)? == [.None, .None, .None, .None, .None]
+    }
+}
+
+test "near with a wrong reach or number of workers" {
+    let index = AreaIndex.build([at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0)], [3u64], [1u64])?
+    provide { std.tasks.PoolTasks } {
+        for (reach, workers, wanted) in [
+            (std.f64.NAN, 1u64, IndexError.InvalidReach),
+            (-1.0, 1u64, IndexError.InvalidReach),
+            (std.f64.INFINITY, 1u64, IndexError.InvalidReach),
+            (1.1e100, 1u64, IndexError.InvalidReach),
+            (-1.0, 0u64, IndexError.InvalidWorkers),
+            (1.0, 65u64, IndexError.InvalidWorkers),
+        ] {
+            let error: Option<IndexError> = .None
+            try {
+                let _ = index.locate_near([], reach, workers)?
+            } catch {
+                found => error = .Some(found),
+            }
+            assert error == .Some(wanted)
+        }
+    }
+}
+
+test "near with nothing around" {
+    let empty = AreaIndex.build([], [], [])?
+    provide { std.tasks.PoolTasks } {
+        assert empty.locate_near([at(0.0, 0.0)], 1e100, 2u64)? == [.None]
+        assert empty.locate_near([], 1.0, 2u64)?.is_empty()
+    }
+}
+
+test "near answers for a large map in reasonable time" {
+    let areas = made_up_areas(77u64, 20000u64, 400000u64, 20u64)
+    let index = AreaIndex.build(areas.points, areas.ring_ends, areas.area_ends)?
+    let points = made_up_points(78u64, 250000u64, 400000u64, areas.points)
+    provide { std.tasks.PoolTasks } {
+        assert index.locate_near(points, 50.0, 4u64)?.len() == 250000u64
+    }
+}
+'''
+
+RUST_NEAR_HEAD = '''
+fn expect_near(
+    points: &[Point2],
+    ring_ends: &[usize],
+    area_ends: &[usize],
+    reach: f64,
+    asked: &[Point2],
+    wanted: &[Option<usize>],
+) {
+    let index = AreaIndex::build(points, ring_ends, area_ends).unwrap();
+    assert_eq!(index.locate_near(asked, reach, 1).unwrap(), wanted);
+    assert_eq!(index.locate_near(asked, reach, 3).unwrap(), wanted);
+}
+
+fn expect_near_map(areas: &Areas, reach: f64, seed: u64, asked: u64, world: u64, wanted_none: usize, wanted_digest: u64) {
+    let index = areas.index();
+    let points = made_up_points(seed, asked, world, &areas.points);
+    let one = index.locate_near(&points, reach, 1).unwrap();
+    assert_eq!(one.len() as u64, asked);
+    assert_eq!(one.iter().filter(|answer| answer.is_none()).count(), wanted_none);
+    let mut digest = 0xCBF29CE484222325;
+    for answer in &one {
+        add_to_digest(&mut digest, answer.map_or(u64::MAX, |area| area as u64));
+    }
+    assert_eq!(digest, wanted_digest);
+    assert!(index.locate_near(&points, reach, 4).unwrap() == one);
+}
+'''
+
+RUST_NEAR_TAIL = '''#[test]
+fn near_is_no_help_to_points_that_arent_finite() {
+    let index = AreaIndex::build(&[at(-5.0, -5.0), at(5.0, -5.0), at(5.0, 5.0), at(-5.0, 5.0)], &[4], &[1]).unwrap();
+    let (nan, far) = (f64::NAN, f64::INFINITY);
+    let asked = [at(nan, 0.0), at(0.0, nan), at(far, 0.0), at(0.0, -far), at(6.0, 0.0)];
+    assert_eq!(index.locate_near(&asked, 1e100, 1).unwrap(), [None, None, None, None, Some(0)]);
+    assert_eq!(index.locate(&asked, 1).unwrap(), [None; 5]);
+}
+
+#[test]
+fn near_with_a_wrong_reach_or_number_of_workers() {
+    let index = AreaIndex::build(&[at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0)], &[3], &[1]).unwrap();
+    for (reach, workers, wanted) in [
+        (f64::NAN, 1, IndexError::InvalidReach),
+        (-1.0, 1, IndexError::InvalidReach),
+        (f64::INFINITY, 1, IndexError::InvalidReach),
+        (1.1e100, 1, IndexError::InvalidReach),
+        (-1.0, 0, IndexError::InvalidWorkers),
+        (1.0, 65, IndexError::InvalidWorkers),
+    ] {
+        assert_eq!(index.locate_near(&[], reach, workers).err(), Some(wanted));
+    }
+}
+
+#[test]
+fn near_with_nothing_around() {
+    let empty = AreaIndex::build(&[], &[], &[]).unwrap();
+    assert_eq!(empty.locate_near(&[at(0.0, 0.0)], 1e100, 2).unwrap(), [None]);
+    assert!(empty.locate_near(&[], 1.0, 2).unwrap().is_empty());
+}
+
+#[test]
+fn near_answers_for_a_large_map_in_reasonable_time() {
+    let areas = made_up_areas(77, 20_000, 400_000, 20);
+    let points = made_up_points(78, 250_000, 400_000, &areas.points);
+    assert_eq!(areas.index().locate_near(&points, 50.0, 4).unwrap().len(), 250_000);
 }
 '''

@@ -19,6 +19,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 BLOOD_TESTS = ROOT / "packages/marrow/index_acceptance_tests.blood"
 RUST_TESTS = HERE / "rust/tests/acceptance.rs"
+BLOOD_CHANGE_TESTS = HERE / "change/near_tests.blood"
+RUST_CHANGE_TESTS = HERE / "change/near.rs"
 
 MASK = 2**64 - 1
 NONE = MASK
@@ -140,6 +142,36 @@ def search(boxes, area):
     return [int(i) for i in np.nonzero(touch)[0]]
 
 
+def nearest(points, ring_ends, area_ends, queries, reach):
+    """What change/CHANGE.md asks for, looking at every edge for every point."""
+    held = locate(points, ring_ends, area_ends, queries)
+    q = np.array(queries, dtype=float).reshape(-1, 2)
+    left = np.array([a is None for a in held]) & np.isfinite(q).all(axis=1)
+    x, y = q[left, 0], q[left, 1]
+    best = np.full(len(x), np.inf)
+    who = np.full(len(x), -1)
+    ring = first = 0
+    for area, area_end in enumerate(area_ends):
+        while ring < area_end:
+            corners = points[first : ring_ends[ring]]
+            for a, b in zip(corners[-1:] + corners[:-1], corners):
+                a, b = sorted((a, b), key=lambda p: (p[1], p[0]))
+                dx, dy = b[0] - a[0], b[1] - a[1]
+                if dx == 0 and dy == 0:
+                    t = np.zeros(len(x))
+                else:
+                    t = np.clip(((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy), 0.0, 1.0)
+                ex, ey = x - (a[0] + t * dx), y - (a[1] + t * dy)
+                apart = ex * ex + ey * ey
+                closer = (apart <= reach * reach) & (apart < best)
+                best[closer] = apart[closer]
+                who[closer] = area
+            first = ring_ends[ring]
+            ring += 1
+    filled = iter(who)
+    return [(None if (w := int(next(filled))) < 0 else w) if out else a for a, out in zip(held, left)]
+
+
 def fnv(numbers):
     h = 0xCBF29CE484222325
     for n in numbers:
@@ -171,6 +203,21 @@ def answers():
     queries = made_up_points(seed + 100, asked, side * 800, areas[0])
     out["grid"] = (areas, queries, locate(*areas, queries))
     return out
+
+
+# (reach, asked) on the maps "many small areas" and "grid", with points up to 200 outside of it.
+NEAR = [(0.0, 20000), (3.0, 20000), (40.0, 20000), (1000.0, 2000)]
+
+
+@functools.cache
+def near_answers():
+    seed, count, world, size = 41, 60, 4000, 60
+    areas = made_up_areas(seed, count, world, size)
+    out = []
+    for reach, asked in NEAR:
+        queries = made_up_points(seed + 100, asked, world, areas[0])
+        out.append((areas, queries, reach, nearest(*areas, queries, reach)))
+    return (seed, count, world, size), out
 
 
 def box_answers():
@@ -293,7 +340,68 @@ def write_tests():
     BLOOD_TESTS.write_text("\n".join(blood))
     RUST_TESTS.parent.mkdir(parents=True, exist_ok=True)
     RUST_TESTS.write_text("\n".join(rust))
+    write_change_tests(t)
     print(f"wrote {sum(b.count('test ' + chr(34)) for b in blood)} Blood and {sum(r.count('#[test]') for r in rust)} Rust tests")
+
+
+NEAR_SQUARES = {
+    # name: (rings of each area, reach, queries)
+    "near a square with a hole": (
+        [[[(0, 0), (10, 0), (10, 10), (0, 10)], [(4, 4), (6, 4), (6, 6), (4, 6)]]],
+        2.0,
+        [(1, 1), (5, 5), (12, 5), (12.1, 5), (5, 12), (5, -2), (5, -2.1), (-2, 5), (11, 11), (11.5, 11.5), (10, 5), (3, 12), (-1, 0)],
+    ),
+    "near takes the nearest and then the lowest": (
+        [[[(0, 0), (1, 0), (1, 1), (0, 1)]], [[(4, 0), (5, 0), (5, 1), (4, 1)]], [[(4, 0), (5, 0), (5, 1), (4, 1)]], [[(0, 5), (1, 5), (1, 6), (0, 6)]]],
+        10.0,
+        [(2, 0.5), (2.5, 0.5), (2.6, 0.5), (3.9, 0.5), (0.5, 3), (0.5, 2.9), (0.5, 3.1), (5, 1), (30, 30)],
+    ),
+    "near counts level edges, points and lines": (
+        [[[(0, 0), (4, 0), (2, 0)]], [[(9, 9), (9, 9), (9, 9)]], [[(0, 20), (0, 24), (0, 22)]]],
+        1.0,
+        [(2, 0.5), (2, -1), (2, 1.01), (5, 0), (5.1, 0), (9, 9), (9.5, 9.5), (10, 10), (1, 23), (0, 25), (0, 22)],
+    ),
+    "near with no reach finds what lies on an edge": (
+        [[[(0, 0), (10, 0), (10, 10), (0, 10)]]],
+        0.0,
+        [(10, 5), (5, 10), (10, 10), (10.001, 5), (5, 5)],
+    ),
+    "near with a great reach": (
+        [[[(0, 0), (10, 0), (10, 10), (0, 10)]], [[(20, 0), (30, 0), (30, 10), (20, 10)]]],
+        1e100,
+        [(1e50, 0), (-1e50, 5), (16, 5), (14, 5), (15, 5)],
+    ),
+}
+
+
+def write_change_tests(t):
+    blood, rust = [t.BLOOD_HEAD + t.BLOOD_NEAR_HEAD], [t.RUST_HEAD + t.RUST_NEAR_HEAD]
+    for name, (areas, reach, queries) in NEAR_SQUARES.items():
+        points, ring_ends, area_ends = flat(areas)
+        want = nearest(points, ring_ends, area_ends, queries, reach)
+        blood.append(
+            f'test "{name}" {{\n    provide {{ std.tasks.PoolTasks }} {{\n        expect_near({pts(points, "blood")}, {ints(ring_ends, "blood")}, {ints(area_ends, "blood")},\n'
+            f'            {number(reach, "blood")}, {pts(queries, "blood")},\n            {options(want, "blood")})?\n    }}\n}}\n'
+        )
+        rust.append(
+            f'#[test]\nfn {slug(name)}() {{\n    expect_near(&{pts(points, "rust")}, &{ints(ring_ends, "rust")}, &{ints(area_ends, "rust")},\n'
+            f'        {number(reach, "rust")}, &{pts(queries, "rust")},\n        &{options(want, "rust")});\n}}\n'
+        )
+    (seed, count, world, size), found = near_answers()
+    for i, (_, queries, reach, answer) in enumerate(found):
+        digest, none = fnv([NONE if a is None else a for a in answer]), sum(a is None for a in answer)
+        name = f"near on a made up map, reach {reach:g}"
+        u = [f"{n}u64" for n in (seed, count, world, size, seed + 100, len(queries), world, none)]
+        blood.append(
+            f'test "{name}" {{\n    provide {{ std.tasks.PoolTasks }} {{\n        expect_near_map(made_up_areas({", ".join(u[:4])}), {reach}, {", ".join(u[4:])}, {digest:#x}u64)?\n    }}\n}}\n'
+        )
+        rust.append(
+            f"#[test]\nfn {slug(name)}() {{\n    expect_near_map(&made_up_areas({seed}, {count}, {world}, {size}), {reach}, {seed + 100}, {len(queries)}, {world}, {none}, {digest:#x});\n}}\n"
+        )
+    blood.append(t.BLOOD_NEAR_TAIL)
+    rust.append(t.RUST_NEAR_TAIL)
+    BLOOD_CHANGE_TESTS.write_text("\n".join(blood))
+    RUST_CHANGE_TESTS.write_text("\n".join(rust))
 
 
 def check():
@@ -333,6 +441,34 @@ def check():
             whole = shapely.union_all(shapes).buffer(-1e-6)
             inside = shapely.contains(whole, spots)
             assert (ours[inside] < len(shapes)).all()
+    check_near(shapely)
+
+
+def check_near(shapely):
+    _, found = near_answers()
+    for (points, ring_ends, area_ends), queries, reach, answer in found:
+        lines, first, ring = [], 0, 0
+        for end in area_ends:
+            rings = []
+            while ring < end:
+                corners = points[first : ring_ends[ring]]
+                rings.append(shapely.LinearRing(corners))
+                first, ring = ring_ends[ring], ring + 1
+            lines.append(shapely.MultiLineString(rings))
+        spots = shapely.points(np.array(queries))
+        held = locate(points, ring_ends, area_ends, queries)
+        apart = np.array([shapely.distance(line, spots) for line in lines])
+        checked = 0
+        for i, (a, h) in enumerate(zip(answer, held)):
+            if h is not None:
+                assert a == h
+                continue
+            order = np.sort(apart[:, i])
+            if order[1] - order[0] < 1e-9 or abs(order[0] - reach) < 1e-9 or order[0] < 1e-9:
+                continue
+            assert a == (int(apart[:, i].argmin()) if order[0] <= reach else None)
+            checked += 1
+        print(f"  and on the nearest area of {checked} points outside, within {reach:g}")
 
 
 if __name__ == "__main__":

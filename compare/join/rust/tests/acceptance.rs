@@ -274,6 +274,7 @@ fn lists_of_rings_and_areas_that_dont_fit() {
     assert_eq!(area_error(four, &[4], &[0, 1]), wrong);
     assert_eq!(area_error(four, &[4], &[1, 1]), wrong);
     assert_eq!(area_error(four, &[2, 4], &[1]), wrong);
+    assert_eq!(area_error(four, &[2, 4], &[2]), wrong);
     assert_eq!(area_error(four, &[0, 4], &[2]), wrong);
     assert_eq!(area_error(six, &[6, 3], &[2]), wrong);
     assert_eq!(area_error(six, &[3, 6], &[2, 1]), wrong);

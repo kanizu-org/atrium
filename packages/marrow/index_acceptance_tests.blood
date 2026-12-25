@@ -7,6 +7,7 @@ priv fn at(x: f64, y: f64) -> Point2 {
 }
 
 // SplitMix64.
+@derive(Copy)
 priv struct TestRandom {
     state: u64
 }
@@ -323,6 +324,7 @@ test "lists of rings and areas that don't fit" {
     assert area_error(four.to_vec(), [4u64], [0u64, 1u64]) == wrong
     assert area_error(four.to_vec(), [4u64], [1u64, 1u64]) == wrong
     assert area_error(four.to_vec(), [2u64, 4u64], [1u64]) == wrong
+    assert area_error(four.to_vec(), [2u64, 4u64], [2u64]) == wrong
     assert area_error(four.to_vec(), [0u64, 4u64], [2u64]) == wrong
     assert area_error(six.to_vec(), [6u64, 3u64], [2u64]) == wrong
     assert area_error(six.to_vec(), [3u64, 6u64], [2u64, 1u64]) == wrong

@@ -134,14 +134,14 @@ priv fn sort_by_middle(mut ids: [u64], boxes: [Box2], middle: |Box2| -> f64) {
         // All in one spot, or as good as.
         return
     }
-    for i in 0u64..ids.len() {
-        let place = ((middle(boxes[ids[i]]) - low) * scale).to_u64()
-        ids[i] = ids[i] | (smaller(place, places) << id_bits)
+    for id in mut ids {
+        let place = ((middle(boxes[id]) - low) * scale).to_u64()
+        id = id | (smaller(place, places) << id_bits)
     }
     ids.sort_u64()
     let id_mask = (1u64 << id_bits) - 1u64
-    for i in 0u64..ids.len() {
-        ids[i] = ids[i] & id_mask
+    for id in mut ids {
+        id = id & id_mask
     }
 }
 
