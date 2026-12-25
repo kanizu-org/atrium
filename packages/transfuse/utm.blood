@@ -1,0 +1,195 @@
+namespace transfuse
+
+const UTM_MIN_ZONE: u8 = 1u8
+const UTM_MAX_ZONE: u8 = 60u8
+const UTM_SCALE_FACTOR: f64 = 0.9996
+const UTM_FALSE_EASTING_M: f64 = 500000.0
+const UTM_SOUTH_FALSE_NORTHING_M: f64 = 10000000.0
+const UTM_WGS84_NORTH_BASE: u32 = 32600u32
+const UTM_WGS84_SOUTH_BASE: u32 = 32700u32
+
+/// Hemisphere selector for Universal Transverse Mercator (UTM) zones.
+@derive(Copy, Eq, Show)
+pub enum Hemisphere {
+    /// Northern hemisphere (`false_northing_m = 0.0`).
+    North
+    /// Southern hemisphere (`false_northing_m = 10,000,000.0`).
+    South
+}
+
+/// Errors returned by UTM zone construction and coordinate conversions.
+@derive(Copy, Eq, Show)
+pub enum UtmError {
+    /// UTM zone number is outside `1..=60`.
+    InvalidZone { zone: u8 }
+    /// EPSG code is outside WGS 84 UTM North (`32601..=32660`) and South (`32701..=32760`).
+    InvalidEpsg { epsg: u32 }
+    /// Ellipsoid parameters are invalid.
+    InvalidEllipsoid
+    /// An input coordinate contains `NaN` or infinity.
+    NonFiniteInput
+    /// Latitude is outside `[-90.0, 90.0]` or longitude is outside `[-180.0, 180.0]`.
+    InvalidGeographicCoord
+    /// Point lies outside the supported transverse Mercator series domain.
+    OutOfRange
+    /// Output buffer length does not match input slice length in a batch conversion.
+    BufferLengthMismatch { input_len: u64, output_len: u64 }
+}
+
+/// A validated Universal Transverse Mercator (UTM) grid (zones 1–60, North or South)
+/// on a caller-selected reference ellipsoid, built over `TransverseMercator`.
+///
+/// The caller always chooses the zone, hemisphere, and ellipsoid; no default place or datum
+/// is assumed, and conversions never shift between datums.
+pub struct UtmZone {
+    priv zone: u8
+    priv hemisphere: Hemisphere
+    priv tm: TransverseMercator
+}
+
+/// Constructs a checked UTM grid for `zone` (`1..=60`), `hemisphere`, and `ellipsoid`.
+///
+/// Central meridian is `-183 + 6 * zone` degrees, origin latitude is `0°`,
+/// scale factor is `0.9996`, false easting is `500,000 m`, and false northing is
+/// `0 m` (North) or `10,000,000 m` (South).
+pub fn UtmZone.new(
+    zone: u8,
+    hemisphere: Hemisphere,
+    ellipsoid: Ellipsoid,
+) -> UtmZone fails { UtmError } {
+    if zone < UTM_MIN_ZONE || zone > UTM_MAX_ZONE {
+        fail UtmError.InvalidZone { zone }
+    }
+    let central_meridian_deg = -183.0 + 6.0 * zone.to_f64()
+    let false_northing_m = match hemisphere {
+        Hemisphere.North => 0.0,
+        Hemisphere.South => UTM_SOUTH_FALSE_NORTHING_M,
+    }
+    let tm = try {
+        TransverseMercator.new(TransverseMercatorParams {
+            ellipsoid,
+            origin_lat_deg: 0.0,
+            origin_lon_deg: central_meridian_deg,
+            scale_factor: UTM_SCALE_FACTOR,
+            false_easting_m: UTM_FALSE_EASTING_M,
+            false_northing_m,
+        })?
+    } catch {
+        e => fail map_utm_err(e)
+    }
+    UtmZone { zone, hemisphere, tm }
+}
+
+/// Constructs a WGS 84 UTM grid from an EPSG code (`32601..=32660` for North, `32701..=32760` for South).
+pub fn UtmZone.from_wgs84_epsg(epsg: u32) -> UtmZone fails { UtmError } {
+    if epsg >= 32601u32 && epsg <= 32660u32 {
+        let zone = (epsg - UTM_WGS84_NORTH_BASE).to_u8()
+        UtmZone.new(zone, Hemisphere.North, Ellipsoid.wgs84())?
+    } else if epsg >= 32701u32 && epsg <= 32760u32 {
+        let zone = (epsg - UTM_WGS84_SOUTH_BASE).to_u8()
+        UtmZone.new(zone, Hemisphere.South, Ellipsoid.wgs84())?
+    } else {
+        fail UtmError.InvalidEpsg { epsg }
+    }
+}
+
+/// Returns the UTM zone number (`1..=60`).
+pub fn UtmZone.number(u: UtmZone) -> u8 {
+    u.zone
+}
+
+/// Returns the UTM hemisphere (`North` or `South`).
+pub fn UtmZone.hemisphere(u: UtmZone) -> Hemisphere {
+    u.hemisphere
+}
+
+/// Returns the reference ellipsoid used by this UTM grid.
+pub fn UtmZone.ellipsoid(u: UtmZone) -> Ellipsoid {
+    u.tm.ellipsoid()
+}
+
+/// Returns the zone's central meridian in decimal degrees (`-177°` to `+177°`).
+pub fn UtmZone.central_meridian_deg(u: UtmZone) -> f64 {
+    u.tm.origin().lon_deg
+}
+
+/// Returns a copy of the underlying precomputed `TransverseMercator` projection.
+pub fn UtmZone.projection(u: UtmZone) -> TransverseMercator {
+    u.tm.clone()
+}
+
+/// Returns the WGS 84 EPSG code (`32601..=32660` or `32701..=32760`) if this UTM grid uses
+/// the WGS 84 ellipsoid, or `.None` for other ellipsoids.
+pub fn UtmZone.wgs84_epsg(u: UtmZone) -> Option<u32> {
+    let wgs = Ellipsoid.wgs84()
+    let e = u.tm.ellipsoid()
+    if e.semi_major_m() == wgs.semi_major_m() && e.inv_flattening() == wgs.inv_flattening() {
+        let base = match u.hemisphere {
+            Hemisphere.North => UTM_WGS84_NORTH_BASE,
+            Hemisphere.South => UTM_WGS84_SOUTH_BASE,
+        }
+        .Some(base + u.zone.to_u32())
+    } else {
+        .None
+    }
+}
+
+/// Converts geographic coordinates (decimal degrees, caller's datum) to UTM coordinates
+/// in metres (`x = easting`, `y = northing`). `height_m` passes through into `z`.
+pub fn UtmZone.forward(u: UtmZone, coord: GeoCoord) -> ProjectedCoord fails { UtmError } {
+    try { u.tm.forward(coord)? } catch { e => fail map_utm_err(e) }
+}
+
+/// Converts UTM coordinates in metres (`x = easting`, `y = northing`) back to geographic
+/// coordinates in decimal degrees on the same ellipsoid/datum. `z` passes through into `height_m`.
+pub fn UtmZone.inverse(u: UtmZone, coord: ProjectedCoord) -> GeoCoord fails { UtmError } {
+    try { u.tm.inverse(coord)? } catch { e => fail map_utm_err(e) }
+}
+
+/// Returns the meridian convergence in decimal degrees at `coord`.
+///
+/// Sign convention (matching PROJ's `meridian_convergence`): positive east of the
+/// central meridian in the northern hemisphere, and opposite in sign south of the equator.
+pub fn UtmZone.convergence_deg(u: UtmZone, coord: GeoCoord) -> f64 fails { UtmError } {
+    try { u.tm.convergence_deg(coord)? } catch { e => fail map_utm_err(e) }
+}
+
+/// Returns the point grid scale factor `k` at `coord` (`0.9996` along the central meridian).
+pub fn UtmZone.grid_scale(u: UtmZone, coord: GeoCoord) -> f64 fails { UtmError } {
+    try { u.tm.grid_scale(coord)? } catch { e => fail map_utm_err(e) }
+}
+
+/// Computes both meridian convergence (degrees) and point grid scale factor `k` in one pass.
+pub fn UtmZone.factors(u: UtmZone, coord: GeoCoord) -> GridFactors fails { UtmError } {
+    try { u.tm.factors(coord)? } catch { e => fail map_utm_err(e) }
+}
+
+/// Converts a slice of geographic coordinates to UTM metres into `output` without allocating.
+pub fn UtmZone.forward_batch(
+    u: UtmZone,
+    input: [GeoCoord],
+    mut output: [ProjectedCoord],
+) -> () fails { UtmError } {
+    try { u.tm.forward_batch(input, mut output)? } catch { e => fail map_utm_err(e) }
+}
+
+/// Converts a slice of UTM coordinates in metres to geographic degrees into `output` without allocating.
+pub fn UtmZone.inverse_batch(
+    u: UtmZone,
+    input: [ProjectedCoord],
+    mut output: [GeoCoord],
+) -> () fails { UtmError } {
+    try { u.tm.inverse_batch(input, mut output)? } catch { e => fail map_utm_err(e) }
+}
+
+priv fn map_utm_err(e: TmercError) -> UtmError {
+    match e {
+        TmercError.InvalidEllipsoid | TmercError.InvalidScale => UtmError.InvalidEllipsoid,
+        TmercError.NonFiniteInput => UtmError.NonFiniteInput,
+        TmercError.InvalidGeographicCoord => UtmError.InvalidGeographicCoord,
+        TmercError.OutOfRange => UtmError.OutOfRange,
+        TmercError.BufferLengthMismatch { input_len, output_len } => {
+            UtmError.BufferLengthMismatch { input_len, output_len }
+        }
+    }
+}

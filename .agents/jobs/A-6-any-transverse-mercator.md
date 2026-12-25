@@ -1,9 +1,9 @@
 ---
 id: A-6
 title: transfuse converts any transverse Mercator grid, with Japan's zones as a preset
-status: open
+status: done
 waits_on:
-agent:
+agent: Antigravity, 2026-12-25T13:46:01Z
 ---
 
 # A-6: Convert to any transverse Mercator grid
