@@ -1,9 +1,9 @@
 ---
 id: A-9
 title: plasma reads and writes WKB geometry, scored against Rust and Kanizu
-status: waiting
+status: claimed
 waits_on: A-8
-agent:
+agent: Antigravity, 2026-12-25T14:31:02Z
 ---
 
 # A-9: Read and write WKB
