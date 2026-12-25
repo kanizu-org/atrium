@@ -1,0 +1,16 @@
+{
+  "blood": {
+    "package": "packages/marrow",
+    "source": "label.blood",
+    "tests": "label_tests.blood",
+    "acceptance": "packages/marrow/label_acceptance_tests.blood",
+    "change_acceptance": "compare/label/change/enough_tests.blood"
+  },
+  "rust": {
+    "package": "compare/label/rust",
+    "source": "src/lib.rs",
+    "tests": "tests/label.rs",
+    "acceptance": "compare/label/rust/tests/acceptance.rs",
+    "change_acceptance": "compare/label/change/enough.rs"
+  }
+}

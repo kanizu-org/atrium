@@ -1,0 +1,88 @@
+namespace marrow
+
+const LABEL_TWO_PI: f64 = 2.0 * std.f64.PI
+
+@derive(Copy)
+priv struct LabelRandom {
+    state: u64
+}
+
+// SplitMix64, as a number from 0 up to 1.
+@overflow(wrap)
+priv fn LabelRandom.next(mut r: LabelRandom) -> f64 {
+    r.state = r.state + 0x9e3779b97f4a7c15u64
+    let z = r.state
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    ((z ^ (z >> 31u64)) >> 11u64).to_f64() / 9007199254740992.0
+}
+
+// Appends a ring around `(cx, cy)` whose distance from there wanders between `low` and `high`.
+priv fn push_blob(mut points: Vec<Point2>, mut r: LabelRandom, cx: f64, cy: f64, low: f64, high: f64, count: u64) {
+    for i in 0u64..count {
+        let angle = LABEL_TWO_PI * i.to_f64() / count.to_f64()
+        let radius = low + (high - low) * r.next()
+        points.push(Point2 { x: cx + radius * angle.cos(), y: cy + radius * angle.sin() })
+    }
+}
+
+test "label point beats every sampled point, less the gap" (seed: u64) {
+    let r = LabelRandom { state: seed }
+    for _ in 0u64..10u64 {
+        let points: Vec<Point2> = []
+        push_blob(mut points, mut r, 1000.0, -500.0, 20.0, 60.0, 40u64)
+        push_blob(mut points, mut r, 1000.0, -500.0, 2.0, 15.0, 9u64)
+        let ends: Vec<u64> = [40u64, 49u64]
+        let got = label_point(points.view_of(), ends.view_of(), tolerance: 0.01)?
+        assert got.gap >= 0.0 && got.gap <= 0.01
+        assert signed_distance(points.view_of(), ends.view_of(), got.point.x, got.point.y) == got.distance
+        for _ in 0u64..200u64 {
+            let x = 940.0 + 120.0 * r.next()
+            let y = -560.0 + 120.0 * r.next()
+            assert signed_distance(points.view_of(), ends.view_of(), x, y) <= got.distance + got.gap + 1.0e-9
+        }
+    }
+}
+
+test "label point follows a drawing moved to map coordinates and into feet" (seed: u64) {
+    let r = LabelRandom { state: seed ^ 0x5eedu64 }
+    let points: Vec<Point2> = []
+    push_blob(mut points, mut r, 0.0, 0.0, 5.0, 30.0, 25u64)
+    let here = label_point(points.view_of(), [25u64], tolerance: 0.001)?
+
+    let moved: Vec<Point2> = [Point2 { x: p.x + 334000.0, y: p.y + 6250000.0 } for p in points]
+    let there = label_point(moved.view_of(), [25u64], tolerance: 0.001)?
+    assert (there.distance - here.distance).abs() <= 0.001 + 1.0e-6
+
+    let feet = 3937.0 / 1200.0
+    let scaled: Vec<Point2> = [Point2 { x: p.x * feet, y: p.y * feet } for p in points]
+    let in_feet = label_point(scaled.view_of(), [25u64], tolerance: 0.001 * feet)?
+    assert (in_feet.distance / feet - here.distance).abs() <= 0.001 + 1.0e-9
+}
+
+test "label point keeps to max_cells" {
+    let strip: Vec<Point2> = [
+        Point2 { x: 0.0, y: 0.0 },
+        Point2 { x: 900.0, y: 0.0 },
+        Point2 { x: 900.0, y: 1.0 },
+        Point2 { x: 0.0, y: 1.0 },
+    ]
+    let short = label_point(strip.view_of(), [4u64], tolerance: 0.000001, max_cells: 100u64)?
+    let long = label_point(strip.view_of(), [4u64], tolerance: 0.000001, max_cells: 20000u64)?
+    assert short.distance == 0.5 && long.distance == 0.5
+    assert long.gap < short.gap && long.gap > 0.000001
+}
+
+/// Label point of a 200-vertex outline with a hole, at a tolerance of 1 in 10,000.
+pub fn bench_label_point(mut b: std.perf.Bencher) -> u64 {
+    let r = LabelRandom { state: 1u64 }
+    let points: Vec<Point2> = []
+    push_blob(mut points, mut r, 0.0, 0.0, 60.0, 100.0, 200u64)
+    push_blob(mut points, mut r, 0.0, 0.0, 10.0, 20.0, 20u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let got = label_point(points.view_of(), [200u64, 220u64], tolerance: 0.01) ?? LabelPoint { point: Point2 { x: 0.0, y: 0.0 }, distance: 0.0, gap: 0.0 }
+        acc = acc.wrapping_add(got.distance.to_u64())
+    }
+    acc
+}

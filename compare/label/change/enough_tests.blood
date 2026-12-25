@@ -1,0 +1,62 @@
+namespace marrow
+
+// Acceptance tests for CHANGE.md. `best` is the exact largest distance of each shape.
+priv fn enough_l_shape() -> Vec<Point2> {
+    let xy: Vec<(f64, f64)> = [(0.0, 0.0), (10.0, 0.0), (10.0, 4.0), (4.0, 4.0), (4.0, 10.0), (0.0, 10.0)]
+    [Point2 { x: p.0, y: p.1 } for p in xy]
+}
+
+priv fn enough_holds(points: [Point2], ends: [u64], enough: f64, best: f64) -> bool {
+    let got = label_point(points, ends, LabelOptions { tolerance: 0.0001, max_cells: 100000u64, enough })
+        ?? LabelPoint { point: Point2 { x: 0.0, y: 0.0 }, distance: -1.0, gap: 0.0 }
+    got.distance >= enough && got.distance <= best + 1.0e-9 && got.gap.is_finite()
+        && got.gap >= 0.0 && got.distance + got.gap >= best - 1.0e-9
+}
+
+test "enough: stops early with a true gap" {
+    let l = enough_l_shape()
+    for enough in [0.1f64, 0.5, 1.0, 1.5, 1.9, 2.0, 2.1, 2.2, 2.3, 2.34] {
+        assert enough_holds(l.view_of(), [6u64], enough, 2.3431457505076194)
+    }
+}
+
+test "enough: really stops early" {
+    let l = enough_l_shape()
+    let got = label_point(l.view_of(), [6u64], LabelOptions { tolerance: 0.0001, max_cells: 100000u64, enough: 1.0 })?
+    assert got.gap > 0.0001
+    assert got.distance < 2.343
+}
+
+test "enough: starting point with a hole" {
+    let xy: Vec<(f64, f64)> = [(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0), (1.0, 2.0), (7.0, 2.0), (7.0, 8.0), (1.0, 8.0)]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    for enough in [0.5f64, 2.0, 3.0, 4.0, 4.9] {
+        assert enough_holds(points.view_of(), [4u64, 8u64], enough, 5.0)
+    }
+}
+
+test "enough: too high to reach changes nothing" {
+    let l = enough_l_shape()
+    let off = label_point(l.view_of(), [6u64], LabelOptions { tolerance: 0.001, max_cells: 100000u64, enough: std.f64.INFINITY })?
+    let high = label_point(l.view_of(), [6u64], LabelOptions { tolerance: 0.001, max_cells: 100000u64, enough: 50.0 })?
+    assert off.distance == high.distance && off.gap == high.gap && off.point == high.point
+    assert off.gap <= 0.001 && off.distance >= 2.342
+}
+
+test "enough: left out means off" {
+    let l = enough_l_shape()
+    let got = label_point(l.view_of(), [6u64], LabelOptions { tolerance: 0.001, max_cells: 100000u64 })?
+    assert got.gap <= 0.001 && got.distance >= 2.342
+}
+
+test "enough: bad values" {
+    let l = enough_l_shape()
+    for enough in [0.0f64, -1.0, std.f64.NAN, -std.f64.INFINITY] {
+        let got = try label_point(l.view_of(), [6u64], LabelOptions { tolerance: 0.001, max_cells: 100000u64, enough })
+        let refused = match got {
+            .Ok(_) => false,
+            .Err(e) => e == .InvalidOptions,
+        }
+        assert refused
+    }
+}

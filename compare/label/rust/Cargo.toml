@@ -1,0 +1,15 @@
+[package]
+name = "marrow-label"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "marrow_label"
+
+# Blood keeps overflow checks in release builds, so this does too.
+[profile.release]
+opt-level = 3
+overflow-checks = true
+
+[workspace]

@@ -1,0 +1,264 @@
+namespace marrow
+
+const SQRT_2: f64 = 1.414213562373095
+
+// Squares of coordinates up to this size still fit in an f64.
+const MAX_COORDINATE: f64 = 1.0e150
+
+// Long, thin outlines start from at most this many cells along their longer side.
+const MAX_START_CELLS: f64 = 64.0
+
+const MIN_CELL_LIMIT: u64 = 100u64
+
+/// Why a polygon has no label point.
+@derive(Copy, Eq, Show)
+pub enum LabelError {
+    /// `tolerance` is not a finite number above zero, or `max_cells` is below 100.
+    InvalidOptions
+    /// No rings, ring ends that do not rise to the number of points, or a ring with
+    /// fewer than 3 vertices.
+    BadRings
+    /// A coordinate is NaN, infinite, or beyond ±1e150.
+    InvalidCoordinate
+    /// The search finished without finding a point clear of the edges.
+    NoInterior
+    /// The search reached `max_cells` without finding a point clear of the edges.
+    SearchLimit
+}
+
+/// How far to search for a label point.
+@derive(Copy)
+pub struct LabelOptions {
+    /// How close to the best possible distance the answer must be, in the unit of the points.
+    pub tolerance: f64
+    /// The most cells to examine.
+    pub max_cells: u64 = 100000
+}
+
+/// The inside point of a polygon that is farthest from its edges.
+@repr(C) @derive(Copy)
+pub struct LabelPoint {
+    pub point: Point2
+    /// Distance from `point` to the nearest edge, in the unit of the points. Above zero.
+    pub distance: f64
+    /// No inside point is farther from the edges than `distance + gap`. At most the
+    /// tolerance, unless the search stopped at `max_cells`.
+    pub gap: f64
+}
+
+// A square with its centre at `(x, y)`, `half` its side, and the centre's signed distance.
+@derive(Copy)
+priv struct Cell {
+    x: f64
+    y: f64
+    half: f64
+    distance: f64
+    // No point in the square can be farther from the edges than this.
+    potential: f64
+}
+
+impl Ord for Cell {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        Ord.cmp(a.potential, b.potential)
+    }
+
+    fn unordered(v: Self) -> bool {
+        Ord.unordered(v.potential)
+    }
+}
+
+/// Finds the inside point farthest from any edge of a polygon with holes: where a label,
+/// a room tag or a pin fits best.
+///
+/// `points` holds the vertices of all rings, one ring after another, in any plane unit.
+/// `ring_ends` holds, for each ring, the index just past its last vertex. The first ring
+/// is the outside and the others are holes. A ring may run either way round, and may or
+/// may not repeat its first vertex at the end. Inside follows the even-odd rule.
+pub fn label_point(
+    points: [Point2],
+    ring_ends: [u64],
+    options: LabelOptions,
+) -> LabelPoint fails { LabelError } {
+    if !options.tolerance.is_finite() || options.tolerance <= 0.0 || options.max_cells < MIN_CELL_LIMIT {
+        fail .InvalidOptions
+    }
+    check_rings(points, ring_ends)?
+
+    let outer = points[0u64..ring_ends[0u64]]
+    let (min, max) = bounds(outer)
+    let width = max.x - min.x
+    let height = max.y - min.y
+    let longer = width.max(height)
+    let shorter = width.min(height)
+    if longer <= 0.0 {
+        fail .NoInterior
+    }
+    let mid_x = min.x + width * 0.5
+    let mid_y = min.y + height * 0.5
+
+    let best = make_cell(points, ring_ends, mid_x, mid_y, 0.0)
+    let examined: u64 = 1u64
+    if centroid(outer) is .Some(c) {
+        let cell = make_cell(points, ring_ends, c.x, c.y, 0.0)
+        examined = examined + 1u64
+        if cell.distance > best.distance {
+            best = cell
+        }
+    }
+
+    // One row of squares along the longer side covers the whole bounding box.
+    let count = if shorter > 0.0 { (longer / shorter).ceil().min(MAX_START_CELLS) } else { MAX_START_CELLS }
+    let half = longer / count * 0.5
+    let open = std.BinaryHeap.new<Cell>()
+    for i in 0u64..count.to_u64() {
+        let along = half * (2.0 * i.to_f64() + 1.0)
+        let cell = if width >= height {
+            make_cell(points, ring_ends, min.x + along, mid_y, half)
+        } else {
+            make_cell(points, ring_ends, mid_x, min.y + along, half)
+        }
+        examined = examined + 1u64
+        if cell.distance > best.distance {
+            best = cell
+        }
+        open.push(cell)
+    }
+
+    // Highest potential among the squares that are never split.
+    let left_out = -std.f64.INFINITY
+    let stopped = false
+    while open.pop() is .Some(cell) {
+        if cell.potential <= best.distance + options.tolerance {
+            left_out = left_out.max(cell.potential)
+            break
+        }
+        if examined + 4u64 > options.max_cells {
+            left_out = left_out.max(cell.potential)
+            stopped = true
+            break
+        }
+        let h = cell.half * 0.5
+        for (dx, dy) in [(-h, -h), (h, -h), (-h, h), (h, h)] {
+            let child = make_cell(points, ring_ends, cell.x + dx, cell.y + dy, h)
+            examined = examined + 1u64
+            if child.distance > best.distance {
+                best = child
+            }
+            if child.potential > best.distance + options.tolerance {
+                open.push(child)
+            } else {
+                left_out = left_out.max(child.potential)
+            }
+        }
+    }
+
+    if best.distance <= 0.0 {
+        if stopped {
+            fail .SearchLimit
+        }
+        fail .NoInterior
+    }
+    LabelPoint {
+        point: Point2 { x: best.x, y: best.y },
+        distance: best.distance,
+        gap: (left_out - best.distance).max(0.0),
+    }
+}
+
+priv fn check_rings(points: [Point2], ring_ends: [u64]) -> () fails { LabelError } {
+    let start: u64 = 0u64
+    for end in ring_ends {
+        if end <= start || end > points.len() {
+            fail .BadRings
+        }
+        let count = end - start
+        if points[start] == points[end - 1u64] {
+            count = count - 1u64
+        }
+        if count < 3u64 {
+            fail .BadRings
+        }
+        start = end
+    }
+    if ring_ends.len() == 0u64 || start != points.len() {
+        fail .BadRings
+    }
+    for p in points {
+        // Written so that NaN fails it too.
+        if !(p.x.abs() <= MAX_COORDINATE && p.y.abs() <= MAX_COORDINATE) {
+            fail .InvalidCoordinate
+        }
+    }
+}
+
+priv fn bounds(ring: [Point2]) -> (Point2, Point2) {
+    let min = ring[0u64]
+    let max = ring[0u64]
+    for p in ring {
+        min.x = min.x.min(p.x)
+        min.y = min.y.min(p.y)
+        max.x = max.x.max(p.x)
+        max.y = max.y.max(p.y)
+    }
+    (min, max)
+}
+
+// Centre of area of a ring, or `.None` when its area is zero.
+priv fn centroid(ring: [Point2]) -> Option<Point2> {
+    // Offsets from the first vertex keep their precision at map coordinates in the millions.
+    let origin = ring[0u64]
+    let area = 0.0
+    let sum_x = 0.0
+    let sum_y = 0.0
+    let a = ring[ring.len() - 1u64]
+    for b in ring {
+        let ax = a.x - origin.x
+        let ay = a.y - origin.y
+        let bx = b.x - origin.x
+        let by = b.y - origin.y
+        let cross = ax * by - bx * ay
+        area = area + cross
+        sum_x = sum_x + (ax + bx) * cross
+        sum_y = sum_y + (ay + by) * cross
+        a = b
+    }
+    let x = origin.x + sum_x / (3.0 * area)
+    let y = origin.y + sum_y / (3.0 * area)
+    if area == 0.0 || !x.is_finite() || !y.is_finite() {
+        return .None
+    }
+    .Some(Point2 { x, y })
+}
+
+priv fn make_cell(points: [Point2], ring_ends: [u64], x: f64, y: f64, half: f64) -> Cell {
+    let distance = signed_distance(points, ring_ends, x, y)
+    Cell { x, y, half, distance, potential: distance + half * SQRT_2 }
+}
+
+// Distance to the nearest edge of any ring: positive inside, negative outside.
+priv fn signed_distance(points: [Point2], ring_ends: [u64], x: f64, y: f64) -> f64 {
+    let nearest = std.f64.INFINITY
+    let inside = false
+    let start: u64 = 0u64
+    for end in ring_ends {
+        let ring = points[start..end]
+        let a = ring[ring.len() - 1u64]
+        for b in ring {
+            let ex = b.x - a.x
+            let ey = b.y - a.y
+            let px = x - a.x
+            let py = y - a.y
+            if (a.y > y) != (b.y > y) && px < ex * py / ey {
+                inside = !inside
+            }
+            let len2 = ex * ex + ey * ey
+            let t = if len2 > 0.0 { ((px * ex + py * ey) / len2).max(0.0).min(1.0) } else { 0.0 }
+            let dx = px - t * ex
+            let dy = py - t * ey
+            nearest = nearest.min(dx * dx + dy * dy)
+            a = b
+        }
+        start = end
+    }
+    if inside { nearest.sqrt() } else { -nearest.sqrt() }
+}
