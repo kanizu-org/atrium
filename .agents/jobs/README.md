@@ -49,9 +49,10 @@ If you can't push or open a PR, commit on your local branch and tell Daniel. The
 ## Rules for these jobs
 
 - [`AGENTS.md`](../../AGENTS.md) applies.
+- **Atrium is for GIS and BIM users in general.** Follow [Who Atrium is for](../../AGENTS.md#who-atrium-is-for) when a job leaves you a choice. If the job itself is narrower than that, say so in the PR.
 - **Blood is new and changes often.** Use the version pinned in `workspace.blood`, and read `blood guide` for that version instead of relying on what you remember. A job may install the pinned Blood in the agent's own cloud workspace. It never changes the pin.
 - **If Blood itself looks wrong** (a crash, a refused valid program, a different answer in `--release`), cut it down to a small example and put it in the PR. Don't report it upstream; that's for Daniel to decide.
-- **Kanizu is a reference, not a source.** Read [Kanizu](https://github.com/kanizu-org/kanizu) to see what it does. Write Atrium's code from the published formulas, and don't copy Kanizu's code in.
+- **Kanizu is a reference, not a source.** Read [Kanizu](https://github.com/kanizu-org/kanizu) to see what it does. Write Atrium's code from the published formulas, and don't copy Kanizu's code in. What Kanizu needs is one use case, not the limit of a job.
 - A job never covers merging, force-pushing, releasing, changing repository settings or adding a dependency that the job doesn't name.
 
 ## Held by other work
@@ -60,4 +61,4 @@ Nothing right now.
 
 ## Add a job
 
-Copy [`TEMPLATE.md`](TEMPLATE.md) to `A-<next number>-<short-name>.md`. Check every claim against the current code first.
+Copy [`TEMPLATE.md`](TEMPLATE.md) to `A-<next number>-<short-name>.md`. Check every claim against the current code first. Say who besides Kanizu would use the result. If nobody would, the work belongs in Kanizu.

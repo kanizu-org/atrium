@@ -10,7 +10,7 @@ agent:              # filled in by the agent that claims it
 
 ## Why
 
-What is wrong or missing today. Name the commit you checked it at.
+What is wrong or missing today, and which GIS or BIM users it helps. Name the commit you checked it at.
 
 ## Do
 
@@ -22,7 +22,7 @@ What a well-meaning agent might also change, and shouldn't.
 
 ## Done when
 
-- Results someone can check.
+- Results someone can check, including a case from another country, unit or kind of building where that applies.
 
 ## Checks
 
