@@ -2,9 +2,13 @@ namespace transfuse
 
 const ALIGN_RAD_TO_DEG: f64 = 180.0 / std.f64.PI
 
-// Minimum squared spread (in m^2) required to distinguish non-coincident points.
-// Equivalent to points being at least ~1e-12 m apart.
-const MIN_SPREAD_SQ: f64 = 1.0e-24
+// Relative minimum spread threshold: points must span more than `REL_SPREAD_EPS`
+// of their coordinate magnitude so degenerate/coincident detection scales cleanly
+// across arbitrary length units (millimetres, feet, metres, kilometres, etc.).
+// For coordinates near the origin (magnitude ~0), `ABS_MIN_SPREAD_SQ` rejects
+// exact zero and subnormal underflow while allowing arbitrarily small positive units.
+const REL_SPREAD_EPS: f64 = 1.0e-12
+const ABS_MIN_SPREAD_SQ: f64 = 1.0e-300
 
 // Minimum normalized cross-covariance magnitude relative to sqrt(S_pp * S_qq)
 // required to determine a unique proper rotation (and positive scale when unlocked).
@@ -19,6 +23,8 @@ pub enum AlignError {
     NonFiniteInput
     /// Points are coincident (all in one place) or admit no positive proper-rotation fit.
     DegeneratePoints
+    /// Locked scale factor was zero, negative, or non-finite.
+    InvalidScale
     /// RANSAC inlier tolerance was negative or non-finite.
     InvalidTolerance
     /// RANSAC iteration count was zero.
@@ -27,7 +33,11 @@ pub enum AlignError {
     NoConsensus
 }
 
-/// A correspondence between a drawing (`source`) point and a map (`target`) point, in metres.
+/// A correspondence between a drawing (`source`) point and a map (`target`) point.
+///
+/// `source` and `target` may use different length units (for example millimetres or
+/// US survey feet in `source`, and metres in `target`). Both use 2D planar axes
+/// (`x = easting`, `y = northing`).
 @derive(Copy)
 pub struct PointPair {
     pub source: ProjectedCoord
@@ -37,53 +47,65 @@ pub struct PointPair {
 /// Proper 2D similarity transform (Helmert / Umeyama): `q = scale * R(rotation_rad) * p + (tx, ty)`.
 ///
 /// Always orientation-preserving (`det(R) = +1`, `scale > 0`): never mirrors the drawing.
+/// `source` and `target` may use different length units; `scale` is target units per source
+/// unit, and `(tx, ty)` is in target units.
 @derive(Copy)
 pub struct Similarity2D {
-    /// Translation along X (easting), in metres.
+    /// Translation along X (easting), in target units.
     pub tx: f64
-    /// Translation along Y (northing), in metres.
+    /// Translation along Y (northing), in target units.
     pub ty: f64
     /// Counter-clockwise rotation angle in radians, in `(-pi, pi]`.
     pub rotation_rad: f64
-    /// Uniform positive scale factor (`1.0` when scale is locked).
+    /// Uniform positive scale factor, in target units per source unit
+    /// (for example `0.001` for millimetres to metres, or `1.0` when locked to `1`).
     pub scale: f64
 }
 
 /// Options for least-squares 2D similarity fitting.
 @derive(Copy, Eq, Show)
 pub struct FitOptions {
-    /// When `true`, lock uniform scale to `1.0` (rigid move + turn only).
+    /// When `true` and `fixed_scale` is `.None`, lock uniform scale to `1.0`
+    /// (rigid move + turn only, same source and target length unit).
     pub lock_scale: bool = false
+    /// When `.Some(s)`, lock uniform scale to `s` (target units per source unit; must be
+    /// finite and `> 0.0`). Takes precedence over `lock_scale`.
+    pub fixed_scale: Option<f64> = .None
 }
 
 /// Result of a least-squares 2D similarity fit.
 pub struct FitResult {
-    /// Fitted proper 2D similarity transform.
+    /// Fitted proper 2D similarity transform (`scale` in target units per source unit,
+    /// `(tx, ty)` in target units).
     pub transform: Similarity2D
-    /// Euclidean residual distance (metres) left at each input point pair.
+    /// Euclidean residual distance left at each input point pair, in target units.
     pub residuals: Vec<f64>
-    /// Root mean square of `residuals`, in metres.
+    /// Root mean square of `residuals`, in target units.
     pub rms: f64
 }
 
 /// Options for RANSAC robust 2D similarity fitting.
 @derive(Copy)
 pub struct RansacOptions {
-    /// Maximum Euclidean residual (metres) for a point pair to count as an inlier.
+    /// Maximum Euclidean residual (in target units) for a point pair to count as an inlier.
     pub tolerance: f64
     /// Number of random 2-point trials to evaluate.
     pub iterations: u64
-    /// When `true`, lock uniform scale to `1.0` (rigid move + turn only).
+    /// When `true` and `fixed_scale` is `.None`, lock uniform scale to `1.0`.
     pub lock_scale: bool = false
+    /// When `.Some(s)`, lock uniform scale to `s` (target units per source unit; must be
+    /// finite and `> 0.0`). Takes precedence over `lock_scale`.
+    pub fixed_scale: Option<f64> = .None
 }
 
 /// Result of a RANSAC robust 2D similarity fit.
 pub struct RansacResult {
-    /// Final transform refitted by least squares on all consensus inliers.
+    /// Final transform refitted by least squares on all consensus inliers (`scale` in target
+    /// units per source unit, `(tx, ty)` in target units).
     pub transform: Similarity2D
-    /// Euclidean residual distance (metres) left at every input pair `0..n`.
+    /// Euclidean residual distance left at every input pair `0..n`, in target units.
     pub residuals: Vec<f64>
-    /// Root mean square residual (metres) over the consensus inliers.
+    /// Root mean square residual over the consensus inliers, in target units.
     pub rms: f64
     /// Sorted 0-based indices of input pairs kept as inliers in the final fit.
     pub inliers: Vec<u64>
@@ -120,7 +142,11 @@ pub layer AlignRng.Seeded(seed: u64): AlignRng {
     }
 }
 
-/// Applies `t` to a 2D plane coordinate in metres (`z` passes through unchanged).
+/// Applies `t` to a 2D source coordinate (`x`, `y` in source units), producing planar
+/// coordinates in target units (`scale` is target units per source unit and `(tx, ty)` is
+/// in target units).
+///
+/// `z` passes through unchanged, so any height stays in source units.
 pub fn Similarity2D.apply(t: Similarity2D, p: ProjectedCoord) -> ProjectedCoord {
     let (s, c) = t.rotation_rad.sin_cos()
     let x = t.scale * (p.x * c - p.y * s) + t.tx
@@ -128,7 +154,8 @@ pub fn Similarity2D.apply(t: Similarity2D, p: ProjectedCoord) -> ProjectedCoord 
     ProjectedCoord { x, y, z: p.z }
 }
 
-/// Returns the Euclidean residual distance (metres) between `t.apply(pair.source)` and `pair.target`.
+/// Returns the Euclidean residual distance (in target units) between `t.apply(pair.source)`
+/// and `pair.target`.
 pub fn Similarity2D.residual(t: Similarity2D, pair: PointPair) -> f64 {
     let mapped = t.apply(pair.source)
     (pair.target.x - mapped.x).hypot(pair.target.y - mapped.y)
@@ -139,18 +166,26 @@ pub fn Similarity2D.rotation_deg(t: Similarity2D) -> f64 {
     t.rotation_rad * ALIGN_RAD_TO_DEG
 }
 
-/// Fits a proper 2D similarity transform (move, turn, and optional uniform scale)
+/// Fits a proper 2D similarity transform (move, turn, and free or locked uniform scale)
 /// by two-pass centered least squares (2D Umeyama / Helmert).
 ///
+/// Source and target coordinates may use different length units. The returned `scale` is
+/// in target units per source unit (exact when locked via `fixed_scale` or `lock_scale`),
+/// and translation, `residuals`, and `rms` are in target units.
 /// Never mirrors the drawing (`det(R) = +1`, `scale > 0`).
-/// Centering around centroids preserves full precision even at coordinates 100 km+ from the origin.
+/// Centering around offsets preserves precision even far from the coordinate origin.
 pub fn fit_similarity(pairs: [PointPair], opts: FitOptions) -> FitResult fails { AlignError } {
+    let locked_scale = resolve_locked_scale(opts.lock_scale, opts.fixed_scale)?
     validate_pairs(pairs)?
-    let transform = solve_similarity_all(pairs, opts.lock_scale)?
+    let transform = solve_similarity_all(pairs, locked_scale)?
     evaluate_fit(transform, pairs)
 }
 
 /// Fits a proper 2D similarity transform robustly with RANSAC, dropping outlier correspondences.
+///
+/// Source and target coordinates may use different length units. `opts.tolerance`,
+/// translation, `residuals`, and `rms` are in target units; `scale` (free or locked via
+/// `opts.fixed_scale` / `opts.lock_scale`) is in target units per source unit.
 ///
 /// Repeatedly samples random distinct pairs of correspondences using `AlignRng`, scores each
 /// candidate by inlier count (breaking ties by lower sum of squared inlier residuals), then
@@ -159,6 +194,7 @@ pub fn fit_ransac(
     pairs: [PointPair],
     opts: RansacOptions,
 ) -> RansacResult needs { AlignRng } fails { AlignError } {
+    let locked_scale = resolve_locked_scale(opts.lock_scale, opts.fixed_scale)?
     if !opts.tolerance.is_finite() || opts.tolerance < 0.0 {
         fail AlignError.InvalidTolerance
     }
@@ -179,7 +215,7 @@ pub fn fit_ransac(
         let j_raw = draw_below(n - 1u64)
         let j = if j_raw >= i { j_raw + 1u64 } else { j_raw }
 
-        let cand_res = try solve_pair(pairs[i], pairs[j], opts.lock_scale)
+        let cand_res = try solve_pair(pairs[i], pairs[j], locked_scale)
         if cand_res is .Ok(cand) {
             let (count, sq_err) = score_hypothesis(cand, pairs, opts.tolerance)
             if count >= 2u64 && (!has_best || count > best_count || (count == best_count && sq_err < best_sq_err)) {
@@ -196,7 +232,7 @@ pub fn fit_ransac(
     }
 
     let inliers = collect_inlier_indices(best_transform, pairs, opts.tolerance)
-    let refined = solve_similarity_subset(pairs, inliers.view_of(), opts.lock_scale)?
+    let refined = solve_similarity_subset(pairs, inliers.view_of(), locked_scale)?
 
     // One re-classification pass after refitting to recover any inliers narrowly missed
     // by a noisy 2-point minimal sample, keeping it only if consensus does not shrink.
@@ -204,7 +240,7 @@ pub fn fit_ransac(
     let final_transform = refined
     let final_inliers = inliers
     if refined_inliers.len() >= final_inliers.len() && refined_inliers.len() >= 2u64 {
-        let refit2 = try solve_similarity_subset(pairs, refined_inliers.view_of(), opts.lock_scale)
+        let refit2 = try solve_similarity_subset(pairs, refined_inliers.view_of(), locked_scale)
         if refit2 is .Ok(t2) {
             final_transform = t2
             final_inliers = move refined_inliers
@@ -214,8 +250,32 @@ pub fn fit_ransac(
     build_ransac_result(final_transform, pairs, move final_inliers)
 }
 
+priv fn resolve_locked_scale(
+    lock_scale: bool,
+    fixed_scale: Option<f64>,
+) -> Option<f64> fails { AlignError } {
+    match fixed_scale {
+        .Some(s) => {
+            if !s.is_finite() || s <= 0.0 {
+                fail AlignError.InvalidScale
+            }
+            .Some(s)
+        }
+        .None => if lock_scale { .Some(1.0) } else { .None },
+    }
+}
+
 priv fn is_finite_coord(c: ProjectedCoord) -> bool {
     c.x.is_finite() && c.y.is_finite() && c.z.is_finite()
+}
+
+priv fn is_degenerate_spread(spread_sq: f64, coord_scale: f64) -> bool {
+    if !spread_sq.is_finite() || spread_sq <= ABS_MIN_SPREAD_SQ {
+        return true
+    }
+    let rel = coord_scale * REL_SPREAD_EPS
+    let rel_sq = rel * rel
+    spread_sq <= rel_sq
 }
 
 priv fn validate_pairs(pairs: [PointPair]) -> () fails { AlignError } {
@@ -241,12 +301,16 @@ priv fn check_non_degenerate_spread(pairs: [PointPair]) -> () fails { AlignError
     let my = 0.0
     let mu = 0.0
     let mv = 0.0
+    let src_scale: f64 = 0.0
+    let dst_scale: f64 = 0.0
     for i in 0u64..n {
         let pair = pairs[i]
         mx = mx + (pair.source.x - first.source.x)
         my = my + (pair.source.y - first.source.y)
         mu = mu + (pair.target.x - first.target.x)
         mv = mv + (pair.target.y - first.target.y)
+        src_scale = src_scale.max(pair.source.x.abs()).max(pair.source.y.abs())
+        dst_scale = dst_scale.max(pair.target.x.abs()).max(pair.target.y.abs())
     }
     mx = mx * inv_n
     my = my * inv_n
@@ -264,7 +328,7 @@ priv fn check_non_degenerate_spread(pairs: [PointPair]) -> () fails { AlignError
         spp = spp + dx * dx + dy * dy
         sqq = sqq + du * du + dv * dv
     }
-    if spp <= MIN_SPREAD_SQ || sqq <= MIN_SPREAD_SQ {
+    if is_degenerate_spread(spp, src_scale) || is_degenerate_spread(sqq, dst_scale) {
         fail AlignError.DegeneratePoints
     }
 }
@@ -276,11 +340,13 @@ priv fn solve_from_sums(
     mv: f64,
     spp: f64,
     sqq: f64,
+    src_scale: f64,
+    dst_scale: f64,
     cov_cos: f64,
     cov_sin: f64,
-    lock_scale: bool,
+    locked_scale: Option<f64>,
 ) -> Similarity2D fails { AlignError } {
-    if spp <= MIN_SPREAD_SQ || sqq <= MIN_SPREAD_SQ {
+    if is_degenerate_spread(spp, src_scale) || is_degenerate_spread(sqq, dst_scale) {
         fail AlignError.DegeneratePoints
     }
     let r = cov_cos.hypot(cov_sin)
@@ -289,7 +355,10 @@ priv fn solve_from_sums(
         fail AlignError.DegeneratePoints
     }
     let rotation_rad = cov_sin.atan2(cov_cos)
-    let scale = if lock_scale { 1.0 } else { r / spp }
+    let scale = match locked_scale {
+        .Some(s) => s,
+        .None => r / spp,
+    }
     if !scale.is_finite() || scale <= 0.0 {
         fail AlignError.DegeneratePoints
     }
@@ -302,7 +371,10 @@ priv fn solve_from_sums(
     Similarity2D { tx, ty, rotation_rad, scale }
 }
 
-priv fn solve_similarity_all(pairs: [PointPair], lock_scale: bool) -> Similarity2D fails { AlignError } {
+priv fn solve_similarity_all(
+    pairs: [PointPair],
+    locked_scale: Option<f64>,
+) -> Similarity2D fails { AlignError } {
     let n = pairs.len()
     let inv_n = 1.0 / n.to_f64()
     // Sum offsets from the first pair: points all in one place then have exactly zero
@@ -313,12 +385,16 @@ priv fn solve_similarity_all(pairs: [PointPair], lock_scale: bool) -> Similarity
     let my = 0.0
     let mu = 0.0
     let mv = 0.0
+    let src_scale: f64 = 0.0
+    let dst_scale: f64 = 0.0
     for i in 0u64..n {
         let pair = pairs[i]
         mx = mx + (pair.source.x - first.source.x)
         my = my + (pair.source.y - first.source.y)
         mu = mu + (pair.target.x - first.target.x)
         mv = mv + (pair.target.y - first.target.y)
+        src_scale = src_scale.max(pair.source.x.abs()).max(pair.source.y.abs())
+        dst_scale = dst_scale.max(pair.target.x.abs()).max(pair.target.y.abs())
     }
     mx = mx * inv_n
     my = my * inv_n
@@ -348,16 +424,18 @@ priv fn solve_similarity_all(pairs: [PointPair], lock_scale: bool) -> Similarity
         first.target.y + mv,
         spp,
         sqq,
+        src_scale,
+        dst_scale,
         cov_cos,
         cov_sin,
-        lock_scale,
+        locked_scale,
     )?
 }
 
 priv fn solve_similarity_subset(
     pairs: [PointPair],
     indices: [u64],
-    lock_scale: bool,
+    locked_scale: Option<f64>,
 ) -> Similarity2D fails { AlignError } {
     let k = indices.len()
     if k < 2u64 {
@@ -372,12 +450,16 @@ priv fn solve_similarity_subset(
     let my = 0.0
     let mu = 0.0
     let mv = 0.0
+    let src_scale: f64 = 0.0
+    let dst_scale: f64 = 0.0
     for idx in 0u64..k {
         let pair = pairs[indices[idx]]
         mx = mx + (pair.source.x - first.source.x)
         my = my + (pair.source.y - first.source.y)
         mu = mu + (pair.target.x - first.target.x)
         mv = mv + (pair.target.y - first.target.y)
+        src_scale = src_scale.max(pair.source.x.abs()).max(pair.source.y.abs())
+        dst_scale = dst_scale.max(pair.target.x.abs()).max(pair.target.y.abs())
     }
     mx = mx * inv_k
     my = my * inv_k
@@ -407,13 +489,19 @@ priv fn solve_similarity_subset(
         first.target.y + mv,
         spp,
         sqq,
+        src_scale,
+        dst_scale,
         cov_cos,
         cov_sin,
-        lock_scale,
+        locked_scale,
     )?
 }
 
-priv fn solve_pair(a: PointPair, b: PointPair, lock_scale: bool) -> Similarity2D fails { AlignError } {
+priv fn solve_pair(
+    a: PointPair,
+    b: PointPair,
+    locked_scale: Option<f64>,
+) -> Similarity2D fails { AlignError } {
     let mx = 0.5 * (a.source.x + b.source.x)
     let my = 0.5 * (a.source.y + b.source.y)
     let mu = 0.5 * (a.target.x + b.target.x)
@@ -424,12 +512,15 @@ priv fn solve_pair(a: PointPair, b: PointPair, lock_scale: bool) -> Similarity2D
     let du = 0.5 * (b.target.x - a.target.x)
     let dv = 0.5 * (b.target.y - a.target.y)
 
+    let src_scale = a.source.x.abs().max(a.source.y.abs()).max(b.source.x.abs()).max(b.source.y.abs())
+    let dst_scale = a.target.x.abs().max(a.target.y.abs()).max(b.target.x.abs()).max(b.target.y.abs())
+
     let spp = 2.0 * (dx * dx + dy * dy)
     let sqq = 2.0 * (du * du + dv * dv)
     let cov_cos = 2.0 * (dx * du + dy * dv)
     let cov_sin = 2.0 * (dx * dv - dy * du)
 
-    solve_from_sums(mx, my, mu, mv, spp, sqq, cov_cos, cov_sin, lock_scale)?
+    solve_from_sums(mx, my, mu, mv, spp, sqq, src_scale, dst_scale, cov_cos, cov_sin, locked_scale)?
 }
 
 priv fn evaluate_fit(transform: Similarity2D, pairs: [PointPair]) -> FitResult {

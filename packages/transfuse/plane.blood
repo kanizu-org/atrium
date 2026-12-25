@@ -1,77 +1,20 @@
 namespace transfuse
 
-// GRS80 ellipsoid parameters (JGD2011) and Japan Plane Rectangular scale factor.
-const GRS80_A: f64 = 6378137.0
-const GRS80_INV_F: f64 = 298.257222101
-const SCALE_FACTOR: f64 = 0.9999
+// Japan Plane Rectangular Coordinate System (JGD2011 / GRS80, Zones I–XIX, EPSG:6669–6687)
+// implemented as a preset over the general `TransverseMercator` projection in `tmerc.blood`.
 
-// Derived ellipsoid constants from n = 1 / (2*F - 1).
-const N1: f64 = 1.0 / (2.0 * GRS80_INV_F - 1.0)
-const N2: f64 = N1 * N1
-const N3: f64 = N2 * N1
-const N4: f64 = N2 * N2
-const N5: f64 = N4 * N1
-const N6: f64 = N3 * N3
-
-// First eccentricity squared e^2 = 4n / (1 + n)^2 and e = 2*sqrt(n) / (1 + n).
-// Blood const evaluation does not call sqrt, so e is given to full f64 precision
-// and verified against e * e == E2 in plane_tests.blood.
-const E2: f64 = (4.0 * N1) / ((1.0 + N1) * (1.0 + N1))
-const ECCENTRICITY: f64 = 0.081819191042815792
-
-// Meridian arc coefficients A_0 .. A_5 (Kawase 2011 / GSI).
-const MERIDIAN_A0: f64 = 1.0 + N2 / 4.0 + N4 / 64.0
-const MERIDIAN_A1: f64 = -1.5 * (N1 - N3 / 8.0 - N5 / 64.0)
-const MERIDIAN_A2: f64 = (15.0 / 16.0) * (N2 - N4 / 4.0)
-const MERIDIAN_A3: f64 = -(35.0 / 48.0) * (N3 - (5.0 / 16.0) * N5)
-const MERIDIAN_A4: f64 = (315.0 / 512.0) * N4
-const MERIDIAN_A5: f64 = -(693.0 / 1280.0) * N5
-
-// Rectifying radius scale factor: (m0 * a) / (1 + n) and A_bar = scale * A_0.
-const MERIDIAN_SCALE: f64 = (SCALE_FACTOR * GRS80_A) / (1.0 + N1)
-const A_BAR: f64 = MERIDIAN_SCALE * MERIDIAN_A0
-const A_BAR_OVER_A: f64 = A_BAR / GRS80_A
-
-// Forward Krüger / Kawase series coefficients alpha_1 .. alpha_5 (5th order in n).
-const ALPHA1: f64 = 0.5 * N1 - (2.0 / 3.0) * N2 + (5.0 / 16.0) * N3 + (41.0 / 180.0) * N4 - (127.0 / 288.0) * N5
-const ALPHA2: f64 = (13.0 / 48.0) * N2 - (3.0 / 5.0) * N3 + (557.0 / 1440.0) * N4 + (281.0 / 630.0) * N5
-const ALPHA3: f64 = (61.0 / 240.0) * N3 - (103.0 / 140.0) * N4 + (15061.0 / 26880.0) * N5
-const ALPHA4: f64 = (49561.0 / 161280.0) * N4 - (179.0 / 168.0) * N5
-const ALPHA5: f64 = (34729.0 / 80640.0) * N5
-
-// Inverse Krüger / Kawase series coefficients beta_1 .. beta_5 (5th order in n).
-const BETA1: f64 = 0.5 * N1 - (2.0 / 3.0) * N2 + (37.0 / 96.0) * N3 - (1.0 / 360.0) * N4 - (81.0 / 512.0) * N5
-const BETA2: f64 = (1.0 / 48.0) * N2 + (1.0 / 15.0) * N3 - (437.0 / 1440.0) * N4 + (46.0 / 105.0) * N5
-const BETA3: f64 = (17.0 / 480.0) * N3 - (37.0 / 840.0) * N4 - (209.0 / 4480.0) * N5
-const BETA4: f64 = (4397.0 / 161280.0) * N4 - (11.0 / 504.0) * N5
-const BETA5: f64 = (4583.0 / 161280.0) * N5
-
-// Conformal-to-geodetic latitude series delta_1 .. delta_6 (Kawase 2011 / GSI).
-const DELTA1: f64 = 2.0 * N1 - (2.0 / 3.0) * N2 - 2.0 * N3 + (116.0 / 45.0) * N4 + (26.0 / 45.0) * N5 - (2854.0 / 675.0) * N6
-const DELTA2: f64 = (7.0 / 3.0) * N2 - (8.0 / 5.0) * N3 - (227.0 / 45.0) * N4 + (2704.0 / 315.0) * N5 + (2323.0 / 945.0) * N6
-const DELTA3: f64 = (56.0 / 15.0) * N3 - (136.0 / 35.0) * N4 - (1262.0 / 105.0) * N5 + (73814.0 / 2835.0) * N6
-const DELTA4: f64 = (4279.0 / 630.0) * N4 - (332.0 / 35.0) * N5 - (399572.0 / 14175.0) * N6
-const DELTA5: f64 = (4174.0 / 315.0) * N5 - (144838.0 / 6237.0) * N6
-const DELTA6: f64 = (601676.0 / 22275.0) * N6
-
-const DEG_TO_RAD: f64 = std.f64.PI / 180.0
-const RAD_TO_DEG: f64 = 180.0 / std.f64.PI
-const LN_2: f64 = 0.693147180559945309417232121458176568
-
-// Domain limits where the 5th-order Gauss-Krüger series stays accurate and away from singularities.
-// Forward accepts |lat| <= 85° and wrapped |lon - lon0| <= 45°.
-// Inverse rejects |x| > 6,000,000 m, |y + S(phi0)| > 10,000,000 m, or inverted coords outside the forward domain.
-const MAX_ABS_LAT_DEG: f64 = 85.0
-const MAX_ABS_DLON_DEG: f64 = 45.0
-const MAX_ABS_EASTING_M: f64 = 6000000.0
-const MAX_ABS_MERIDIAN_ARC_M: f64 = 10000000.0
-const INV_DOMAIN_EPS_DEG: f64 = 1.0e-6
-
+const PLANE_SCALE_FACTOR: f64 = 0.9999
 const EPSG_BASE: u32 = 6668u32
 const MIN_ZONE: u8 = 1u8
 const MAX_ZONE: u8 = 19u8
 const MIN_EPSG: u32 = 6669u32
 const MAX_EPSG: u32 = 6687u32
+
+// Retained for existing GRS80 constant verification tests in `plane_tests.blood`.
+const GRS80_INV_F: f64 = 298.257222101
+const GRS80_N1: f64 = 1.0 / (2.0 * GRS80_INV_F - 1.0)
+const E2: f64 = (4.0 * GRS80_N1) / ((1.0 + GRS80_N1) * (1.0 + GRS80_N1))
+const ECCENTRICITY: f64 = 0.081819191042815792
 
 /// Errors returned by Japan Plane Rectangular coordinate conversions.
 @derive(Copy, Eq, Show)
@@ -91,14 +34,14 @@ pub enum PlaneError {
     BufferLengthMismatch { input_len: u64, output_len: u64 }
 }
 
-/// Meridian convergence and grid scale factor at a point.
+/// Meridian convergence and grid scale factor at a point on a Japan Plane Rectangular zone.
 @derive(Copy)
 pub struct PlaneFactors {
     /// Meridian convergence in decimal degrees.
     ///
-    /// Sign convention: positive east of the central meridian (matching PROJ's
-    /// `meridian_convergence` in the northern hemisphere, where grid north lies
-    /// east of true north for points east of the central meridian).
+    /// Sign convention (matching PROJ's `meridian_convergence`): positive east of the
+    /// central meridian in the northern hemisphere (grid north east of true north), and
+    /// opposite in sign south of the equator.
     pub convergence_deg: f64
     /// Point grid scale factor `k` (`0.9999` along the central meridian).
     pub grid_scale: f64
@@ -108,15 +51,6 @@ pub struct PlaneFactors {
 @derive(Copy, Eq, Show)
 pub struct PlaneZone {
     priv code: u8
-}
-
-@derive(Copy)
-priv struct ZoneParams {
-    lat0_deg: f64
-    lon0_deg: f64
-    lat0_rad: f64
-    lon0_rad: f64
-    s_bar_origin: f64
 }
 
 /// Validates a zone number in `1..=19`.
@@ -151,31 +85,33 @@ pub fn PlaneZone.origin(z: PlaneZone) -> GeoCoord {
     GeoCoord { lat_deg, lon_deg, height_m: 0.0 }
 }
 
-/// Converts geographic coordinates (JGD2011 / GRS80) to plane rectangular coordinates in meters.
-///
-/// `x` is easting and `y` is northing. `height_m` passes through unchanged into `z`.
-/// Fails with `PlaneError.NonFiniteInput`, `PlaneError.InvalidGeographicCoord`, or
-/// `PlaneError.OutOfZoneRange` (`|lat| > 85°` or wrapped `|lon - lon0| > 45°`).
-pub fn PlaneZone.forward(z: PlaneZone, coord: GeoCoord) -> ProjectedCoord fails { PlaneError } {
-    let params = zone_params(z.code)
-    forward_with_params(params, coord)?
+/// Builds the underlying general `TransverseMercator` projection for this Japan plane zone
+/// (GRS80 ellipsoid, central-meridian scale `0.9999`, zero false easting/northing).
+pub fn PlaneZone.projection(z: PlaneZone) -> TransverseMercator {
+    plane_tmerc(z.code)
 }
 
-/// Converts plane rectangular coordinates in meters back to geographic coordinates (JGD2011 / GRS80).
-///
-/// `x` is easting and `y` is northing. `z` passes through unchanged into `height_m`.
-/// Fails with `PlaneError.NonFiniteInput` or `PlaneError.OutOfZoneRange` if the input or
-/// inverted point falls outside the supported zone domain.
+/// Converts geographic coordinates (decimal degrees, JGD2011 / GRS80; never shifts datums)
+/// to plane rectangular coordinates in metres (`x = easting`, `y = northing`).
+/// `height_m` passes through unchanged into `z`.
+pub fn PlaneZone.forward(z: PlaneZone, coord: GeoCoord) -> ProjectedCoord fails { PlaneError } {
+    let tm = plane_tmerc(z.code)
+    try { tm.forward(coord)? } catch { e => fail map_plane_err(e) }
+}
+
+/// Converts plane rectangular coordinates in metres (`x = easting`, `y = northing`) back to
+/// geographic coordinates in decimal degrees on GRS80 (never shifts datums).
+/// `z` passes through unchanged into `height_m`.
 pub fn PlaneZone.inverse(z: PlaneZone, coord: ProjectedCoord) -> GeoCoord fails { PlaneError } {
-    let params = zone_params(z.code)
-    inverse_with_params(params, coord)?
+    let tm = plane_tmerc(z.code)
+    try { tm.inverse(coord)? } catch { e => fail map_plane_err(e) }
 }
 
 /// Returns the meridian convergence in decimal degrees at `coord`.
 ///
-/// Sign convention: positive east of the central meridian (matching PROJ's
-/// `meridian_convergence` in the northern hemisphere, where grid north lies
-/// east of true north east of the central meridian).
+/// Sign convention (matching PROJ's `meridian_convergence`): positive east of the central
+/// meridian in the northern hemisphere (grid north east of true north), and opposite in
+/// sign south of the equator.
 pub fn PlaneZone.convergence_deg(z: PlaneZone, coord: GeoCoord) -> f64 fails { PlaneError } {
     let f = z.factors(coord)?
     f.convergence_deg
@@ -187,11 +123,13 @@ pub fn PlaneZone.grid_scale(z: PlaneZone, coord: GeoCoord) -> f64 fails { PlaneE
     f.grid_scale
 }
 
-/// Computes both meridian convergence (degrees, positive east of the central meridian)
-/// and grid scale factor at `coord` in one pass.
+/// Computes both meridian convergence (decimal degrees, positive east of the central meridian
+/// in the northern hemisphere and opposite in sign south of the equator) and grid scale factor
+/// at `coord` in one pass.
 pub fn PlaneZone.factors(z: PlaneZone, coord: GeoCoord) -> PlaneFactors fails { PlaneError } {
-    let params = zone_params(z.code)
-    factors_with_params(params, coord)?
+    let tm = plane_tmerc(z.code)
+    let f = try { tm.factors(coord)? } catch { e => fail map_plane_err(e) }
+    PlaneFactors { convergence_deg: f.convergence_deg, grid_scale: f.grid_scale }
 }
 
 /// Converts a slice of geographic coordinates into `output` without heap allocation.
@@ -203,14 +141,8 @@ pub fn PlaneZone.forward_batch(
     input: [GeoCoord],
     mut output: [ProjectedCoord],
 ) -> () fails { PlaneError } {
-    let n = input.len()
-    if n != output.len() {
-        fail PlaneError.BufferLengthMismatch { input_len: n, output_len: output.len() }
-    }
-    let params = zone_params(z.code)
-    for i in 0u64..n {
-        output[i] = forward_with_params(params, input[i])?
-    }
+    let tm = plane_tmerc(z.code)
+    try { tm.forward_batch(input, mut output)? } catch { e => fail map_plane_err(e) }
 }
 
 /// Converts a slice of plane coordinates into `output` without heap allocation.
@@ -222,52 +154,8 @@ pub fn PlaneZone.inverse_batch(
     input: [ProjectedCoord],
     mut output: [GeoCoord],
 ) -> () fails { PlaneError } {
-    let n = input.len()
-    if n != output.len() {
-        fail PlaneError.BufferLengthMismatch { input_len: n, output_len: output.len() }
-    }
-    let params = zone_params(z.code)
-    for i in 0u64..n {
-        output[i] = inverse_with_params(params, input[i])?
-    }
-}
-
-/// Inverse hyperbolic sine built from `log1p` to avoid cancellation near zero.
-priv fn asinh(x: f64) -> f64 {
-    let ax = x.abs()
-    if !ax.is_finite() {
-        return x
-    }
-    let r = if ax > 268435456.0 {
-        ax.ln() + LN_2
-    } else {
-        let ax2 = ax * ax
-        (ax + ax2 / (1.0 + (1.0 + ax2).sqrt())).log1p()
-    }
-    r.copysign(x)
-}
-
-/// Inverse hyperbolic tangent built from `log1p` to avoid cancellation near zero.
-priv fn atanh(x: f64) -> f64 {
-    let ax = x.abs()
-    if ax < 1.0 {
-        let r = 0.5 * ((2.0 * ax) / (1.0 - ax)).log1p()
-        r.copysign(x)
-    } else if ax == 1.0 {
-        std.f64.INFINITY.copysign(x)
-    } else {
-        std.f64.NAN
-    }
-}
-
-priv fn wrap_delta_lon_deg(dlon_deg: f64) -> f64 {
-    if dlon_deg > 180.0 {
-        dlon_deg - 360.0
-    } else if dlon_deg <= -180.0 {
-        dlon_deg + 360.0
-    } else {
-        dlon_deg
-    }
+    let tm = plane_tmerc(z.code)
+    try { tm.inverse_batch(input, mut output)? } catch { e => fail map_plane_err(e) }
 }
 
 priv fn origin_deg_for_code(code: u8) -> (f64, f64) {
@@ -294,259 +182,29 @@ priv fn origin_deg_for_code(code: u8) -> (f64, f64) {
     }
 }
 
-priv fn meridian_arc(phi_rad: f64) -> f64 {
-    let (s2, c2) = (2.0 * phi_rad).sin_cos()
-    let s4 = 2.0 * s2 * c2
-    let c4 = c2 * c2 - s2 * s2
-    let s6 = s4 * c2 + c4 * s2
-    let c6 = c4 * c2 - s4 * s2
-    let s8 = s6 * c2 + c6 * s2
-    let c8 = c6 * c2 - s6 * s2
-    let s10 = s8 * c2 + c8 * s2
-
-    let sum = MERIDIAN_A0 * phi_rad
-        + MERIDIAN_A1 * s2
-        + MERIDIAN_A2 * s4
-        + MERIDIAN_A3 * s6
-        + MERIDIAN_A4 * s8
-        + MERIDIAN_A5 * s10
-    MERIDIAN_SCALE * sum
+priv fn plane_tmerc(code: u8) -> TransverseMercator {
+    let (origin_lat_deg, origin_lon_deg) = origin_deg_for_code(code)
+    build_tmerc_unchecked(TransverseMercatorParams {
+        ellipsoid: Ellipsoid.grs80(),
+        origin_lat_deg,
+        origin_lon_deg,
+        scale_factor: PLANE_SCALE_FACTOR,
+        false_easting_m: 0.0,
+        false_northing_m: 0.0,
+    })
 }
 
-priv fn zone_params(code: u8) -> ZoneParams {
-    let (lat0_deg, lon0_deg) = origin_deg_for_code(code)
-    let lat0_rad = lat0_deg * DEG_TO_RAD
-    let lon0_rad = lon0_deg * DEG_TO_RAD
-    ZoneParams {
-        lat0_deg,
-        lon0_deg,
-        lat0_rad,
-        lon0_rad,
-        s_bar_origin: meridian_arc(lat0_rad),
+priv fn map_plane_err(e: TmercError) -> PlaneError {
+    match e {
+        TmercError.NonFiniteInput => PlaneError.NonFiniteInput,
+        TmercError.InvalidGeographicCoord => PlaneError.InvalidGeographicCoord,
+        TmercError.OutOfRange | TmercError.InvalidEllipsoid | TmercError.InvalidScale => {
+            PlaneError.OutOfZoneRange
+        }
+        TmercError.BufferLengthMismatch { input_len, output_len } => {
+            PlaneError.BufferLengthMismatch { input_len, output_len }
+        }
     }
-}
-
-priv fn validate_geo(params: ZoneParams, coord: GeoCoord) -> f64 fails { PlaneError } {
-    if !coord.lat_deg.is_finite() || !coord.lon_deg.is_finite() || !coord.height_m.is_finite() {
-        fail PlaneError.NonFiniteInput
-    }
-    if coord.lat_deg < -90.0 || coord.lat_deg > 90.0 || coord.lon_deg < -180.0 || coord.lon_deg > 180.0 {
-        fail PlaneError.InvalidGeographicCoord
-    }
-    let dlon_deg = wrap_delta_lon_deg(coord.lon_deg - params.lon0_deg)
-    if coord.lat_deg.abs() > MAX_ABS_LAT_DEG || dlon_deg.abs() > MAX_ABS_DLON_DEG {
-        fail PlaneError.OutOfZoneRange
-    }
-    dlon_deg
-}
-
-priv fn forward_with_params(params: ZoneParams, coord: GeoCoord) -> ProjectedCoord fails { PlaneError } {
-    let dlon_deg = validate_geo(params, coord)?
-    let phi = coord.lat_deg * DEG_TO_RAD
-    let dl = dlon_deg * DEG_TO_RAD
-
-    let sin_phi = phi.sin()
-    let t = (atanh(sin_phi) - ECCENTRICITY * atanh(ECCENTRICITY * sin_phi)).sinh()
-    let (sin_dl, cos_dl) = dl.sin_cos()
-
-    let xi_p = t.atan2(cos_dl)
-    let denom = t.hypot(cos_dl)
-    let eta_p = asinh(sin_dl / denom)
-
-    // Recurrence for sin/cos(2*j*xi_p) and sinh/cosh(2*j*eta_p), j = 1..5.
-    let (s1, c1) = (2.0 * xi_p).sin_cos()
-    let sh1 = (2.0 * eta_p).sinh()
-    let ch1 = (1.0 + sh1 * sh1).sqrt()
-
-    let s2 = 2.0 * s1 * c1
-    let c2 = c1 * c1 - s1 * s1
-    let sh2 = 2.0 * sh1 * ch1
-    let ch2 = ch1 * ch1 + sh1 * sh1
-
-    let s3 = s2 * c1 + c2 * s1
-    let c3 = c2 * c1 - s2 * s1
-    let sh3 = sh2 * ch1 + ch2 * sh1
-    let ch3 = ch2 * ch1 + sh2 * sh1
-
-    let s4 = s3 * c1 + c3 * s1
-    let c4 = c3 * c1 - s3 * s1
-    let sh4 = sh3 * ch1 + ch3 * sh1
-    let ch4 = ch3 * ch1 + sh3 * sh1
-
-    let s5 = s4 * c1 + c4 * s1
-    let c5 = c4 * c1 - s4 * s1
-    let sh5 = sh4 * ch1 + ch4 * sh1
-    let ch5 = ch4 * ch1 + sh4 * sh1
-
-    let xi = xi_p
-        + ALPHA1 * s1 * ch1
-        + ALPHA2 * s2 * ch2
-        + ALPHA3 * s3 * ch3
-        + ALPHA4 * s4 * ch4
-        + ALPHA5 * s5 * ch5
-
-    let eta = eta_p
-        + ALPHA1 * c1 * sh1
-        + ALPHA2 * c2 * sh2
-        + ALPHA3 * c3 * sh3
-        + ALPHA4 * c4 * sh4
-        + ALPHA5 * c5 * sh5
-
-    let easting = A_BAR * eta
-    let northing = A_BAR * xi - params.s_bar_origin
-    ProjectedCoord { x: easting, y: northing, z: coord.height_m }
-}
-
-priv fn factors_with_params(params: ZoneParams, coord: GeoCoord) -> PlaneFactors fails { PlaneError } {
-    let dlon_deg = validate_geo(params, coord)?
-    let phi = coord.lat_deg * DEG_TO_RAD
-    let dl = dlon_deg * DEG_TO_RAD
-
-    let (sin_phi, cos_phi) = phi.sin_cos()
-    let t = (atanh(sin_phi) - ECCENTRICITY * atanh(ECCENTRICITY * sin_phi)).sinh()
-    let t_bar = t.hypot(1.0)
-    let (sin_dl, cos_dl) = dl.sin_cos()
-
-    let xi_p = t.atan2(cos_dl)
-    let denom = t.hypot(cos_dl)
-    let eta_p = asinh(sin_dl / denom)
-
-    let (s1, c1) = (2.0 * xi_p).sin_cos()
-    let sh1 = (2.0 * eta_p).sinh()
-    let ch1 = (1.0 + sh1 * sh1).sqrt()
-
-    let s2 = 2.0 * s1 * c1
-    let c2 = c1 * c1 - s1 * s1
-    let sh2 = 2.0 * sh1 * ch1
-    let ch2 = ch1 * ch1 + sh1 * sh1
-
-    let s3 = s2 * c1 + c2 * s1
-    let c3 = c2 * c1 - s2 * s1
-    let sh3 = sh2 * ch1 + ch2 * sh1
-    let ch3 = ch2 * ch1 + sh2 * sh1
-
-    let s4 = s3 * c1 + c3 * s1
-    let c4 = c3 * c1 - s3 * s1
-    let sh4 = sh3 * ch1 + ch3 * sh1
-    let ch4 = ch3 * ch1 + sh3 * sh1
-
-    let s5 = s4 * c1 + c4 * s1
-    let c5 = c4 * c1 - s4 * s1
-    let sh5 = sh4 * ch1 + ch4 * sh1
-    let ch5 = ch4 * ch1 + sh4 * sh1
-
-    let sigma = 1.0
-        + 2.0 * ALPHA1 * c1 * ch1
-        + 4.0 * ALPHA2 * c2 * ch2
-        + 6.0 * ALPHA3 * c3 * ch3
-        + 8.0 * ALPHA4 * c4 * ch4
-        + 10.0 * ALPHA5 * c5 * ch5
-
-    let tau = 2.0 * ALPHA1 * s1 * sh1
-        + 4.0 * ALPHA2 * s2 * sh2
-        + 6.0 * ALPHA3 * s3 * sh3
-        + 8.0 * ALPHA4 * s4 * sh4
-        + 10.0 * ALPHA5 * s5 * sh5
-
-    let num = tau * t_bar * cos_dl + sigma * t * sin_dl
-    let den = sigma * t_bar * cos_dl - tau * t * sin_dl
-    let convergence_deg = num.atan2(den) * RAD_TO_DEG
-
-    let grid_scale = A_BAR_OVER_A
-        * sigma.hypot(tau)
-        * (1.0 - E2 * sin_phi * sin_phi).sqrt()
-        / (cos_phi * denom)
-
-    PlaneFactors { convergence_deg, grid_scale }
-}
-
-priv fn inverse_with_params(params: ZoneParams, coord: ProjectedCoord) -> GeoCoord fails { PlaneError } {
-    if !coord.x.is_finite() || !coord.y.is_finite() || !coord.z.is_finite() {
-        fail PlaneError.NonFiniteInput
-    }
-    let y_meridian = coord.y + params.s_bar_origin
-    if coord.x.abs() > MAX_ABS_EASTING_M || y_meridian.abs() > MAX_ABS_MERIDIAN_ARC_M {
-        fail PlaneError.OutOfZoneRange
-    }
-
-    let xi = y_meridian / A_BAR
-    let eta = coord.x / A_BAR
-
-    // Recurrence for sin/cos(2*j*xi) and sinh/cosh(2*j*eta), j = 1..5.
-    let (s1, c1) = (2.0 * xi).sin_cos()
-    let sh1 = (2.0 * eta).sinh()
-    let ch1 = (1.0 + sh1 * sh1).sqrt()
-
-    let s2 = 2.0 * s1 * c1
-    let c2 = c1 * c1 - s1 * s1
-    let sh2 = 2.0 * sh1 * ch1
-    let ch2 = ch1 * ch1 + sh1 * sh1
-
-    let s3 = s2 * c1 + c2 * s1
-    let c3 = c2 * c1 - s2 * s1
-    let sh3 = sh2 * ch1 + ch2 * sh1
-    let ch3 = ch2 * ch1 + sh2 * sh1
-
-    let s4 = s3 * c1 + c3 * s1
-    let c4 = c3 * c1 - s3 * s1
-    let sh4 = sh3 * ch1 + ch3 * sh1
-    let ch4 = ch3 * ch1 + sh3 * sh1
-
-    let s5 = s4 * c1 + c4 * s1
-    let c5 = c4 * c1 - s4 * s1
-    let sh5 = sh4 * ch1 + ch4 * sh1
-    let ch5 = ch4 * ch1 + sh4 * sh1
-
-    let xi_p = xi
-        - BETA1 * s1 * ch1
-        - BETA2 * s2 * ch2
-        - BETA3 * s3 * ch3
-        - BETA4 * s4 * ch4
-        - BETA5 * s5 * ch5
-
-    let eta_p = eta
-        - BETA1 * c1 * sh1
-        - BETA2 * c2 * sh2
-        - BETA3 * c3 * sh3
-        - BETA4 * c4 * sh4
-        - BETA5 * c5 * sh5
-
-    let (sin_xi_p, cos_xi_p) = xi_p.sin_cos()
-    let sinh_eta_p = eta_p.sinh()
-    let cosh_eta_p = (1.0 + sinh_eta_p * sinh_eta_p).sqrt()
-
-    let sin_chi = (sin_xi_p / cosh_eta_p).clamp(-1.0, 1.0)
-    let chi = sin_chi.asin()
-
-    // Recurrence for sin(2*j*chi), j = 1..6.
-    let (cs1, cc1) = (2.0 * chi).sin_cos()
-    let cs2 = 2.0 * cs1 * cc1
-    let cc2 = cc1 * cc1 - cs1 * cs1
-    let cs3 = cs2 * cc1 + cc2 * cs1
-    let cc3 = cc2 * cc1 - cs2 * cs1
-    let cs4 = cs3 * cc1 + cc3 * cs1
-    let cc4 = cc3 * cc1 - cs3 * cs1
-    let cs5 = cs4 * cc1 + cc4 * cs1
-    let cc5 = cc4 * cc1 - cs4 * cs1
-    let cs6 = cs5 * cc1 + cc5 * cs1
-
-    let phi = chi
-        + DELTA1 * cs1
-        + DELTA2 * cs2
-        + DELTA3 * cs3
-        + DELTA4 * cs4
-        + DELTA5 * cs5
-        + DELTA6 * cs6
-
-    let dlon_rad = sinh_eta_p.atan2(cos_xi_p)
-    let lat_deg = phi * RAD_TO_DEG
-    let dlon_deg = dlon_rad * RAD_TO_DEG
-    if lat_deg.abs() > MAX_ABS_LAT_DEG + INV_DOMAIN_EPS_DEG || dlon_deg.abs() > MAX_ABS_DLON_DEG + INV_DOMAIN_EPS_DEG {
-        fail PlaneError.OutOfZoneRange
-    }
-
-    let lon_deg = wrap_delta_lon_deg(params.lon0_deg + dlon_deg)
-    GeoCoord { lat_deg, lon_deg, height_m: coord.z }
 }
 
 /// Benchmarks forward conversion on a fixed synthetic batch of 256 points in Zone IX.
