@@ -1,7 +1,7 @@
 ---
 id: A-7
 title: transfuse fits drawings in any length unit and can lock a known scale
-status: claimed
+status: done
 waits_on:
 agent: Antigravity, 2026-12-25T14:01:17Z
 ---
