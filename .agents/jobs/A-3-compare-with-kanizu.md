@@ -1,9 +1,9 @@
 ---
 id: A-3
 title: A repeatable comparison of the plane conversion in Blood, Rust and PROJ
-status: waiting
+status: claimed
 waits_on: A-2
-agent:
+agent: Antigravity, 2026-12-25T12:45:47Z
 ---
 
 # A-3: Compare the conversion with Kanizu
