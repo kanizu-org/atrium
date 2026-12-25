@@ -1,0 +1,37 @@
+# Blood type check, tests and lint on Linux.
+#
+# setup-blood reads the version from `workspace.blood` and checks the download against the
+# SHA-256 list published with that release. The action itself is pinned to Blood's v0.0.23
+# commit, so moving the project to a newer Blood only needs a change in `workspace.blood`.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (check, test, lint)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@f3fc22cb0beab5bef698feaf274a7d472deb61af # v0.0.23
+        with:
+          # Download and verify on every run instead of trusting a cached copy.
+          cache: "false"
+      - run: blood check
+      - run: blood test
+      # Optimized code takes a different path through the compiler, so test it too.
+      - run: blood test --release
+      - run: blood lint

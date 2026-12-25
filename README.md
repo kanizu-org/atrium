@@ -23,7 +23,7 @@ A modular **GIS, geodesy, and BIM** library suite written in [Blood](https://blo
 
 ## Quick Start
 
-Requires Blood `0.0.21` (pinned in `workspace.blood`).
+Requires Blood `0.0.23` (pinned in `workspace.blood`).
 
 ```sh
 blood check
