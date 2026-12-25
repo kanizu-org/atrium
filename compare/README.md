@@ -30,7 +30,7 @@ Counted scores come out of a script. Judged ones are someone's opinion and are m
 | | Score | How | Kind |
 |---|---|---|---|
 | **Results** | Acceptance cases passed | The same cases in both languages, checked against an independent library | Counted |
-| **Speed** | Time per item, one thread | `run.sh`: same input, versions take turns, fastest of 15 | Counted |
+| **Speed** | Time per item, on one thread unless the part is about more | `run.sh`: same input, versions take turns, fastest of 15 | Counted |
 | **Size** | Stripped shared library | `run.sh` | Counted |
 | **Code** | Hidden cases passed, times the compiler stopped the agent before its tests first passed, tokens, tool calls, lines of code | `ease/trial.py`, task `write`: a fresh agent writes the part from the spec | Counted |
 | **Build** | Seconds to check and lint, with an empty cache and after an edit | `ease/times.py` | Counted |
