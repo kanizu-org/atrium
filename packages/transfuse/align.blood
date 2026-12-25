@@ -1,0 +1,506 @@
+namespace transfuse
+
+const ALIGN_RAD_TO_DEG: f64 = 180.0 / std.f64.PI
+
+// Minimum squared spread (in m^2) required to distinguish non-coincident points.
+// Equivalent to points being at least ~1e-12 m apart.
+const MIN_SPREAD_SQ: f64 = 1.0e-24
+
+// Minimum normalized cross-covariance magnitude relative to sqrt(S_pp * S_qq)
+// required to determine a unique proper rotation (and positive scale when unlocked).
+const MIN_COVARIANCE_RATIO: f64 = 1.0e-15
+
+/// Errors returned by 2D similarity and RANSAC point alignment.
+@derive(Copy, Eq, Show)
+pub enum AlignError {
+    /// Fewer than two point pairs were supplied.
+    TooFewPoints { count: u64 }
+    /// A coordinate or option contained `NaN` or infinity.
+    NonFiniteInput
+    /// Points are coincident (all in one place) or admit no positive proper-rotation fit.
+    DegeneratePoints
+    /// RANSAC inlier tolerance was negative or non-finite.
+    InvalidTolerance
+    /// RANSAC iteration count was zero.
+    InvalidIterations
+    /// RANSAC found no valid 2-point hypothesis with at least two inliers.
+    NoConsensus
+}
+
+/// A correspondence between a drawing (`source`) point and a map (`target`) point, in metres.
+@derive(Copy)
+pub struct PointPair {
+    pub source: ProjectedCoord
+    pub target: ProjectedCoord
+}
+
+/// Proper 2D similarity transform (Helmert / Umeyama): `q = scale * R(rotation_rad) * p + (tx, ty)`.
+///
+/// Always orientation-preserving (`det(R) = +1`, `scale > 0`): never mirrors the drawing.
+@derive(Copy)
+pub struct Similarity2D {
+    /// Translation along X (easting), in metres.
+    pub tx: f64
+    /// Translation along Y (northing), in metres.
+    pub ty: f64
+    /// Counter-clockwise rotation angle in radians, in `(-pi, pi]`.
+    pub rotation_rad: f64
+    /// Uniform positive scale factor (`1.0` when scale is locked).
+    pub scale: f64
+}
+
+/// Options for least-squares 2D similarity fitting.
+@derive(Copy, Eq, Show)
+pub struct FitOptions {
+    /// When `true`, lock uniform scale to `1.0` (rigid move + turn only).
+    pub lock_scale: bool = false
+}
+
+/// Result of a least-squares 2D similarity fit.
+pub struct FitResult {
+    /// Fitted proper 2D similarity transform.
+    pub transform: Similarity2D
+    /// Euclidean residual distance (metres) left at each input point pair.
+    pub residuals: Vec<f64>
+    /// Root mean square of `residuals`, in metres.
+    pub rms: f64
+}
+
+/// Options for RANSAC robust 2D similarity fitting.
+@derive(Copy)
+pub struct RansacOptions {
+    /// Maximum Euclidean residual (metres) for a point pair to count as an inlier.
+    pub tolerance: f64
+    /// Number of random 2-point trials to evaluate.
+    pub iterations: u64
+    /// When `true`, lock uniform scale to `1.0` (rigid move + turn only).
+    pub lock_scale: bool = false
+}
+
+/// Result of a RANSAC robust 2D similarity fit.
+pub struct RansacResult {
+    /// Final transform refitted by least squares on all consensus inliers.
+    pub transform: Similarity2D
+    /// Euclidean residual distance (metres) left at every input pair `0..n`.
+    pub residuals: Vec<f64>
+    /// Root mean square residual (metres) over the consensus inliers.
+    pub rms: f64
+    /// Sorted 0-based indices of input pairs kept as inliers in the final fit.
+    pub inliers: Vec<u64>
+    /// Sorted 0-based indices of input pairs left out as outliers.
+    pub outliers: Vec<u64>
+}
+
+/// Source of pseudorandom `u64` words for RANSAC sampling.
+///
+/// Callers pass any deterministic or custom source via `provide { ... } { ... }`,
+/// keeping alignment pure Blood with no global state or host services.
+pub shareable service AlignRng {
+    /// Returns the next random `u64` word.
+    fn next_u64() -> u64
+}
+
+priv fn seeded_rng_state(seed: u64) -> std.sync.Shared<std.sync.Mutex<std.rand.Rng>> {
+    std.sync.Shared.new_mutex<std.rand.Rng>(std.rand.seeded(seed))
+}
+
+priv fn seeded_rng_release(move state: std.sync.Shared<std.sync.Mutex<std.rand.Rng>>) {
+    std.sync.Shared.release_mutex<std.rand.Rng>(move state)
+}
+
+/// Deterministic seeded `AlignRng` layer backed by `std.rand.Rng`.
+///
+/// Each `provide { AlignRng.Seeded(seed) } { ... }` creates fresh independent state,
+/// so the same seed always yields the exact same alignment result.
+pub layer AlignRng.Seeded(seed: u64): AlignRng {
+    let state: std.sync.Shared<std.sync.Mutex<std.rand.Rng>> = seeded_rng_state(seed)
+    defer seeded_rng_release(move state)
+    fn next_u64() -> u64 {
+        state.with_mutex { mut rng => rng.next() }
+    }
+}
+
+/// Applies `t` to a 2D plane coordinate in metres (`z` passes through unchanged).
+pub fn Similarity2D.apply(t: Similarity2D, p: ProjectedCoord) -> ProjectedCoord {
+    let (s, c) = t.rotation_rad.sin_cos()
+    let x = t.scale * (p.x * c - p.y * s) + t.tx
+    let y = t.scale * (p.x * s + p.y * c) + t.ty
+    ProjectedCoord { x, y, z: p.z }
+}
+
+/// Returns the Euclidean residual distance (metres) between `t.apply(pair.source)` and `pair.target`.
+pub fn Similarity2D.residual(t: Similarity2D, pair: PointPair) -> f64 {
+    let mapped = t.apply(pair.source)
+    (pair.target.x - mapped.x).hypot(pair.target.y - mapped.y)
+}
+
+/// Returns the counter-clockwise rotation angle in decimal degrees.
+pub fn Similarity2D.rotation_deg(t: Similarity2D) -> f64 {
+    t.rotation_rad * ALIGN_RAD_TO_DEG
+}
+
+/// Fits a proper 2D similarity transform (move, turn, and optional uniform scale)
+/// by two-pass centered least squares (2D Umeyama / Helmert).
+///
+/// Never mirrors the drawing (`det(R) = +1`, `scale > 0`).
+/// Centering around centroids preserves full precision even at coordinates 100 km+ from the origin.
+pub fn fit_similarity(pairs: [PointPair], opts: FitOptions) -> FitResult fails { AlignError } {
+    validate_pairs(pairs)?
+    let transform = solve_similarity_all(pairs, opts.lock_scale)?
+    evaluate_fit(transform, pairs)
+}
+
+/// Fits a proper 2D similarity transform robustly with RANSAC, dropping outlier correspondences.
+///
+/// Repeatedly samples random distinct pairs of correspondences using `AlignRng`, scores each
+/// candidate by inlier count (breaking ties by lower sum of squared inlier residuals), then
+/// refits by least squares on the winning consensus set and reports which points were left out.
+pub fn fit_ransac(
+    pairs: [PointPair],
+    opts: RansacOptions,
+) -> RansacResult needs { AlignRng } fails { AlignError } {
+    if !opts.tolerance.is_finite() || opts.tolerance < 0.0 {
+        fail AlignError.InvalidTolerance
+    }
+    if opts.iterations == 0u64 {
+        fail AlignError.InvalidIterations
+    }
+    validate_pairs(pairs)?
+    check_non_degenerate_spread(pairs)?
+
+    let n = pairs.len()
+    let has_best = false
+    let best_count: u64 = 0u64
+    let best_sq_err: f64 = std.f64.INFINITY
+    let best_transform = Similarity2D { tx: 0.0, ty: 0.0, rotation_rad: 0.0, scale: 1.0 }
+
+    for _ in 0u64..opts.iterations {
+        let i = draw_below(n)
+        let j_raw = draw_below(n - 1u64)
+        let j = if j_raw >= i { j_raw + 1u64 } else { j_raw }
+
+        let cand_res = try solve_pair(pairs[i], pairs[j], opts.lock_scale)
+        if cand_res is .Ok(cand) {
+            let (count, sq_err) = score_hypothesis(cand, pairs, opts.tolerance)
+            if count >= 2u64 && (!has_best || count > best_count || (count == best_count && sq_err < best_sq_err)) {
+                has_best = true
+                best_count = count
+                best_sq_err = sq_err
+                best_transform = cand
+            }
+        }
+    }
+
+    if !has_best {
+        fail AlignError.NoConsensus
+    }
+
+    let inliers = collect_inlier_indices(best_transform, pairs, opts.tolerance)
+    let refined = solve_similarity_subset(pairs, inliers.view_of(), opts.lock_scale)?
+
+    // One re-classification pass after refitting to recover any inliers narrowly missed
+    // by a noisy 2-point minimal sample, keeping it only if consensus does not shrink.
+    let refined_inliers = collect_inlier_indices(refined, pairs, opts.tolerance)
+    let final_transform = refined
+    let final_inliers = inliers
+    if refined_inliers.len() >= final_inliers.len() && refined_inliers.len() >= 2u64 {
+        let refit2 = try solve_similarity_subset(pairs, refined_inliers.view_of(), opts.lock_scale)
+        if refit2 is .Ok(t2) {
+            final_transform = t2
+            final_inliers = move refined_inliers
+        }
+    }
+
+    build_ransac_result(final_transform, pairs, move final_inliers)
+}
+
+priv fn is_finite_coord(c: ProjectedCoord) -> bool {
+    c.x.is_finite() && c.y.is_finite() && c.z.is_finite()
+}
+
+priv fn validate_pairs(pairs: [PointPair]) -> () fails { AlignError } {
+    let n = pairs.len()
+    if n < 2u64 {
+        fail AlignError.TooFewPoints { count: n }
+    }
+    for i in 0u64..n {
+        let pair = pairs[i]
+        if !is_finite_coord(pair.source) || !is_finite_coord(pair.target) {
+            fail AlignError.NonFiniteInput
+        }
+    }
+}
+
+priv fn check_non_degenerate_spread(pairs: [PointPair]) -> () fails { AlignError } {
+    let n = pairs.len()
+    let inv_n = 1.0 / n.to_f64()
+    let mx = 0.0
+    let my = 0.0
+    let mu = 0.0
+    let mv = 0.0
+    for i in 0u64..n {
+        let pair = pairs[i]
+        mx = mx + pair.source.x
+        my = my + pair.source.y
+        mu = mu + pair.target.x
+        mv = mv + pair.target.y
+    }
+    mx = mx * inv_n
+    my = my * inv_n
+    mu = mu * inv_n
+    mv = mv * inv_n
+
+    let spp = 0.0
+    let sqq = 0.0
+    for i in 0u64..n {
+        let pair = pairs[i]
+        let dx = pair.source.x - mx
+        let dy = pair.source.y - my
+        let du = pair.target.x - mu
+        let dv = pair.target.y - mv
+        spp = spp + dx * dx + dy * dy
+        sqq = sqq + du * du + dv * dv
+    }
+    if spp <= MIN_SPREAD_SQ || sqq <= MIN_SPREAD_SQ {
+        fail AlignError.DegeneratePoints
+    }
+}
+
+priv fn solve_from_sums(
+    mx: f64,
+    my: f64,
+    mu: f64,
+    mv: f64,
+    spp: f64,
+    sqq: f64,
+    cov_cos: f64,
+    cov_sin: f64,
+    lock_scale: bool,
+) -> Similarity2D fails { AlignError } {
+    if spp <= MIN_SPREAD_SQ || sqq <= MIN_SPREAD_SQ {
+        fail AlignError.DegeneratePoints
+    }
+    let r = cov_cos.hypot(cov_sin)
+    let scale_bound = (spp * sqq).sqrt() * MIN_COVARIANCE_RATIO
+    if !r.is_finite() || r <= scale_bound {
+        fail AlignError.DegeneratePoints
+    }
+    let rotation_rad = cov_sin.atan2(cov_cos)
+    let scale = if lock_scale { 1.0 } else { r / spp }
+    if !scale.is_finite() || scale <= 0.0 {
+        fail AlignError.DegeneratePoints
+    }
+    let (s, c) = rotation_rad.sin_cos()
+    let tx = mu - scale * (mx * c - my * s)
+    let ty = mv - scale * (mx * s + my * c)
+    if !tx.is_finite() || !ty.is_finite() {
+        fail AlignError.NonFiniteInput
+    }
+    Similarity2D { tx, ty, rotation_rad, scale }
+}
+
+priv fn solve_similarity_all(pairs: [PointPair], lock_scale: bool) -> Similarity2D fails { AlignError } {
+    let n = pairs.len()
+    let inv_n = 1.0 / n.to_f64()
+
+    let mx = 0.0
+    let my = 0.0
+    let mu = 0.0
+    let mv = 0.0
+    for i in 0u64..n {
+        let pair = pairs[i]
+        mx = mx + pair.source.x
+        my = my + pair.source.y
+        mu = mu + pair.target.x
+        mv = mv + pair.target.y
+    }
+    mx = mx * inv_n
+    my = my * inv_n
+    mu = mu * inv_n
+    mv = mv * inv_n
+
+    let spp = 0.0
+    let sqq = 0.0
+    let cov_cos = 0.0
+    let cov_sin = 0.0
+    for i in 0u64..n {
+        let pair = pairs[i]
+        let dx = pair.source.x - mx
+        let dy = pair.source.y - my
+        let du = pair.target.x - mu
+        let dv = pair.target.y - mv
+        spp = spp + dx * dx + dy * dy
+        sqq = sqq + du * du + dv * dv
+        cov_cos = cov_cos + dx * du + dy * dv
+        cov_sin = cov_sin + dx * dv - dy * du
+    }
+
+    solve_from_sums(mx, my, mu, mv, spp, sqq, cov_cos, cov_sin, lock_scale)?
+}
+
+priv fn solve_similarity_subset(
+    pairs: [PointPair],
+    indices: [u64],
+    lock_scale: bool,
+) -> Similarity2D fails { AlignError } {
+    let k = indices.len()
+    if k < 2u64 {
+        fail AlignError.TooFewPoints { count: k }
+    }
+    let inv_k = 1.0 / k.to_f64()
+
+    let mx = 0.0
+    let my = 0.0
+    let mu = 0.0
+    let mv = 0.0
+    for idx in 0u64..k {
+        let pair = pairs[indices[idx]]
+        mx = mx + pair.source.x
+        my = my + pair.source.y
+        mu = mu + pair.target.x
+        mv = mv + pair.target.y
+    }
+    mx = mx * inv_k
+    my = my * inv_k
+    mu = mu * inv_k
+    mv = mv * inv_k
+
+    let spp = 0.0
+    let sqq = 0.0
+    let cov_cos = 0.0
+    let cov_sin = 0.0
+    for idx in 0u64..k {
+        let pair = pairs[indices[idx]]
+        let dx = pair.source.x - mx
+        let dy = pair.source.y - my
+        let du = pair.target.x - mu
+        let dv = pair.target.y - mv
+        spp = spp + dx * dx + dy * dy
+        sqq = sqq + du * du + dv * dv
+        cov_cos = cov_cos + dx * du + dy * dv
+        cov_sin = cov_sin + dx * dv - dy * du
+    }
+
+    solve_from_sums(mx, my, mu, mv, spp, sqq, cov_cos, cov_sin, lock_scale)?
+}
+
+priv fn solve_pair(a: PointPair, b: PointPair, lock_scale: bool) -> Similarity2D fails { AlignError } {
+    let mx = 0.5 * (a.source.x + b.source.x)
+    let my = 0.5 * (a.source.y + b.source.y)
+    let mu = 0.5 * (a.target.x + b.target.x)
+    let mv = 0.5 * (a.target.y + b.target.y)
+
+    let dx = 0.5 * (b.source.x - a.source.x)
+    let dy = 0.5 * (b.source.y - a.source.y)
+    let du = 0.5 * (b.target.x - a.target.x)
+    let dv = 0.5 * (b.target.y - a.target.y)
+
+    let spp = 2.0 * (dx * dx + dy * dy)
+    let sqq = 2.0 * (du * du + dv * dv)
+    let cov_cos = 2.0 * (dx * du + dy * dv)
+    let cov_sin = 2.0 * (dx * dv - dy * du)
+
+    solve_from_sums(mx, my, mu, mv, spp, sqq, cov_cos, cov_sin, lock_scale)?
+}
+
+priv fn evaluate_fit(transform: Similarity2D, pairs: [PointPair]) -> FitResult {
+    let n = pairs.len()
+    let (s, c) = transform.rotation_rad.sin_cos()
+    let residuals: Vec<f64> = Vec.with_capacity<f64>(n)
+    let sq_sum = 0.0
+    for i in 0u64..n {
+        let pair = pairs[i]
+        let pred_x = transform.scale * (pair.source.x * c - pair.source.y * s) + transform.tx
+        let pred_y = transform.scale * (pair.source.x * s + pair.source.y * c) + transform.ty
+        let d = (pair.target.x - pred_x).hypot(pair.target.y - pred_y)
+        residuals.push(d)
+        sq_sum = sq_sum + d * d
+    }
+    let rms = (sq_sum / n.to_f64()).sqrt()
+    FitResult { transform, residuals, rms }
+}
+
+priv fn score_hypothesis(transform: Similarity2D, pairs: [PointPair], tolerance: f64) -> (u64, f64) {
+    let n = pairs.len()
+    let (s, c) = transform.rotation_rad.sin_cos()
+    let count: u64 = 0u64
+    let sq_err = 0.0
+    for i in 0u64..n {
+        let pair = pairs[i]
+        let pred_x = transform.scale * (pair.source.x * c - pair.source.y * s) + transform.tx
+        let pred_y = transform.scale * (pair.source.x * s + pair.source.y * c) + transform.ty
+        let ex = pair.target.x - pred_x
+        let ey = pair.target.y - pred_y
+        let d = ex.hypot(ey)
+        if d <= tolerance {
+            count = count + 1u64
+            sq_err = sq_err + d * d
+        }
+    }
+    (count, sq_err)
+}
+
+priv fn collect_inlier_indices(transform: Similarity2D, pairs: [PointPair], tolerance: f64) -> Vec<u64> {
+    let n = pairs.len()
+    let (s, c) = transform.rotation_rad.sin_cos()
+    let inliers: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let pair = pairs[i]
+        let pred_x = transform.scale * (pair.source.x * c - pair.source.y * s) + transform.tx
+        let pred_y = transform.scale * (pair.source.x * s + pair.source.y * c) + transform.ty
+        let d = (pair.target.x - pred_x).hypot(pair.target.y - pred_y)
+        if d <= tolerance {
+            inliers.push(i)
+        }
+    }
+    inliers
+}
+
+priv fn build_ransac_result(
+    transform: Similarity2D,
+    pairs: [PointPair],
+    move inliers: Vec<u64>,
+) -> RansacResult {
+    let n = pairs.len()
+    let (s, c) = transform.rotation_rad.sin_cos()
+    let residuals: Vec<f64> = Vec.with_capacity<f64>(n)
+    let outliers: Vec<u64> = Vec.with_capacity<u64>(n - inliers.len())
+    let inlier_sq_sum = 0.0
+    let inlier_pos: u64 = 0u64
+    let inlier_len = inliers.len()
+
+    for i in 0u64..n {
+        let pair = pairs[i]
+        let pred_x = transform.scale * (pair.source.x * c - pair.source.y * s) + transform.tx
+        let pred_y = transform.scale * (pair.source.x * s + pair.source.y * c) + transform.ty
+        let d = (pair.target.x - pred_x).hypot(pair.target.y - pred_y)
+        residuals.push(d)
+
+        if inlier_pos < inlier_len && inliers[inlier_pos] == i {
+            inlier_sq_sum = inlier_sq_sum + d * d
+            inlier_pos = inlier_pos + 1u64
+        } else {
+            outliers.push(i)
+        }
+    }
+
+    let rms = (inlier_sq_sum / inlier_len.to_f64()).sqrt()
+    RansacResult { transform, residuals, rms, inliers, outliers }
+}
+
+/// Unbiased uniform draw in `0..bound` using `AlignRng` (Lemire/rejection bound).
+@overflow(wrap)
+priv fn draw_below(bound: u64) -> u64 needs { AlignRng } {
+    if bound <= 1u64 {
+        return 0u64
+    }
+    // Reject values in the tail below `(2^64) % bound` to eliminate modulo bias.
+    let threshold = (0u64 - bound) % bound
+    loop () {
+        let word = AlignRng.next_u64()
+        if word >= threshold {
+            break word % bound
+        }
+        continue()
+    }
+}

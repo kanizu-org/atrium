@@ -1,7 +1,7 @@
 ---
 id: A-4
 title: transfuse fits a drawing to map points and ignores bad ones
-status: claimed
+status: done
 waits_on: A-1
 agent: Antigravity, 2026-12-25T12:31:07Z
 ---

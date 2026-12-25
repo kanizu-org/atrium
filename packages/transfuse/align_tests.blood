@@ -1,0 +1,370 @@
+namespace transfuse
+
+priv fn align_approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn angle_diff_rad(a: f64, b: f64) -> f64 {
+    let d = a - b
+    let two_pi = 2.0 * std.f64.PI
+    if d > std.f64.PI {
+        d - two_pi
+    } else if d <= -std.f64.PI {
+        d + two_pi
+    } else {
+        d
+    }
+}
+
+priv fn make_exact_pairs(
+    t: Similarity2D,
+    base_x: f64,
+    base_y: f64,
+    count: u64,
+) -> Vec<PointPair> {
+    let pairs: Vec<PointPair> = Vec.with_capacity<PointPair>(count)
+    for i in 0u64..count {
+        let fi = i.to_f64()
+        let sx = base_x + fi * 13.7 + ((i % 5u64).to_f64()) * 4.3
+        let sy = base_y + ((i % 7u64).to_f64()) * 19.1 - fi * 2.1
+        let src = ProjectedCoord { x: sx, y: sy, z: fi * 0.5 }
+        let dst = t.apply(src)
+        pairs.push(PointPair { source: src, target: dst })
+    }
+    pairs
+}
+
+test "align exact fit near origin and at 100 km offset" {
+    let true_t = Similarity2D {
+        tx: 100123.456,
+        ty: -99876.543,
+        rotation_rad: 0.7853981633974483, // +45 deg
+        scale: 1.025,
+    }
+
+    // Near origin.
+    let pairs_near = make_exact_pairs(true_t, 0.0, 0.0, 20u64)
+    let res_near = fit_similarity(pairs_near.view_of(), FitOptions { lock_scale: false })?
+    assert angle_diff_rad(res_near.transform.rotation_rad, true_t.rotation_rad).abs() < 1.0e-9
+    assert align_approx_eq(res_near.transform.scale, true_t.scale, 1.0e-9)
+    assert align_approx_eq(res_near.transform.tx, true_t.tx, 1.0e-6)
+    assert align_approx_eq(res_near.transform.ty, true_t.ty, 1.0e-6)
+    assert res_near.rms < 1.0e-9
+    assert res_near.residuals.len() == 20u64
+    for r in res_near.residuals {
+        assert r < 1.0e-9
+    }
+
+    // Coordinates around 100 km from the origin.
+    let pairs_far = make_exact_pairs(true_t, 100000.0, -100000.0, 20u64)
+    let res_far = fit_similarity(pairs_far.view_of(), FitOptions { lock_scale: false })?
+    assert angle_diff_rad(res_far.transform.rotation_rad, true_t.rotation_rad).abs() < 1.0e-9
+    assert align_approx_eq(res_far.transform.scale, true_t.scale, 1.0e-9)
+    assert align_approx_eq(res_far.transform.tx, true_t.tx, 1.0e-4)
+    assert align_approx_eq(res_far.transform.ty, true_t.ty, 1.0e-4)
+    assert res_far.rms < 1.0e-7
+
+    // Negative rotation angle near -pi wrap.
+    let true_neg = Similarity2D {
+        tx: -54321.25,
+        ty: 98765.75,
+        rotation_rad: -2.95,
+        scale: 0.75,
+    }
+    let pairs_neg = make_exact_pairs(true_neg, -100000.0, 100000.0, 15u64)
+    let res_neg = fit_similarity(pairs_neg.view_of(), lock_scale: false)?
+    assert angle_diff_rad(res_neg.transform.rotation_rad, true_neg.rotation_rad).abs() < 1.0e-9
+    assert align_approx_eq(res_neg.transform.scale, true_neg.scale, 1.0e-9)
+    assert res_neg.rms < 1.0e-7
+}
+
+test "align locked scale produces rigid transform and accurate residuals" {
+    let rigid = Similarity2D {
+        tx: 100250.0,
+        ty: 99750.0,
+        rotation_rad: -0.6108652381980153, // -35 deg
+        scale: 1.0,
+    }
+    let pairs = make_exact_pairs(rigid, 100000.0, 100000.0, 12u64)
+    let res = fit_similarity(pairs.view_of(), lock_scale: true)?
+    assert res.transform.scale == 1.0
+    assert angle_diff_rad(res.transform.rotation_rad, rigid.rotation_rad).abs() < 1.0e-9
+    assert align_approx_eq(res.transform.tx, rigid.tx, 1.0e-5)
+    assert align_approx_eq(res.transform.ty, rigid.ty, 1.0e-5)
+    assert res.rms < 1.0e-7
+
+    // When target is scaled by 2x, locking scale keeps scale == 1.0 and produces positive residuals.
+    let scaled = Similarity2D { tx: 10.0, ty: -5.0, rotation_rad: 0.3, scale: 2.0 }
+    let scaled_pairs = make_exact_pairs(scaled, 0.0, 0.0, 8u64)
+    let locked_res = fit_similarity(scaled_pairs.view_of(), lock_scale: true)?
+    assert locked_res.transform.scale == 1.0
+    assert angle_diff_rad(locked_res.transform.rotation_rad, 0.3).abs() < 1.0e-9
+    assert locked_res.rms > 1.0
+
+    // Verify RMS matches sqrt(mean(residuals^2)) and each residual matches transform.residual(pair).
+    let sq = 0.0
+    for i in 0u64..scaled_pairs.len() {
+        let d = locked_res.transform.residual(scaled_pairs[i])
+        assert align_approx_eq(locked_res.residuals[i], d, 1.0e-12)
+        sq = sq + d * d
+    }
+    assert align_approx_eq(locked_res.rms, (sq / scaled_pairs.len().to_f64()).sqrt(), 1.0e-12)
+}
+
+test "align never mirrors a reflected drawing" {
+    // Non-symmetric L-shape mirrored across the X axis: y -> -y.
+    let pairs: Vec<PointPair> = [
+        PointPair { source: projected_2d(0.0, 0.0), target: projected_2d(0.0, 0.0) },
+        PointPair { source: projected_2d(4.0, 0.0), target: projected_2d(4.0, 0.0) },
+        PointPair { source: projected_2d(4.0, 1.0), target: projected_2d(4.0, -1.0) },
+        PointPair { source: projected_2d(0.0, 3.0), target: projected_2d(0.0, -3.0) },
+    ]
+    let res = fit_similarity(pairs.view_of(), lock_scale: false)?
+    assert res.transform.scale > 0.0
+    // A proper similarity cannot match a mirrored L-shape with zero residual.
+    assert res.rms > 0.5
+
+    // Verify orientation preservation via signed area (cross product) of transformed basis vectors.
+    let p0 = res.transform.apply(projected_2d(0.0, 0.0))
+    let px = res.transform.apply(projected_2d(1.0, 0.0))
+    let py = res.transform.apply(projected_2d(0.0, 1.0))
+    let det = (px.x - p0.x) * (py.y - p0.y) - (px.y - p0.y) * (py.x - p0.x)
+    assert det > 0.0
+    assert align_approx_eq(det, res.transform.scale * res.transform.scale, 1.0e-12)
+}
+
+test "align ransac recovers known fit with 30 percent bad points across 100 fixed seeds" {
+    let true_t = Similarity2D {
+        tx: 100420.5,
+        ty: -98765.25,
+        rotation_rad: 1.15,
+        scale: 1.08,
+    }
+    let total: u64 = 50u64
+    let bad_count: u64 = 15u64 // 30% of 50
+    let tolerance = 0.05 // 5 cm
+
+    // Build 50 deterministic synthetic correspondences around 100 km from origin:
+    // 35 inliers with small synthetic noise (<= 1.5 cm) and 15 gross outliers (5..50 m off).
+    let data_rng = std.rand.seeded(0xA4_2026_1225u64)
+    let pairs: Vec<PointPair> = Vec.with_capacity<PointPair>(total)
+    for i in 0u64..total {
+        let sx = 100000.0 + (data_rng.unit() - 0.5) * 200.0
+        let sy = 100000.0 + (data_rng.unit() - 0.5) * 200.0
+        let src = ProjectedCoord { x: sx, y: sy, z: 0.0 }
+        let exact = true_t.apply(src)
+        let dst = if i < bad_count {
+            // Gross outlier shifted by 5 to 50 m in a random direction.
+            let ang = data_rng.unit() * 2.0 * std.f64.PI
+            let mag = 5.0 + data_rng.unit() * 45.0
+            ProjectedCoord {
+                x: exact.x + mag * ang.cos(),
+                y: exact.y + mag * ang.sin(),
+                z: 0.0,
+            }
+        } else {
+            // Inlier with <= 1 cm bounded perturbation.
+            let ang = data_rng.unit() * 2.0 * std.f64.PI
+            let mag = data_rng.unit() * 0.01
+            ProjectedCoord {
+                x: exact.x + mag * ang.cos(),
+                y: exact.y + mag * ang.sin(),
+                z: 0.0,
+            }
+        }
+        pairs.push(PointPair { source: src, target: dst })
+    }
+
+    let opts = RansacOptions {
+        tolerance,
+        iterations: 80u64,
+        lock_scale: false,
+    }
+
+    for seed in 1u64..=100u64 {
+        let res = provide { AlignRng.Seeded(seed) } {
+            fit_ransac(pairs.view_of(), opts)?
+        }
+        // All 35 inliers kept, all 15 bad points left out.
+        assert res.inliers.len() == total - bad_count
+        assert res.outliers.len() == bad_count
+        for k in 0u64..bad_count {
+            assert res.outliers[k] == k
+        }
+        assert res.rms <= tolerance
+
+        // Fitted transform maps every true inlier within tolerance of the ground-truth transform.
+        for i in bad_count..total {
+            let p_true = true_t.apply(pairs[i].source)
+            let p_fit = res.transform.apply(pairs[i].source)
+            assert (p_true.x - p_fit.x).hypot(p_true.y - p_fit.y) <= tolerance
+        }
+    }
+}
+
+test "align ransac with same seed is bitwise deterministic" {
+    let true_t = Similarity2D {
+        tx: 500.0,
+        ty: -250.0,
+        rotation_rad: -0.42,
+        scale: 1.0,
+    }
+    let pairs = make_exact_pairs(true_t, 0.0, 0.0, 20u64)
+    // Corrupt 6 points (30%).
+    pairs[1u64] = PointPair { source: pairs[1u64].source, target: projected_2d(9999.0, -8888.0) }
+    pairs[4u64] = PointPair { source: pairs[4u64].source, target: projected_2d(-7777.0, 6666.0) }
+    pairs[7u64] = PointPair { source: pairs[7u64].source, target: projected_2d(5555.0, 5555.0) }
+    pairs[11u64] = PointPair { source: pairs[11u64].source, target: projected_2d(-4444.0, -4444.0) }
+    pairs[15u64] = PointPair { source: pairs[15u64].source, target: projected_2d(3333.0, -2222.0) }
+    pairs[18u64] = PointPair { source: pairs[18u64].source, target: projected_2d(-1111.0, 2222.0) }
+
+    let opts = RansacOptions { tolerance: 0.01, iterations: 60u64, lock_scale: true }
+
+    let r1 = provide { AlignRng.Seeded(424242u64) } {
+        fit_ransac(pairs.view_of(), opts)?
+    }
+    let r2 = provide { AlignRng.Seeded(424242u64) } {
+        fit_ransac(pairs.view_of(), opts)?
+    }
+
+    assert r1.transform.tx == r2.transform.tx
+    assert r1.transform.ty == r2.transform.ty
+    assert r1.transform.rotation_rad == r2.transform.rotation_rad
+    assert r1.transform.scale == r2.transform.scale
+    assert r1.rms == r2.rms
+    assert r1.inliers == r2.inliers
+    assert r1.outliers == r2.outliers
+    assert r1.outliers == [1u64, 4u64, 7u64, 11u64, 15u64, 18u64]
+}
+
+test "align error handling for too few, coincident, non-finite, and invalid options" {
+    // Fewer than two points (0 and 1).
+    let empty: Vec<PointPair> = []
+    assert (try fit_similarity(empty.view_of(), FitOptions {})).err() == .Some(AlignError.TooFewPoints { count: 0u64 })
+    let r_empty = provide { AlignRng.Seeded(1u64) } {
+        try fit_ransac(empty.view_of(), RansacOptions { tolerance: 0.1, iterations: 10u64 })
+    }
+    assert r_empty.err() == .Some(AlignError.TooFewPoints { count: 0u64 })
+
+    let one: Vec<PointPair> = [
+        PointPair { source: projected_2d(1.0, 2.0), target: projected_2d(3.0, 4.0) },
+    ]
+    assert (try fit_similarity(one.view_of(), FitOptions {})).err() == .Some(AlignError.TooFewPoints { count: 1u64 })
+    let r_one = provide { AlignRng.Seeded(1u64) } {
+        try fit_ransac(one.view_of(), RansacOptions { tolerance: 0.1, iterations: 10u64 })
+    }
+    assert r_one.err() == .Some(AlignError.TooFewPoints { count: 1u64 })
+
+    // All source points in one place.
+    let same_src: Vec<PointPair> = [
+        PointPair { source: projected_2d(5.0, 5.0), target: projected_2d(0.0, 0.0) },
+        PointPair { source: projected_2d(5.0, 5.0), target: projected_2d(10.0, 0.0) },
+        PointPair { source: projected_2d(5.0, 5.0), target: projected_2d(0.0, 10.0) },
+    ]
+    assert (try fit_similarity(same_src.view_of(), FitOptions {})).err() == .Some(AlignError.DegeneratePoints)
+    assert (try fit_similarity(same_src.view_of(), lock_scale: true)).err() == .Some(AlignError.DegeneratePoints)
+    let r_same_src = provide { AlignRng.Seeded(1u64) } {
+        try fit_ransac(same_src.view_of(), RansacOptions { tolerance: 0.1, iterations: 10u64 })
+    }
+    assert r_same_src.err() == .Some(AlignError.DegeneratePoints)
+
+    // All target points in one place.
+    let same_dst: Vec<PointPair> = [
+        PointPair { source: projected_2d(0.0, 0.0), target: projected_2d(7.0, 8.0) },
+        PointPair { source: projected_2d(10.0, 0.0), target: projected_2d(7.0, 8.0) },
+        PointPair { source: projected_2d(0.0, 10.0), target: projected_2d(7.0, 8.0) },
+    ]
+    assert (try fit_similarity(same_dst.view_of(), FitOptions {})).err() == .Some(AlignError.DegeneratePoints)
+    assert (try fit_similarity(same_dst.view_of(), lock_scale: true)).err() == .Some(AlignError.DegeneratePoints)
+
+    // Non-finite coordinates (NaN and +/-Inf in source and target, including z).
+    let good = PointPair { source: projected_2d(0.0, 0.0), target: projected_2d(0.0, 0.0) }
+    let bad_pairs: [PointPair; 6] = [
+        PointPair { source: ProjectedCoord { x: std.f64.NAN, y: 1.0, z: 0.0 }, target: projected_2d(1.0, 1.0) },
+        PointPair { source: ProjectedCoord { x: 1.0, y: std.f64.INFINITY, z: 0.0 }, target: projected_2d(1.0, 1.0) },
+        PointPair { source: ProjectedCoord { x: 1.0, y: 1.0, z: std.f64.NAN }, target: projected_2d(1.0, 1.0) },
+        PointPair { source: projected_2d(1.0, 1.0), target: ProjectedCoord { x: std.f64.NEG_INFINITY, y: 1.0, z: 0.0 } },
+        PointPair { source: projected_2d(1.0, 1.0), target: ProjectedCoord { x: 1.0, y: std.f64.NAN, z: 0.0 } },
+        PointPair { source: projected_2d(1.0, 1.0), target: ProjectedCoord { x: 1.0, y: 1.0, z: std.f64.INFINITY } },
+    ]
+    for bad in bad_pairs {
+        let pair_list: Vec<PointPair> = [good, bad]
+        assert (try fit_similarity(pair_list.view_of(), FitOptions {})).err() == .Some(AlignError.NonFiniteInput)
+        let r_nf = provide { AlignRng.Seeded(1u64) } {
+            try fit_ransac(pair_list.view_of(), RansacOptions { tolerance: 0.1, iterations: 5u64 })
+        }
+        assert r_nf.err() == .Some(AlignError.NonFiniteInput)
+    }
+
+    // Invalid RANSAC options.
+    let valid_pairs: Vec<PointPair> = [
+        PointPair { source: projected_2d(0.0, 0.0), target: projected_2d(0.0, 0.0) },
+        PointPair { source: projected_2d(1.0, 0.0), target: projected_2d(1.0, 0.0) },
+    ]
+    let r_neg_tol = provide { AlignRng.Seeded(1u64) } {
+        try fit_ransac(valid_pairs.view_of(), RansacOptions { tolerance: -0.01, iterations: 5u64 })
+    }
+    assert r_neg_tol.err() == .Some(AlignError.InvalidTolerance)
+
+    let r_nan_tol = provide { AlignRng.Seeded(1u64) } {
+        try fit_ransac(valid_pairs.view_of(), RansacOptions { tolerance: std.f64.NAN, iterations: 5u64 })
+    }
+    assert r_nan_tol.err() == .Some(AlignError.InvalidTolerance)
+
+    let r_zero_iter = provide { AlignRng.Seeded(1u64) } {
+        try fit_ransac(valid_pairs.view_of(), RansacOptions { tolerance: 0.1, iterations: 0u64 })
+    }
+    assert r_zero_iter.err() == .Some(AlignError.InvalidIterations)
+
+    // Symmetric reflection of a square has zero proper-rotation cross-covariance -> DegeneratePoints.
+    let mirrored_square: Vec<PointPair> = [
+        PointPair { source: projected_2d(-1.0, -1.0), target: projected_2d(-1.0, 1.0) },
+        PointPair { source: projected_2d(1.0, -1.0), target: projected_2d(1.0, 1.0) },
+        PointPair { source: projected_2d(1.0, 1.0), target: projected_2d(1.0, -1.0) },
+        PointPair { source: projected_2d(-1.0, 1.0), target: projected_2d(-1.0, -1.0) },
+    ]
+    assert (try fit_similarity(mirrored_square.view_of(), FitOptions {})).err() == .Some(AlignError.DegeneratePoints)
+}
+
+priv layer FixedZeroRng: AlignRng {
+    fn next_u64() -> u64 {
+        0u64
+    }
+}
+
+test "align custom AlignRng layer, minimum 2-point fit, and z pass-through" {
+    let t = Similarity2D {
+        tx: 25.0,
+        ty: -40.0,
+        rotation_rad: std.f64.HALF_PI, // +90 deg
+        scale: 1.5,
+    }
+    assert align_approx_eq(t.rotation_deg(), 90.0, 1.0e-12)
+
+    let p0 = ProjectedCoord { x: 2.0, y: 3.0, z: 12.5 }
+    let p1 = ProjectedCoord { x: 10.0, y: -1.0, z: -4.25 }
+    let q0 = t.apply(p0)
+    let q1 = t.apply(p1)
+    assert q0.z == 12.5
+    assert q1.z == -4.25
+
+    // Minimum valid input: 2 points with least squares and with a custom stateless AlignRng layer.
+    let pairs: Vec<PointPair> = [
+        PointPair { source: p0, target: q0 },
+        PointPair { source: p1, target: q1 },
+    ]
+    let fit = fit_similarity(pairs.view_of(), FitOptions {})?
+    assert angle_diff_rad(fit.transform.rotation_rad, t.rotation_rad).abs() < 1.0e-9
+    assert align_approx_eq(fit.transform.scale, t.scale, 1.0e-9)
+    assert fit.rms < 1.0e-12
+
+    // Custom layer always returning 0 picks pair (0, 1) deterministically.
+    let ransac = provide { FixedZeroRng } {
+        fit_ransac(pairs.view_of(), RansacOptions { tolerance: 1.0e-6, iterations: 1u64 })?
+    }
+    assert ransac.inliers == [0u64, 1u64]
+    assert ransac.outliers.len() == 0u64
+    assert angle_diff_rad(ransac.transform.rotation_rad, t.rotation_rad).abs() < 1.0e-9
+    assert align_approx_eq(ransac.transform.scale, t.scale, 1.0e-9)
+    assert ransac.rms < 1.0e-12
+}
