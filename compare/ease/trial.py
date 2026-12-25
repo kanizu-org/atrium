@@ -61,6 +61,7 @@ def fill(text, language, part, meta=None):
     values = {
         **WORDS[language],
         **lang_extra,
+        **part.get("words", {}),
         "source": part["source"],
         "tests": part["tests"],
         "target": meta.get("target", "`label_point`"),
@@ -72,8 +73,9 @@ def fill(text, language, part, meta=None):
 
 
 def copy_package(part, to):
-    """The finished package, without its acceptance tests or build output."""
-    skip = shutil.ignore_patterns("target", ".blood", "Cargo.lock", Path(part["acceptance"]).name)
+    """The finished package, without its acceptance tests, build output or unrelated files."""
+    unrelated = part.get("leave_out", [])
+    skip = shutil.ignore_patterns("target", ".blood", "Cargo.lock", Path(part["acceptance"]).name, *unrelated)
     shutil.copytree(ROOT / part["package"], to, ignore=skip)
 
 
