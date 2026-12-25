@@ -1,0 +1,557 @@
+namespace plasma
+
+// Written by compare/step/cases.py. Change that file, not this one.
+
+priv fn plain(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    out.push_str(text)
+    out.into_vec()
+}
+
+priv fn hex(digits: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let value = 0u8
+    let half = false
+    for b in std.bytes.of_str(digits) {
+        let digit = if b <= '9' { b - '0' } else { b - 'a' + 10u8 }
+        if half {
+            out.push(value * 16u8 + digit)
+        } else {
+            value = digit
+        }
+        half = !half
+    }
+    out
+}
+
+priv fn repeated(before: str, piece: str, close: str, count: u64, after: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(0u64)
+    out.push_str(before)
+    for _ in 0u64..count {
+        out.push_str(piece)
+    }
+    for _ in 0u64..count {
+        out.push_str(close)
+    }
+    out.push_str(after)
+    out.into_vec()
+}
+
+priv fn show_value(mut out: std.text.Builder, value: StepValue) {
+    match value {
+        .Null => out.push_str("$$"),
+        .Derived => out.push_str("*"),
+        .Ref(id) => out.push_str("#${id}"),
+        .Integer(n) => out.push_str("i${n}"),
+        .Real(x) => {
+            out.push_str("r")
+            out.push_hex(x.to_bits(), 16u64, .Lower)
+        }
+        .Text(text) => {
+            out.push_str("'")
+            for c in text.chars() {
+                if c >= ' ' && c <= '~' && c != '\'' && c != '"' {
+                    out.push_char(c)
+                } else {
+                    out.push_str("{")
+                    out.push_u64(c.to_u64())
+                    out.push_str("}")
+                }
+            }
+            out.push_str("'")
+        }
+        .Enum(name) => out.push_str(".$name."),
+        .Binary(digits) => out.push_str("b$digits"),
+        .List(items) => show_values(mut out, items.view_of()),
+        .Typed { name, value: inner } => {
+            out.push_str(name)
+            show_values(mut out, inner.view_of())
+        }
+    }
+}
+
+priv fn show_values(mut out: std.text.Builder, values: [StepValue]) {
+    out.push_str("(")
+    for i in 0u64..values.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        show_value(mut out, values[i])
+    }
+    out.push_str(")")
+}
+
+priv fn show_file(file: StepFile) -> str {
+    let out = std.text.Builder.new()
+    for record in file.header {
+        if !out.is_empty() {
+            out.push_str(";")
+        }
+        out.push_str(record.name)
+        show_values(mut out, record.values.view_of())
+    }
+    for entity in file.entities {
+        if !out.is_empty() {
+            out.push_str(";")
+        }
+        out.push_str("#${entity.id}=")
+        for i in 0u64..entity.records.len() {
+            if i > 0u64 {
+                out.push_str("&")
+            }
+            out.push_str(entity.records[i].name)
+            show_values(mut out, entity.records[i].values.view_of())
+        }
+    }
+    out.finish()
+}
+
+priv fn expect_file(bytes: Vec<u8>, wanted: str) {
+    try {
+        assert show_file(read_step(bytes)?) == wanted
+    } catch {
+        StepError { kind, at } => assert "${kind} at ${at}" == wanted,
+    }
+}
+
+priv fn expect_error(bytes: Vec<u8>, wanted: StepErrorKind, wanted_at: u64) {
+    let found: Option<StepError> = .None
+    try {
+        let _ = read_step(bytes)?
+    } catch {
+        error => found = .Some(error),
+    }
+    assert found == .Some(StepError { kind: wanted, at: wanted_at })
+}
+
+priv fn kind_number(kind: StepErrorKind) -> u64 {
+    match kind {
+        .UnexpectedEnd => 0u64,
+        .UnexpectedCharacter => 1u64,
+        .InvalidNumber => 2u64,
+        .InvalidText => 3u64,
+        .DuplicateId => 4u64,
+        .TooDeep => 5u64,
+    }
+}
+
+@overflow(wrap)
+priv fn add_to_digest(mut digest: u64, number: u64) {
+    for i in 0u64..8u64 {
+        digest = (digest ^ ((number >> (i * 8u64)) & 255u64)) * 0x100000001B3u64
+    }
+}
+
+test "the example in the spec" {
+    expect_file(plain(r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('house.ifc','2026-12-26T09:00:00',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,2.5,-1.E-3));
+/* a comment */
+#7=IFCWALL('2O2Fr$t4X7Zf8NOew3FNr2',#2,'Au\X2\00DF\X0\enwand',$,$,#1,*,.STANDARD.);
+#12=IFCPROPERTYSINGLEVALUE('Breite',$,IFCLABEL('5\X\B2 \S\d'),$);
+#5=(NAMED_UNIT(*)SI_UNIT($,.METRE.));
+ENDSEC;
+END-ISO-10303-21;
+"#), r##"FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');FILE_NAME('house.ifc','2026-12-26T09:00:00',(''),(''),'','','');FILE_SCHEMA(('IFC4'));#1=IFCCARTESIANPOINT((r0000000000000000,r4004000000000000,rbf50624dd2f1a9fc));#7=IFCWALL('2O2Fr$t4X7Zf8NOew3FNr2',#2,'Au{223}enwand',$,$,#1,*,.STANDARD.);#12=IFCPROPERTYSINGLEVALUE('Breite',$,IFCLABEL('5{178} {228}'),$);#5=NAMED_UNIT(*)&SI_UNIT($,.METRE.)"##)
+}
+
+test "a file with nothing in it" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"#), r##""##)
+}
+
+test "blanks of every kind between any two tokens" {
+    expect_file(hex("092f2a2a2f49534f2d31303330332d3231203b202f2a202a202f202a2a202a2f0d0a4845414445520a3b4120282029203b454e44534543203b444154412f2a3b2a2f3b2331203d2041202f2a272a2f20282024202c202a2029203b20454e44534543203b20454e442d49534f2d31303330332d3231203b200a2f2a2a2a2f"), r##"A();#1=A($,*)"##)
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1 = ( A ( ) B ( ( ) , C ( 1 ) ) ) ;ENDSEC;END-ISO-10303-21;"#), r##"#1=A()&B((),C(i1))"##)
+    expect_file(hex("2f2afffe002a2f49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d4128293b454e445345433b454e442d49534f2d31303330332d32313b"), r##"#1=A()"##)
+}
+
+test "several data sections" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#3=A();ENDSEC;DATA;ENDSEC;DATA;#2=B(#3);ENDSEC;END-ISO-10303-21;"#), r##"#3=A();#2=B(#3)"##)
+}
+
+test "header records keep their order and names" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;B(1);A((2),'x');B();ENDSECX(3);ENDSE();!OWN(4);ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"#), r##"B(i1);A((i2),'x');B();ENDSECX(i3);ENDSE();!OWN(i4)"##)
+}
+
+test "integers up to both limits" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(0,-0,+3,-12,007,9223372036854775807,-9223372036854775808,+9223372036854775807,00000000000000000000000012);ENDSEC;END-ISO-10303-21;"#), r##"#1=A(i0,i0,i3,i-12,i7,i9223372036854775807,i-9223372036854775808,i9223372036854775807,i12)"##)
+}
+
+test "reals round to the closest number" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1.,-0.5,+2.25,1.5E-3,1.E3,1.E+3,0.1,0.30000000000000004,00012.50,-0.);ENDSEC;END-ISO-10303-21;"#), r##"#1=A(r3ff0000000000000,rbfe0000000000000,r4002000000000000,r3f589374bc6a7efa,r408f400000000000,r408f400000000000,r3fb999999999999a,r3fd3333333333334,r4029000000000000,r8000000000000000)"##)
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(3.14159265358979323846264338327950288,9007199254740993.,9007199254740992.99999999,123456789012345678901234567890.);ENDSEC;END-ISO-10303-21;"#), r##"#1=A(r400921fb54442d18,r4340000000000000,r4340000000000000,r45f8ee90ff6c373e)"##)
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1.7976931348623157E308,4.9E-324,2.4703282292062327E-324,2.4703282292062328E-324,1.E-400,2.2250738585072011E-308,-1.E-9999999999,0.E99999999999);ENDSEC;END-ISO-10303-21;"#), r##"#1=A(r7fefffffffffffff,r0000000000000001,r0000000000000000,r0000000000000001,r0000000000000000,r000fffffffffffff,r8000000000000000,r0000000000000000)"##)
+}
+
+test "reals with a million digits" {
+    expect_file(repeated(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(0."#, r#"0"#, r#""#, 1000000u64, r#"25E1000001);ENDSEC;END-ISO-10303-21;"#), r##"#1=A(r4004000000000000)"##)
+    expect_file(repeated(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(-25"#, r#"0"#, r#""#, 1000000u64, r#".E-1000001);ENDSEC;END-ISO-10303-21;"#), r##"#1=A(rc004000000000000)"##)
+    expect_file(repeated(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(0."#, r#"0"#, r#""#, 100000u64, r#"1);ENDSEC;END-ISO-10303-21;"#), r##"#1=A(r0000000000000000)"##)
+    expect_file(repeated(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(-0."#, r#"0"#, r#""#, 2000u64, r#"E99999999999999999999999999999999999999999);ENDSEC;END-ISO-10303-21;"#), r##"#1=A(r8000000000000000)"##)
+    expect_file(repeated(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(0."#, r#"0"#, r#""#, 2000u64, r#"1E-99999999999999999999999999999999999999999);ENDSEC;END-ISO-10303-21;"#), r##"#1=A(r0000000000000000)"##)
+    expect_file(repeated(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(9007199254740993."#, r#"0"#, r#""#, 5000u64, r#"1);ENDSEC;END-ISO-10303-21;"#), r##"#1=A(r4340000000000001)"##)
+}
+
+test "record numbers up to the limit" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#18446744073709551615=A(#18446744073709551615,#0,#007);#0=B();#007=C();ENDSEC;END-ISO-10303-21;"#), r##"#18446744073709551615=A(#18446744073709551615,#0,#7);#0=B();#7=C()"##)
+}
+
+test "enums and binaries" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(.T.,.F.,.STANDARD.,._A9_.,.ENDSEC.,"0","3FF","0123456789ABCDEF");ENDSEC;END-ISO-10303-21;"#), r##"#1=A(.T.,.F.,.STANDARD.,._A9_.,.ENDSEC.,b0,b3FF,b0123456789ABCDEF)"##)
+}
+
+test "typed values" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(IFCLABEL('x'),!OWN($),A(B(C(1))),A((1,2)),(IFCREAL(1.),IFCREAL(2.)),A(#3));ENDSEC;END-ISO-10303-21;"#), r##"#1=A(IFCLABEL('x'),!OWN($),A(B(C(i1))),A((i1,i2)),(IFCREAL(r3ff0000000000000),IFCREAL(r4000000000000000)),A(#3))"##)
+}
+
+test "nested lists, empty ones too" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A((),(()),((),()),((1,(2.)),('a')));ENDSEC;END-ISO-10303-21;"#), r##"#1=A((),(()),((),()),((i1,(r4000000000000000)),('a')))"##)
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A();ENDSEC;END-ISO-10303-21;"#), r##"#1=A()"##)
+}
+
+test "several records in one entity" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#5=(NAMED_UNIT(*)SI_UNIT($,.METRE.));#6=(A());#7=A();#8=(A()A()A(1));ENDSEC;END-ISO-10303-21;"#), r##"#5=NAMED_UNIT(*)&SI_UNIT($,.METRE.);#6=A();#7=A();#8=A()&A()&A(i1)"##)
+}
+
+test "names with digits, underscores and a leading !" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=_();#2=A_1_B2();#3=!OWN_9(!OWN(1));#4=ENDSEC();#5=DATA();ENDSEC;END-ISO-10303-21;"#), r##"#1=_();#2=A_1_B2();#3=!OWN_9(!OWN(i1));#4=ENDSEC();#5=DATA()"##)
+}
+
+test "text stands for itself" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('','a','a b;c,(d)#1=/*e*/ $ * "',' ~');ENDSEC;END-ISO-10303-21;"#), r##"#1=A('','a','a b;c,(d)#1=/*e*/ $ * {34}',' ~')"##)
+    expect_file(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d4128274175c39f656e77616e64272c27e5a381e381a8e5ba8a272c27f09f8fa0272c27617fc280c2a027293b454e445345433b454e442d49534f2d31303330332d32313b"), r##"#1=A('Au{223}enwand','{22721}{12392}{24202}','{127968}','a{127}{128}{160}')"##)
+    expect_file(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d4128276f6e650d0a74776f0a74687265650d272c270a27293b454e445345433b454e442d49534f2d31303330332d32313b"), r##"#1=A('onetwothree','')"##)
+}
+
+test "doubled quotes and backslashes in text" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('''','''''','it''s','a''','''a','\\','\\\\','\\X\\E4','\\''','C:\\new');ENDSEC;END-ISO-10303-21;"#), r##"#1=A('{39}','{39}{39}','it{39}s','a{39}','{39}a','\','\\','\X\E4','\{39}','C:\new')"##)
+}
+
+test "text with X, S and PA" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X\E4','\X\00\X\7F\X\FF','5\X\B2','\X\27','\X\5C\X\5C');ENDSEC;END-ISO-10303-21;"#), r##"#1=A('{228}','{0}{127}{255}','5{178}','{39}','\\')"##)
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\S\d','\S\ ','\S\~','\S\'','\S\'''','\S\\','\S\\\\','\PA\\S\D\PA\','a\PA\b');ENDSEC;END-ISO-10303-21;"#), r##"#1=A('{228}','{160}','{254}','{167}','{167}{39}','{220}','{220}\','{196}','ab')"##)
+}
+
+test "text with X2 and X4" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X2\58C1\X0\','Au\X2\00DF\X0\en','\X2\58C15E8A\X0\\X2\0041\X0\');ENDSEC;END-ISO-10303-21;"#), r##"#1=A('{22721}','Au{223}en','{22721}{24202}A')"##)
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X2\D83CDFE0\X0\','\X2\0041D83CDFE00042\X0\','\X2\DBFFDFFF\X0\','\X2\D800DC00\X0\','\X2\0000FFFFD7FFE000\X0\');ENDSEC;END-ISO-10303-21;"#), r##"#1=A('{127968}','A{127968}B','{1114111}','{65536}','{0}{65535}{55295}{57344}')"##)
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X4\0001F3E0\X0\','\X4\0001F3E000000041\X0\','\X4\0010FFFF\X0\','\X4\0000D7FF0000E000\X0\');ENDSEC;END-ISO-10303-21;"#), r##"#1=A('{127968}','{127968}A','{1114111}','{55295}{57344}')"##)
+}
+
+test "nesting up to the limit" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((())))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));ENDSEC;END-ISO-10303-21;"#), r##"#1=A(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((())))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))"##)
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((A(1))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));ENDSEC;END-ISO-10303-21;"#), r##"#1=A(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((A(i1))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))"##)
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A($))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));ENDSEC;END-ISO-10303-21;"#), r##"#1=A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A($))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))"##)
+}
+
+test "a comment ends at the first */" {
+    expect_file(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;/* /* */#1=A();/***//**/#2=B(/*)*/);/*/*/ENDSEC;END-ISO-10303-21;"#), r##"#1=A();#2=B()"##)
+}
+
+test "the fixed words must be there" {
+    expect_error(plain(r#""#), .UnexpectedEnd, 0u64)
+    expect_error(plain(r#"  "#), .UnexpectedEnd, 2u64)
+    expect_error(plain(r#"ISO-10303-22;HEADER;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 11u64)
+    expect_error(plain(r#"iso-10303-21;"#), .UnexpectedCharacter, 0u64)
+    expect_error(plain(r#"ISO -10303-21;"#), .UnexpectedCharacter, 3u64)
+    expect_error(plain(r#"ISO-10303-21 HEADER;"#), .UnexpectedCharacter, 13u64)
+    expect_error(plain(r#"ISO-10303-21;DATA;ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 13u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;DATA;ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 24u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 27u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 27u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC();ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 26u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;#1=A();ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 20u64)
+    expect_error(hex("efbbbf49534f2d31303330332d32313b4845414445523b454e445345433b444154413b454e445345433b454e442d49534f2d31303330332d32313b"), .UnexpectedCharacter, 0u64)
+}
+
+test "data sections and the end" {
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;A();ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 32u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A();EMDSEC;ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 40u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;ENDSEC;DATX;ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 42u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;ENDSEC;#1=A();"#), .UnexpectedCharacter, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;ENDSEC;ENDSEC;"#), .UnexpectedCharacter, 42u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;ENDSEC;END-ISO-10303-21; x"#), .UnexpectedCharacter, 57u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;ISO-10303-21;HEADER;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 56u64)
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b454e445345433b454e442d49534f2d31303330332d32313b00"), .UnexpectedCharacter, 56u64)
+}
+
+test "a comment that never ends, or a lone slash" {
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;/* #1=A();ENDSEC;END-ISO-10303-21;"#), .UnexpectedEnd, 66u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;/*/"#), .UnexpectedEnd, 59u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;/*"#), .UnexpectedEnd, 58u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;/"#), .UnexpectedEnd, 57u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;/ #1=A();ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 32u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;//ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 32u64)
+}
+
+test "records with something missing" {
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1;ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 34u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=;ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 35u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A;ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 36u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A()ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#=A();ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 33u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;# 1=A();ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 33u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=();ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 36u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=(A();ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=(A(),B());ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=((A()));ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 36u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=(A()B);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 40u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=a();ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 35u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A b();ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=1A();ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 35u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=! A();ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 36u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=!!A();ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 36u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#-1=A();ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 33u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1x=A();ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 34u64)
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313dc38428293b454e445345433b454e442d49534f2d31303330332d32313b"), .UnexpectedCharacter, 35u64)
+}
+
+test "lists and typed values with something missing" {
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(,);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1,);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(,1);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1 2);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A((1);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 40u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1));ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(A);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(A());ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(A(1,2));ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 40u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(A 1);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(a);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(-);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(&);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('''''''a);ENDSEC;END-ISO-10303-21;"#), .UnexpectedEnd, 71u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('a' 'b');ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 41u64)
+}
+
+test "numbers written wrong" {
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(+);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(- 1);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(--1);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(.5);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(-.5);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1.5E);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 41u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1.5E+);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 42u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1.5X);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 40u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1.5e3);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 40u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1E5);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1.5.2);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 40u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1.5E3.0);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 42u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1.5E 3);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 41u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(0x10);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1_000);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(#);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(#A);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(#+1);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(# 1);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+}
+
+test "numbers that are too large" {
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(9223372036854775808);ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1,-9223372036854775809);ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(+9223372036854775808);ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(99999999999999999999999999);ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(18446744073709551616);ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(99999999999999999999X);ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1.8E308);ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1,-1.E309);ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1.7976931348623159E308);ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1.E99999999999999999999);ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999.);ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 37u64)
+    expect_error(repeated(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1"#, r#"0"#, r#""#, 2000u64, r#".E1000000);ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 37u64)
+    expect_error(repeated(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1"#, r#"0"#, r#""#, 2000u64, r#".E99999999999999999999999999999999999999999);ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(#18446744073709551616);ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(#99999999999999999999999);ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 37u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#18446744073709551616=A();ENDSEC;END-ISO-10303-21;"#), .InvalidNumber, 32u64)
+}
+
+test "enums and binaries written wrong" {
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(..);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(.T);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(. T.);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(.T .);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(.t.);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(.1.);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(.!T.);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(.A-B.);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A("");ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A("4");ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A("0a");ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A("0G");ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A("0);ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(" 0");ENDSEC;END-ISO-10303-21;"#), .UnexpectedCharacter, 38u64)
+}
+
+test "text with a wrong form" {
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('a\b');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\n');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('ab\X\4');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 40u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X\e4');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X\4G');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\x\E4');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X3\0041\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\S');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d4128275c535cc3a427293b454e445345433b454e442d49534f2d31303330332d32313b"), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\S\
+');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d4128275c535c7f27293b454e445345433b454e442d49534f2d31303330332d32313b"), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\PB\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\PA');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\P\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+}
+
+test "text with a wrong X2 or X4" {
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X2\\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X2\004\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X2\00e4\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X2\0041');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X2\0041\X2\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X2\0041\X0');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X2\0041
+0042\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('xy\X2\D83C\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 40u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X2\D83C0041\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X2\D83CD83C\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X2\D83CE000\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X2\0041DFE0\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X2\D83C\X0\\X2\DFE0\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X4\\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X4\1F3E0\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X4\00110000\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X4\0000D83C0000DFE0\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('\X4\FFFFFFFF\X0\');ENDSEC;END-ISO-10303-21;"#), .InvalidText, 38u64)
+}
+
+test "text with bytes that can't be there" {
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d41282761096227293b454e445345433b454e442d49534f2d31303330332d32313b"), .InvalidText, 39u64)
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d4128270027293b454e445345433b454e442d49534f2d31303330332d32313b"), .InvalidText, 38u64)
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d41282761621f27293b454e445345433b454e442d49534f2d31303330332d32313b"), .InvalidText, 40u64)
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d4128276162ff27293b454e445345433b454e442d49534f2d31303330332d32313b"), .InvalidText, 40u64)
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d412827e427293b454e445345433b454e442d49534f2d31303330332d32313b"), .InvalidText, 38u64)
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d41282761c327293b454e445345433b454e442d49534f2d31303330332d32313b"), .InvalidText, 39u64)
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d412827c3a48027293b454e445345433b454e442d49534f2d31303330332d32313b"), .InvalidText, 40u64)
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d412827c0af27293b454e445345433b454e442d49534f2d31303330332d32313b"), .InvalidText, 38u64)
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d412827e080af27293b454e445345433b454e442d49534f2d31303330332d32313b"), .InvalidText, 38u64)
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d412827eda0bc27293b454e445345433b454e442d49534f2d31303330332d32313b"), .InvalidText, 38u64)
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d412827f490808027293b454e445345433b454e442d49534f2d31303330332d32313b"), .InvalidText, 38u64)
+    expect_error(hex("49534f2d31303330332d32313b4845414445523b454e445345433b444154413b23313d412827f09f8f27293b454e445345433b454e442d49534f2d31303330332d32313b"), .InvalidText, 38u64)
+}
+
+test "record numbers that were already used" {
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A();#2=A();#1=A();ENDSEC;END-ISO-10303-21;"#), .DuplicateId, 46u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A();#01=A();ENDSEC;END-ISO-10303-21;"#), .DuplicateId, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A();#1ENDSEC;END-ISO-10303-21;"#), .DuplicateId, 39u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(); #1 xENDSEC;END-ISO-10303-21;"#), .DuplicateId, 40u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A();ENDSEC;DATA;#1=A();ENDSEC;END-ISO-10303-21;"#), .DuplicateId, 51u64)
+}
+
+test "nesting past the limit" {
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((()))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));ENDSEC;END-ISO-10303-21;"#), .TooDeep, 100u64)
+    expect_error(repeated(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A"#, r#"("#, r#")"#, 5001u64, r#";ENDSEC;END-ISO-10303-21;"#), .TooDeep, 100u64)
+    expect_error(repeated(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A"#, r#"("#, r#""#, 100001u64, r#");ENDSEC;END-ISO-10303-21;"#), .TooDeep, 100u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A($)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));ENDSEC;END-ISO-10303-21;"#), .TooDeep, 164u64)
+    expect_error(repeated(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1="#, r#"A("#, r#""#, 50001u64, r#");ENDSEC;END-ISO-10303-21;"#), .TooDeep, 164u64)
+    expect_error(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=(A((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((())))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));ENDSEC;END-ISO-10303-21;"#), .TooDeep, 101u64)
+}
+
+test "a file cut off anywhere has ended too soon" {
+    let whole = plain(r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('house.ifc','2026-12-26T09:00:00',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,2.5,-1.E-3));
+/* a comment */
+#7=IFCWALL('2O2Fr$t4X7Zf8NOew3FNr2',#2,'Au\X2\00DF\X0\enwand',$,$,#1,*,.STANDARD.);
+#12=IFCPROPERTYSINGLEVALUE('Breite',$,IFCLABEL('5\X\B2 \S\d'),$);
+#5=(NAMED_UNIT(*)SI_UNIT($,.METRE.));
+ENDSEC;
+END-ISO-10303-21;
+"#)
+    let size = whole.len() - 1u64
+    let skip: Vec<u64> = [285u64, 286u64, 287u64, 288u64, 289u64, 290u64, 291u64, 292u64, 293u64, 294u64, 295u64, 376u64, 377u64, 378u64, 379u64, 382u64, 383u64, 384u64]
+    for cut in 0u64..size {
+        if skip.contains(cut) {
+            continue
+        }
+        expect_error(whole[..cut].to_vec(), .UnexpectedEnd, cut)
+    }
+}
+
+test "any one byte changed gives the right error" {
+    let whole = plain(r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('house.ifc','2026-12-26T09:00:00',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,2.5,-1.E-3));
+/* a comment */
+#7=IFCWALL('2O2Fr$t4X7Zf8NOew3FNr2',#2,'Au\X2\00DF\X0\enwand',$,$,#1,*,.STANDARD.);
+#12=IFCPROPERTYSINGLEVALUE('Breite',$,IFCLABEL('5\X\B2 \S\d'),$);
+#5=(NAMED_UNIT(*)SI_UNIT($,.METRE.));
+ENDSEC;
+END-ISO-10303-21;
+"#)
+    let skip: Vec<u64> = [98652u64, 98755u64]
+    let swaps = hex("273b28292c2341312e2f2a5c202224c3")
+    let digest = 0xCBF29CE484222325u64
+    let count = 0u64
+    for at in 0u64..whole.len() {
+        let bytes = whole.clone()
+        for b in swaps {
+            if skip.contains(at * 256u64 + b.to_u64()) {
+                continue
+            }
+            bytes[at] = b
+            count += 1u64
+            try {
+                let _ = read_step(bytes)?
+                add_to_digest(mut digest, 9u64)
+                add_to_digest(mut digest, 0u64)
+            } catch {
+                StepError { kind, at: place } => {
+                    add_to_digest(mut digest, kind_number(kind))
+                    add_to_digest(mut digest, place)
+                }
+            }
+        }
+    }
+    assert count == 7294u64
+    assert digest == 0x9c3a89da3ab0d135u64
+}
+
+test "find an entity by its number" {
+    let file = read_step(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#40=WALL(#3,(#99,(#7,#98)));#3=POINT(1.);#50=(WALL(#40)DOOR(LINK(#97)));#7=DOOR(#99,#5,#7);#2=WALLS();#8=(DOOR()DOOR());#0=!WALL(#1);ENDSEC;END-ISO-10303-21;"#))?
+    assert file.find(3u64) is .Some(entity) && entity.id == 3u64 && entity.records[0u64].name == "POINT"
+    assert file.find(0u64) is .Some(entity) && entity.records[0u64].name == "!WALL"
+    assert file.find(50u64) is .Some(entity) && entity.records.len() == 2u64
+    assert file.find(1u64) is .None
+    assert file.find(99u64) is .None
+    assert file.find(u64.MAX) is .None
+}
+
+test "numbers of all entities of a type" {
+    let file = read_step(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#40=WALL(#3,(#99,(#7,#98)));#3=POINT(1.);#50=(WALL(#40)DOOR(LINK(#97)));#7=DOOR(#99,#5,#7);#2=WALLS();#8=(DOOR()DOOR());#0=!WALL(#1);ENDSEC;END-ISO-10303-21;"#))?
+    assert file.ids_of_type("WALL") == [40u64, 50u64]
+    assert file.ids_of_type("DOOR") == [50u64, 7u64, 8u64]
+    assert file.ids_of_type("wall").is_empty()
+    assert file.ids_of_type("LINK").is_empty()
+    assert file.ids_of_type("").is_empty()
+}
+
+test "references to nothing" {
+    let file = read_step(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#40=WALL(#3,(#99,(#7,#98)));#3=POINT(1.);#50=(WALL(#40)DOOR(LINK(#97)));#7=DOOR(#99,#5,#7);#2=WALLS();#8=(DOOR()DOOR());#0=!WALL(#1);ENDSEC;END-ISO-10303-21;"#))?
+    assert file.missing_refs() == [1u64, 5u64, 97u64, 98u64, 99u64]
+    let whole = read_step(plain(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(#2);#2=A(#1);ENDSEC;END-ISO-10303-21;"#))?
+    assert whole.missing_refs().is_empty()
+}

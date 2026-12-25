@@ -1,0 +1,43 @@
+namespace atrium_step_cabi
+
+// Adds up what a file holds, so that two readers can be compared: how many values, and a sum
+// of their numbers, bits and lengths.
+priv fn tally(values: [plasma.StepValue], mut count: u64, mut sum: u64) {
+    for value in values {
+        count += 1u64
+        match value {
+            .Null => sum = sum.wrapping_add(1u64),
+            .Derived => sum = sum.wrapping_add(2u64),
+            .Ref(id) => sum = sum.wrapping_add(id),
+            .Integer(n) => sum = sum.wrapping_add(n.to_u64()),
+            .Real(x) => sum = sum.wrapping_add(x.to_bits()),
+            .Text(text) => sum = sum.wrapping_add(text.len()),
+            .Enum(name) => sum = sum.wrapping_add(name.len()),
+            .Binary(digits) => sum = sum.wrapping_add(digits.len()),
+            .List(items) => tally(items.view_of(), mut count, mut sum),
+            .Typed { value: inner, .. } => tally(inner.view_of(), mut count, mut sum),
+        }
+    }
+}
+
+/// Reads a STEP file and reports how many values its entities hold and a sum over them.
+///
+/// Returns `0`, or `-1` when it can't be read.
+@export("atrium_step_read")
+pub fn atrium_step_read(bytes: [u8], mut out_count: u64, mut out_sum: u64) -> i32 {
+    try {
+        let file = plasma.read_step(bytes)?
+        let count = 0u64
+        let sum = 0u64
+        for entity in file.entities {
+            for record in entity.records {
+                tally(record.values.view_of(), mut count, mut sum)
+            }
+        }
+        out_count = count
+        out_sum = sum
+        0i32
+    } catch {
+        plasma.StepError { .. } => -1i32,
+    }
+}

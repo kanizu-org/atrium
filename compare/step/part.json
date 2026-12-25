@@ -1,0 +1,39 @@
+{
+  "target": "`read_step`",
+  "summary": "reads STEP files, the text format of IFC",
+  "blood": {
+    "package": "packages/plasma",
+    "source": "step.blood",
+    "tests": "step_tests.blood",
+    "acceptance": "packages/plasma/step_acceptance_tests.blood",
+    "change_acceptance": "compare/step/change/only_tests.blood",
+    "edit": [
+      "        code = code * 16u32 + digit\n",
+      "        code = code * 16u32 + digit + 0u32\n"
+    ],
+    "leave_out": [
+      "wkb*.blood"
+    ],
+    "words": {
+      "signature": "read_step_only(bytes: [u8], names: [str]) -> StepFile fails { StepError }",
+      "count": "skipped(file: StepFile) -> u64",
+      "count_name": "StepFile.skipped"
+    }
+  },
+  "rust": {
+    "package": "compare/step/rust",
+    "source": "src/lib.rs",
+    "tests": "tests/step.rs",
+    "acceptance": "compare/step/rust/tests/acceptance.rs",
+    "change_acceptance": "compare/step/change/only.rs",
+    "edit": [
+      "            code = code * 16 + hex_digit(self.byte()?).ok_or(invalid)?;\n",
+      "            code = code * 16 + hex_digit(self.byte()?).ok_or(invalid)? + 0;\n"
+    ],
+    "words": {
+      "signature": "read_step_only(bytes: &[u8], names: &[&str]) -> Result<StepFile, StepError>",
+      "count": "skipped(&self) -> usize",
+      "count_name": "StepFile::skipped"
+    }
+  }
+}
