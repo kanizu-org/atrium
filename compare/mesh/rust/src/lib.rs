@@ -45,370 +45,498 @@ pub const MAX_GRID: i32 = 500_000_000;
 ///
 /// `ring_ends` holds, for each ring, the position in `points` just after its last corner. All
 /// edges are kept, no points are added, and the triangles are as far from slivers as that allows.
+///
+/// How it works: triangulate all corners as if there were no rings (divide and conquer), put the
+/// ring edges in one by one in a random order, and collect the triangles between the rings. Each
+/// step takes about `n log n` time whatever the shape, and every sum in it is exact.
 pub fn triangulate(points: &[GridPoint], ring_ends: &[usize]) -> Result<Vec<Triangle>, MeshError> {
-    check_rings(points, ring_ends)?;
-    let order = insertion_order(points);
-    if order.windows(2).any(|pair| points[pair[0]] == points[pair[1]]) {
-        return Err(MeshError::DuplicatePoint);
-    }
-    let mut mesh = Mesh::new(points);
-    for corner in order {
-        mesh.add_corner(corner as u32);
-    }
-    let mut start = 0;
-    for (ring, &end) in ring_ends.iter().enumerate() {
-        for i in start..end {
-            let next = if i + 1 == end { start } else { i + 1 };
-            mesh.keep_edge(i as u32, next as u32, ring as u32)?;
-        }
-        start = end;
-    }
-    mesh.make_delaunay();
-    mesh.inside()
-}
-
-fn check_rings(points: &[GridPoint], ring_ends: &[usize]) -> Result<(), MeshError> {
-    let mut start = 0;
-    for &end in ring_ends {
-        if end < start || end - start < 3 {
-            return Err(MeshError::BadRings);
-        }
-        start = end;
-    }
-    // Triangles name corners by 32-bit numbers inside, and there are twice as many of them.
-    if start == 0 || start != points.len() || start > (1 << 30) {
-        return Err(MeshError::BadRings);
-    }
+    check_ring_ends(points.len(), ring_ends)?;
     let fits = |c: i32| (-MAX_GRID..=MAX_GRID).contains(&c);
     if !points.iter().all(|p| fits(p.x) && fits(p.y)) {
         return Err(MeshError::CoordinateOutOfRange);
     }
+
+    // From here on a corner goes by its place from left to right.
+    let mut corners: Vec<Corner> = (0..)
+        .zip(points)
+        .map(|(source, p)| Corner { x: p.x.into(), y: p.y.into(), source })
+        .collect();
+    corners.sort_unstable();
+    if corners.windows(2).any(|pair| (pair[0].x, pair[0].y) == (pair[1].x, pair[1].y)) {
+        return Err(MeshError::DuplicatePoint);
+    }
+    let mut place = vec![0; corners.len()];
+    for (i, c) in corners.iter().enumerate() {
+        place[c.source] = i;
+    }
+
+    let mut web = EdgeWeb::new(corners);
+    web.join_all(0, points.len());
+
+    let mut sides = ring_sides(&place, ring_ends);
+    shuffle(&mut sides);
+    for side in &sides {
+        web.add_side(side)?;
+    }
+
+    let start = web.first_inner_edge(&place[..ring_ends[0]]);
+    web.collect(start, ring_ends.len())
+}
+
+fn check_ring_ends(count: usize, ring_ends: &[usize]) -> Result<(), MeshError> {
+    let mut start = 0;
+    for &end in ring_ends {
+        if end > count || end < start || end - start < 3 {
+            return Err(MeshError::BadRings);
+        }
+        start = end;
+    }
+    if ring_ends.is_empty() || start != count {
+        return Err(MeshError::BadRings);
+    }
     Ok(())
 }
 
-/// Positions of all points along a Hilbert curve, so that each lies near the one before it.
-fn insertion_order(points: &[GridPoint]) -> Vec<usize> {
-    let mut order: Vec<(u64, usize)> = (0..).zip(points).map(|(i, &p)| (hilbert(p), i)).collect();
-    order.sort_unstable();
-    order.into_iter().map(|(_, i)| i).collect()
+/// One edge of a ring, between two places from left to right.
+#[derive(Clone, Copy)]
+struct RingSide {
+    from_place: usize,
+    to_place: usize,
+    ring: usize,
 }
 
-/// How far along a Hilbert curve through the whole grid a point lies.
-fn hilbert(p: GridPoint) -> u64 {
-    let mut x = (i64::from(p.x) + (1 << 29)) as u32;
-    let mut y = (i64::from(p.y) + (1 << 29)) as u32;
-    let mut along = 0;
-    for bit in (0..30).rev() {
-        let (right, up) = (x >> bit & 1, y >> bit & 1);
-        along = along << 2 | u64::from((3 * right) ^ up);
-        if up == 0 {
-            if right == 1 {
-                (x, y) = (!x, !y);
-            }
-            (x, y) = (y, x);
+fn ring_sides(place: &[usize], ring_ends: &[usize]) -> Vec<RingSide> {
+    let mut sides = Vec::with_capacity(place.len());
+    let mut start = 0;
+    for (ring, &end) in ring_ends.iter().enumerate() {
+        let places = &place[start..end];
+        for (i, &from_place) in places.iter().enumerate() {
+            let to_place = places[if i + 1 == places.len() { 0 } else { i + 1 }];
+            sides.push(RingSide { from_place, to_place, ring });
         }
+        start = end;
     }
-    along
+    sides
 }
 
-/// Twice the area of the triangle: above 0 when it turns left, 0 when it is flat.
-fn turn(a: GridPoint, b: GridPoint, c: GridPoint) -> i64 {
-    // Differences stay below 2^31, so products stay below 2^61.
-    let d = |p: GridPoint, q: GridPoint| (i64::from(p.x) - i64::from(q.x), i64::from(p.y) - i64::from(q.y));
-    let ((ux, uy), (vx, vy)) = (d(b, a), d(c, a));
-    ux * vy - uy * vx
+fn shuffle(sides: &mut [RingSide]) {
+    // SplitMix64. Only the speed depends on it, so it may start the same each time.
+    let mut state = 20_251_225_u64;
+    for i in (1..sides.len()).rev() {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        sides.swap(i, ((z ^ (z >> 31)) % (i as u64 + 1)) as usize);
+    }
 }
 
-/// Whether `d` lies inside the circle through `a`, `b` and `c`, which turn left.
-fn in_circle(a: GridPoint, b: GridPoint, c: GridPoint, d: GridPoint) -> bool {
-    let from_d = |p: GridPoint| (i64::from(p.x) - i64::from(d.x), i64::from(p.y) - i64::from(d.y));
+/// Sorts from left to right, then upward.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Corner {
+    x: i64,
+    y: i64,
+    source: usize,
+}
+
+/// Twice the area of `a`, `b`, `c`: above zero when they turn left. At most 2 * 10^18.
+fn turn(a: Corner, b: Corner, c: Corner) -> i64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+/// Whether `d` lies strictly inside the circle through `a`, `b`, `c`, which turn left.
+///
+/// The sum stays below 1.2 * 10^37, and there is room for 1.7 * 10^38.
+fn circle_holds(a: Corner, b: Corner, c: Corner, d: Corner) -> bool {
+    let from_d = |p: Corner| (p.x - d.x, p.y - d.y);
     let ((ax, ay), (bx, by), (cx, cy)) = (from_d(a), from_d(b), from_d(c));
     let term = |x: i64, y: i64, area: i64| i128::from(x * x + y * y) * i128::from(area);
     term(ax, ay, bx * cy - by * cx) + term(bx, by, cx * ay - cy * ax) + term(cx, cy, ax * by - ay * bx) > 0
 }
 
-const NONE: u32 = u32::MAX;
+/// The ring of an edge that isn't part of any.
+const NO_RING: usize = usize::MAX;
 
-/// One triangle. Side `i` lies opposite corner `i`, from corner `i + 1` to corner `i + 2`.
+/// A flat drawing of corners and the edges between them.
+///
+/// Every edge is stored as two arrows, `e` and `e ^ 1`, one each way. An arrow knows the corner it
+/// leaves from and its neighbours around that corner. The face of an arrow is the one on its left.
+struct EdgeWeb {
+    corners: Vec<Corner>,
+    /// For each arrow, the corner it leaves from.
+    tail: Vec<usize>,
+    /// For each arrow, the next one counter-clockwise that leaves from the same corner.
+    ccw: Vec<usize>,
+    /// For each arrow, the next one clockwise that leaves from the same corner.
+    cw: Vec<usize>,
+    /// For each edge, the ring that it belongs to, or `NO_RING`.
+    ring: Vec<usize>,
+    /// For each edge, the job that drew it. A job may only erase its own edges.
+    job: Vec<usize>,
+    current_job: usize,
+    /// Erased edges, as arrows, whose place can be used again.
+    spare: Vec<usize>,
+    /// For each corner, some arrow that leaves from it.
+    out: Vec<usize>,
+}
+
+/// Part of a face's border: the arrows from `first` to `last`, each followed by `after`.
 #[derive(Clone, Copy)]
-struct Cell {
-    corners: [u32; 3],
-    /// The triangle on the other side.
-    beyond: [u32; 3],
-    /// The ring that a side belongs to, or `NONE`.
-    ring: [u32; 3],
+struct BorderRun {
+    first: usize,
+    last: usize,
 }
 
-/// All corners in a square that is a little larger than the grid. Its own four corners come after
-/// the given ones, and nothing that touches them is inside the polygon.
-struct Mesh {
-    points: Vec<GridPoint>,
-    cells: Vec<Cell>,
-    /// One triangle at each corner.
-    at: Vec<u32>,
-    /// Sides that may have to be flipped, each as 4 times its triangle plus the side.
-    open: Vec<u64>,
-    last: u32,
-}
-
-const AFTER: [usize; 3] = [1, 2, 0];
-const BEFORE: [usize; 3] = [2, 0, 1];
-
-/// Where `wanted` is among three numbers that hold it once. Nobody could guess which one it is,
-/// and the processor can't either, so this has no branches.
-fn place_of(numbers: [u32; 3], wanted: u32) -> usize {
-    usize::from(numbers[1] == wanted) + 2 * usize::from(numbers[2] == wanted)
-}
-
-impl Mesh {
-    fn new(points: &[GridPoint]) -> Mesh {
-        let n = points.len() as u32;
-        let mut points = points.to_vec();
-        const FAR: i32 = 1 << 29;
-        points.extend([(-FAR, -FAR), (FAR, -FAR), (FAR, FAR), (-FAR, FAR)].map(|(x, y)| GridPoint { x, y }));
-        let mut at = vec![NONE; points.len()];
-        at[n as usize..].copy_from_slice(&[0, 0, 0, 1]);
-        let mut cells = Vec::with_capacity(2 * points.len());
-        cells.push(Cell { corners: [n, n + 1, n + 2], beyond: [NONE, 1, NONE], ring: [NONE; 3] });
-        cells.push(Cell { corners: [n, n + 2, n + 3], beyond: [NONE, NONE, 0], ring: [NONE; 3] });
-        Mesh { points, cells, at, open: Vec::new(), last: 0 }
+impl EdgeWeb {
+    fn new(corners: Vec<Corner>) -> EdgeWeb {
+        let n = corners.len();
+        EdgeWeb {
+            corners,
+            tail: Vec::with_capacity(6 * n),
+            ccw: Vec::with_capacity(6 * n),
+            cw: Vec::with_capacity(6 * n),
+            ring: Vec::with_capacity(3 * n),
+            job: Vec::with_capacity(3 * n),
+            current_job: 0,
+            spare: Vec::new(),
+            out: vec![0; n],
+        }
     }
 
-    fn turn(&self, a: u32, b: u32, c: u32) -> i64 {
-        turn(self.points[a as usize], self.points[b as usize], self.points[c as usize])
+    /// The corner that an arrow points to.
+    fn head(&self, e: usize) -> usize {
+        self.tail[e ^ 1]
     }
 
-    /// The side of `cell` that borders on `other`.
-    fn side_to(&self, cell: u32, other: u32) -> usize {
-        place_of(self.cells[cell as usize].beyond, other)
+    /// The arrow after `e` around the face on its left.
+    fn after(&self, e: usize) -> usize {
+        self.cw[e ^ 1]
     }
 
-    /// The triangle that holds a point, or one that has it on its border.
-    fn find(&self, p: u32) -> u32 {
-        let mut at = self.last;
-        loop {
-            let Cell { corners: [a, b, c], beyond, .. } = self.cells[at as usize];
-            at = if self.turn(b, c, p) < 0 {
-                beyond[0]
-            } else if self.turn(c, a, p) < 0 {
-                beyond[1]
-            } else if self.turn(a, b, p) < 0 {
-                beyond[2]
+    /// The arrow before `e` around the face on its left.
+    fn before(&self, e: usize) -> usize {
+        self.ccw[e] ^ 1
+    }
+
+    fn turn(&self, a: usize, b: usize, c: usize) -> i64 {
+        turn(self.corners[a], self.corners[b], self.corners[c])
+    }
+
+    fn circle_holds(&self, a: usize, b: usize, c: usize, d: usize) -> bool {
+        circle_holds(self.corners[a], self.corners[b], self.corners[c], self.corners[d])
+    }
+
+    /// Draws an edge that touches no other yet.
+    fn draw(&mut self, a: usize, b: usize) -> usize {
+        let e = self.spare.pop().unwrap_or(self.tail.len());
+        if e == self.tail.len() {
+            for arrows in [&mut self.tail, &mut self.ccw, &mut self.cw] {
+                arrows.extend([0, 0]);
+            }
+            self.ring.push(NO_RING);
+            self.job.push(0);
+        }
+        self.set_arrow(e, a);
+        self.set_arrow(e ^ 1, b);
+        self.ring[e >> 1] = NO_RING;
+        self.job[e >> 1] = self.current_job;
+        e
+    }
+
+    fn set_arrow(&mut self, e: usize, corner: usize) {
+        self.tail[e] = corner;
+        self.ccw[e] = e;
+        self.cw[e] = e;
+        self.out[corner] = e;
+    }
+
+    /// Puts the lone arrow `e` just counter-clockwise of `f`, at the same corner.
+    fn place_after(&mut self, e: usize, f: usize) {
+        let g = self.ccw[f];
+        self.ccw[f] = e;
+        self.cw[e] = f;
+        self.ccw[e] = g;
+        self.cw[g] = e;
+    }
+
+    /// Draws an arrow from the head of `a` to the tail of `b`, across the face that both border.
+    /// The new arrow's own face is the part with `b` to `a`.
+    fn connect(&mut self, a: usize, b: usize) -> usize {
+        let e = self.draw(self.head(a), self.tail[b]);
+        self.place_after(e, self.cw[a ^ 1]);
+        self.place_after(e ^ 1, b);
+        e
+    }
+
+    fn erase(&mut self, e: usize) {
+        self.lift_arrow(e);
+        self.lift_arrow(e ^ 1);
+        self.spare.push(e >> 1 << 1);
+    }
+
+    fn lift_arrow(&mut self, e: usize) {
+        let (next, previous) = (self.ccw[e], self.cw[e]);
+        self.ccw[previous] = next;
+        self.cw[next] = previous;
+        self.out[self.tail[e]] = next;
+    }
+
+    /// Triangulates the corners from `lo` up to `hi`, at least two, without looking at any ring.
+    ///
+    /// Gives back two arrows along the border with the outside: `first` leaves the leftmost corner
+    /// counter-clockwise, and `last` leaves the rightmost one clockwise. (Guibas and Stolfi, 1985.)
+    fn join_all(&mut self, lo: usize, hi: usize) -> BorderRun {
+        if hi - lo == 2 {
+            let e = self.draw(lo, lo + 1);
+            return BorderRun { first: e, last: e ^ 1 };
+        }
+        if hi - lo == 3 {
+            let a = self.draw(lo, lo + 1);
+            let b = self.draw(lo + 1, lo + 2);
+            self.place_after(b, a ^ 1);
+            let bend = self.turn(lo, lo + 1, lo + 2);
+            if bend == 0 {
+                return BorderRun { first: a, last: b ^ 1 };
+            }
+            let c = self.connect(b, a);
+            return if bend > 0 {
+                BorderRun { first: a, last: b ^ 1 }
             } else {
-                return at;
+                BorderRun { first: c ^ 1, last: c }
+            };
+        }
+
+        let middle = lo + (hi - lo) / 2;
+        let left = self.join_all(lo, middle);
+        let right = self.join_all(middle, hi);
+
+        // The edge below both halves. `l` and `r` face each other to begin with.
+        let (mut l, mut r) = (left.last, right.first);
+        loop {
+            if self.turn(self.tail[l], self.head(l), self.tail[r]) > 0 {
+                l = self.after(l);
+            } else if self.turn(self.tail[r], self.head(r), self.tail[l]) < 0 {
+                r = self.ccw[r ^ 1];
+            } else {
+                break;
+            }
+        }
+        let base = self.connect(r ^ 1, l) ^ 1;
+        let first = if self.tail[l] == self.tail[left.first] { base } else { left.first };
+        let last = if self.tail[r] == self.tail[right.last] { base ^ 1 } else { right.last };
+        self.zip(base);
+        BorderRun { first, last }
+    }
+
+    /// Fills the face above `base` with triangles, from the bottom up.
+    ///
+    /// On the left of that face lie the finished triangles of one half, on its right those of the
+    /// other. Edges of this job that no longer fit are erased on the way.
+    fn zip(&mut self, base: usize) {
+        let mut e = base;
+        loop {
+            let (p, q) = (self.tail[e], self.head(e));
+
+            let mut left = self.ccw[e];
+            let left_fits = self.turn(p, q, self.head(left)) > 0;
+            while left_fits && self.job[left >> 1] == self.current_job {
+                let next = self.ccw[left];
+                if !self.circle_holds(p, q, self.head(left), self.head(next)) {
+                    break;
+                }
+                self.erase(left);
+                left = next;
+            }
+
+            let mut right = self.cw[e ^ 1];
+            let right_fits = self.turn(p, q, self.head(right)) > 0;
+            while right_fits && self.job[right >> 1] == self.current_job {
+                let next = self.cw[right];
+                if !self.circle_holds(p, q, self.head(right), self.head(next)) {
+                    break;
+                }
+                self.erase(right);
+                right = next;
+            }
+
+            let closed = self.after(right) == left ^ 1;
+            if closed || !(left_fits || right_fits) {
+                return;
+            }
+
+            let take_right = !left_fits
+                || right_fits && self.circle_holds(p, q, self.head(left), self.head(right));
+            e = if take_right {
+                self.connect(left ^ 1, self.after(right))
+            } else {
+                self.connect(self.before(left ^ 1), right)
             };
         }
     }
 
-    fn add_corner(&mut self, p: u32) {
-        // Cut the triangle around `p` into three. When `p` lies on a side, one of them is flat,
-        // and the flips below take care of it, because the corner beyond is always in its circle.
-        let first = self.find(p);
-        let Cell { corners: [a, b, c], beyond, .. } = self.cells[first as usize];
-        let second = self.cells.len() as u32;
-        let third = second + 1;
-        self.cells[first as usize] = Cell { corners: [p, b, c], beyond: [beyond[0], second, third], ring: [NONE; 3] };
-        self.cells.push(Cell { corners: [p, c, a], beyond: [beyond[1], third, first], ring: [NONE; 3] });
-        self.cells.push(Cell { corners: [p, a, b], beyond: [beyond[2], first, second], ring: [NONE; 3] });
-        for (side, new) in [(1, second), (2, third)] {
-            if beyond[side] != NONE {
-                let back = self.side_to(beyond[side], first);
-                self.cells[beyond[side] as usize].beyond[back] = new;
-            }
-        }
-        for (corner, cell) in [(p, first), (a, second), (b, first), (c, first)] {
-            self.at[corner as usize] = cell;
-        }
-        self.open.extend([first, second, third].map(|c| 4 * u64::from(c)));
-        self.flip_open();
-        self.last = self.at[p as usize];
-    }
+    /// Makes sure that the side of a ring is an edge, and marks it.
+    ///
+    /// Fails if it meets another side or a corner on its way.
+    fn add_side(&mut self, side: &RingSide) -> Result<(), MeshError> {
+        let &RingSide { from_place: a, to_place: b, ring } = side;
 
-    /// Flips sides until none that is open has a corner inside the circle beyond it.
-    fn flip_open(&mut self) {
-        while let Some(next) = self.open.pop() {
-            let (cell, side) = ((next / 4) as u32, (next % 4) as usize);
-            let here = self.cells[cell as usize];
-            let other = here.beyond[side];
-            if other == NONE || here.ring[side] != NONE {
-                continue;
+        // Look around `a` for the edge itself, or for the triangle through which the side leaves.
+        let mut start = self.out[a];
+        loop {
+            let c = self.head(start);
+            if c == b {
+                self.ring[start >> 1] = ring;
+                return Ok(());
             }
-            let far = self.cells[other as usize].corners[self.side_to(other, cell)];
-            let [a, b, c] = here.corners.map(|k| self.points[k as usize]);
-            if in_circle(a, b, c, self.points[far as usize]) {
-                self.flip(cell, side);
-                let (c, o) = (4 * u64::from(cell), 4 * u64::from(other));
-                self.open.extend([c, c + 1, o, o + 1]);
+            let bend = self.turn(a, c, b);
+            // The places go from left to right, so this tells whether `b` and `c` lie on the same
+            // side.
+            if bend == 0 && (c > a) == (b > a) {
+                return Err(MeshError::CrossingEdges);
+            }
+            let next = self.ccw[start];
+            if bend > 0 && self.turn(a, self.head(next), b) < 0 {
+                break;
+            }
+            start = next;
+            // Never true: the triangles around `a` leave no gap towards another corner.
+            if start == self.out[a] {
+                return Err(MeshError::CrossingEdges);
             }
         }
-    }
 
-    /// Replaces a side by the other diagonal of the two triangles beside it. Afterwards that
-    /// diagonal is side 2 of both, and the outer sides are 0 and 1.
-    fn flip(&mut self, cell: u32, side: usize) {
-        let here = self.cells[cell as usize];
-        let other = here.beyond[side];
-        let there = self.cells[other as usize];
-        let back = self.side_to(other, cell);
-        // `p` and `q` are the far corners. The old side runs from `a` to `b`.
-        let (p, q) = (here.corners[side], there.corners[back]);
-        let (a, b) = (here.corners[AFTER[side]], here.corners[BEFORE[side]]);
-        let outer = |from: &Cell, i: usize| (from.beyond[i], from.ring[i]);
-        // Sides q-b and b-p for one, p-a and a-q for the other.
-        let (qb, bp) = (outer(&there, BEFORE[back]), outer(&here, AFTER[side]));
-        let (pa, aq) = (outer(&here, BEFORE[side]), outer(&there, AFTER[back]));
-        for (next, from, to) in [(qb.0, other, cell), (pa.0, cell, other)] {
-            if next != NONE {
-                let back = self.side_to(next, from);
-                self.cells[next as usize].beyond[back] = to;
+        // Walk to `b`. `e` is the edge being crossed, with `a` on its left.
+        let mut crossed = Vec::new();
+        let mut e = self.after(start);
+        loop {
+            if self.ring[e >> 1] != NO_RING {
+                return Err(MeshError::CrossingEdges);
+            }
+            crossed.push(e);
+            e = self.after(e ^ 1);
+            let c = self.head(e);
+            if c == b {
+                break;
+            }
+            let bend = self.turn(a, b, c);
+            if bend == 0 {
+                return Err(MeshError::CrossingEdges);
+            }
+            if bend < 0 {
+                e = self.after(e);
             }
         }
-        self.cells[cell as usize] =
-            Cell { corners: [p, q, b], beyond: [qb.0, bp.0, other], ring: [qb.1, bp.1, NONE] };
-        self.cells[other as usize] =
-            Cell { corners: [q, p, a], beyond: [pa.0, aq.0, cell], ring: [pa.1, aq.1, NONE] };
-        for (corner, cell) in [(p, cell), (q, cell), (b, cell), (a, other)] {
-            self.at[corner as usize] = cell;
+        let b_start = self.after(e);
+        let a_start = self.ccw[start] ^ 1;
+        for f in crossed {
+            self.erase(f);
         }
-    }
 
-    /// Makes the edge from `a` to `b` a side of two triangles, and marks it.
-    fn keep_edge(&mut self, a: u32, b: u32, ring: u32) -> Result<(), MeshError> {
-        // Sides in the way, by their corners: first the one to the right of the edge.
-        let mut in_the_way = std::collections::VecDeque::new();
-        if let Some((mut cell, mut side)) = self.first_crossed(a, b)? {
-            loop {
-                let here = &self.cells[cell as usize];
-                if here.ring[side] != NONE {
-                    return Err(MeshError::CrossingEdges);
-                }
-                let (right, left) = (here.corners[AFTER[side]], here.corners[BEFORE[side]]);
-                in_the_way.push_back((right, left));
-                let other = here.beyond[side];
-                let back = self.side_to(other, cell);
-                let far = self.cells[other as usize].corners[back];
-                if far == b {
-                    break;
-                }
-                let turn = self.turn(a, b, far);
-                if turn == 0 {
-                    return Err(MeshError::CrossingEdges);
-                }
-                // Go on through the side whose ends lie on different sides of the edge.
-                (cell, side) = (other, if turn > 0 { AFTER[back] } else { BEFORE[back] });
-            }
-        }
-        while let Some((right, left)) = in_the_way.pop_front() {
-            let (cell, side) = self.side_between(right, left);
-            let here = &self.cells[cell as usize];
-            let other = here.beyond[side];
-            let p = here.corners[side];
-            let q = self.cells[other as usize].corners[self.side_to(other, cell)];
-            let (from, to) = (here.corners[AFTER[side]], here.corners[BEFORE[side]]);
-            // Only the diagonals of a bulging quadrilateral can be swapped.
-            if self.turn(p, from, q) <= 0 || self.turn(q, to, p) <= 0 {
-                in_the_way.push_back((right, left));
-                continue;
-            }
-            self.flip(cell, side);
-            let (turn_p, turn_q) = (self.turn(a, b, p), self.turn(a, b, q));
-            if turn_p != 0 && turn_q != 0 && (turn_p > 0) != (turn_q > 0) {
-                in_the_way.push_back(if turn_p < 0 { (p, q) } else { (q, p) });
-            }
-        }
-        let (cell, side) = self.side_between(a, b);
-        let other = self.cells[cell as usize].beyond[side];
-        let back = self.side_to(other, cell);
-        self.cells[cell as usize].ring[side] = ring;
-        self.cells[other as usize].ring[back] = ring;
+        let new_edge = self.connect(a_start, b_start);
+        self.ring[new_edge >> 1] = ring;
+        self.fill(new_edge);
+        self.fill(new_edge ^ 1);
         Ok(())
     }
 
-    /// The first side that the edge from `a` to `b` runs through, or nothing when it is a side
-    /// already. The side is seen from the triangle at `a`.
-    fn first_crossed(&self, a: u32, b: u32) -> Result<Option<(u32, usize)>, MeshError> {
-        let start = self.at[a as usize];
-        let mut cell = start;
+    /// Fills the face of `base` with triangles, after the edges that crossed `base` are gone.
+    ///
+    /// All corners of that face can be seen from `base`, in the order in which they come.
+    fn fill(&mut self, base: usize) {
+        let mut border = Vec::new();
+        let mut e = self.after(base);
+        while e != base {
+            border.push(e);
+            e = self.after(e);
+        }
+        // From now on no edge that is already there may be erased.
+        self.current_job += 1;
+        let (right, left) = border.split_at(border.len() / 2);
+        self.fill_run(right);
+        self.fill_run(left);
+        self.zip(base);
+    }
+
+    /// Fills what lies between a part of the border and a string pulled tight below it, where
+    /// "below" is towards the base. Gives back the string, which is the new border.
+    fn fill_run(&mut self, border: &[usize]) -> BorderRun {
+        if let &[only] = border {
+            return BorderRun { first: only, last: only };
+        }
+
+        // The border runs from right to left when the base is at the bottom.
+        let (right, left) = border.split_at(border.len() / 2);
+        let (right, left) = (self.fill_run(right), self.fill_run(left));
+
+        // `l` and `r` are the last arrows cut off by the string so far, on either side.
+        let (mut l, mut r) = (left.first, right.last);
+        if self.turn(self.head(l), self.tail[l], self.tail[r]) >= 0 {
+            return BorderRun { first: right.first, last: left.last };
+        }
         loop {
-            let here = &self.cells[cell as usize];
-            let i = place_of(here.corners, a);
-            let (right, left) = (here.corners[AFTER[i]], here.corners[BEFORE[i]]);
-            if right == b || left == b {
-                return Ok(None);
+            let (p, q) = (self.head(l), self.tail[r]);
+            let (next_l, next_r) = (self.after(l), self.before(r));
+            let cut_left = l != left.last && self.turn(self.head(next_l), p, q) < 0;
+            let cut_right = r != right.first && self.turn(p, q, self.tail[next_r]) < 0;
+            // When both can be cut, one of the two corners may hide the other.
+            if cut_left && (!cut_right || self.turn(q, self.head(next_l), self.tail[next_r]) > 0) {
+                l = next_l;
+            } else if cut_right {
+                r = next_r;
+            } else {
+                break;
             }
-            let (turn_right, turn_left) = (self.turn(a, b, right), self.turn(a, b, left));
-            if turn_right <= 0 && turn_left >= 0 && self.turn(right, left, b) < 0 {
-                // A corner exactly on the way, unless the triangle is behind `a`.
-                if turn_right == 0 || turn_left == 0 {
-                    return Err(MeshError::CrossingEdges);
-                }
-                return Ok(Some((cell, i)));
-            }
-            cell = here.beyond[AFTER[i]];
-            assert!(cell != start, "one of the triangles around a corner looks at the other");
         }
+        let base = self.connect(l, r);
+        let first = if r == right.first { base ^ 1 } else { right.first };
+        let last = if l == left.last { base ^ 1 } else { left.last };
+        self.zip(base);
+        BorderRun { first, last }
     }
 
-    /// The triangle and side that run between two corners.
-    fn side_between(&self, a: u32, b: u32) -> (u32, usize) {
-        // The corners of the large square have the most triangles, so turn around the other.
-        let (a, b) = if a > b { (b, a) } else { (a, b) };
-        let mut cell = self.at[a as usize];
-        loop {
-            let here = &self.cells[cell as usize];
-            let i = place_of(here.corners, a);
-            if here.corners[AFTER[i]] == b {
-                return (cell, BEFORE[i]);
-            }
-            cell = here.beyond[AFTER[i]];
+    /// An arrow along the outline, whose corners have the given places, with the inside on its
+    /// left.
+    fn first_inner_edge(&self, place: &[usize]) -> usize {
+        // At the leftmost corner the outline turns the way it goes around.
+        let count = place.len();
+        let at = (0..count).min_by_key(|&i| place[i]).expect("a ring has corners");
+        let corner = place[at];
+        let next = place[(at + 1) % count];
+        let previous = place[(at + count - 1) % count];
+        let mut e = self.out[corner];
+        while self.head(e) != next {
+            e = self.ccw[e];
         }
+        if self.turn(previous, corner, next) > 0 { e } else { e ^ 1 }
     }
 
-    /// Flips every side that isn't kept until each is Delaunay.
-    fn make_delaunay(&mut self) {
-        self.open.extend((0..self.cells.len() as u64).flat_map(|cell| (0..3).map(move |side| 4 * cell + side)));
-        self.flip_open();
-    }
-
-    /// The triangles inside the first ring and outside the others.
-    fn inside(&self) -> Result<Vec<Triangle>, MeshError> {
-        #[derive(Clone, Copy, PartialEq)]
-        enum Place {
-            Unknown,
-            Outside,
-            Inside,
-            Hole(u32),
-        }
-        let mut places = vec![Place::Unknown; self.cells.len()];
-        // Whatever touches the large square is outside.
-        let start = self.at[self.points.len() - 1];
-        places[start as usize] = Place::Outside;
+    /// The triangles that can be reached from the face of `start` without crossing a ring.
+    ///
+    /// Fails if that leaves out a ring, because the ring is then outside the outline or in a hole.
+    fn collect(&self, start: usize, rings: usize) -> Result<Vec<Triangle>, MeshError> {
+        let mut triangles = Vec::with_capacity(self.corners.len() + 2 * rings);
+        let mut done = vec![false; self.tail.len()];
+        let mut reached = vec![false; rings];
         let mut waiting = vec![start];
-        let mut found = Vec::with_capacity(self.points.len());
-        while let Some(cell) = waiting.pop() {
-            let here = &self.cells[cell as usize];
-            let place = places[cell as usize];
-            if place == Place::Inside {
-                let [a, b, c] = here.corners.map(|k| k as usize);
-                found.push(Triangle { a, b, c });
+        while let Some(e) = waiting.pop() {
+            if done[e] {
+                continue;
             }
-            for side in 0..3 {
-                let next = here.beyond[side];
-                if next == NONE || places[next as usize] != Place::Unknown {
-                    continue;
+            let f = self.after(e);
+            let g = self.after(f);
+            let [a, b, c] = [e, f, g].map(|side| self.corners[self.tail[side]].source);
+            triangles.push(Triangle { a, b, c });
+            for side in [e, f, g] {
+                done[side] = true;
+                match self.ring[side >> 1] {
+                    NO_RING => waiting.push(side ^ 1),
+                    ring => reached[ring] = true,
                 }
-                places[next as usize] = match (place, here.ring[side]) {
-                    (_, NONE) => place,
-                    (Place::Outside, 0) => Place::Inside,
-                    (Place::Inside, 0) => Place::Outside,
-                    (Place::Inside, ring) => Place::Hole(ring),
-                    (Place::Hole(own), ring) if ring == own => Place::Inside,
-                    // From the outside or from a hole straight into another ring.
-                    _ => return Err(MeshError::HoleOutside),
-                };
-                waiting.push(next);
             }
         }
-        Ok(found)
+        if reached.contains(&false) {
+            return Err(MeshError::HoleOutside);
+        }
+        Ok(triangles)
     }
 }
