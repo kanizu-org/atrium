@@ -1,0 +1,622 @@
+// Written by compare/label/cases.py from its table. Edit the table, not this file.
+namespace marrow
+
+// Distance to the nearest edge, worked out apart from the code under test. Negative outside.
+priv fn accept_distance(points: [Point2], ring_ends: [u64], p: Point2) -> f64 {
+    let nearest = std.f64.INFINITY
+    let crossings: u64 = 0u64
+    let start: u64 = 0u64
+    for end in ring_ends {
+        for i in start..end {
+            let a = points[i]
+            let b = points[if i + 1u64 == end { start } else { i + 1u64 }]
+            let len = (b.x - a.x).hypot(b.y - a.y)
+            let t = if len > 0.0 { ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / (len * len) } else { 0.0 }
+            let s = t.max(0.0).min(1.0)
+            nearest = nearest.min((p.x - a.x - s * (b.x - a.x)).hypot(p.y - a.y - s * (b.y - a.y)))
+            if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) {
+                crossings = crossings + 1u64
+            }
+        }
+        start = end
+    }
+    if crossings % 2u64 == 1u64 { nearest } else { -nearest }
+}
+
+// `best` is the largest distance possible, known to within `slack`.
+priv fn accept_point(points: [Point2], ring_ends: [u64], options: LabelOptions, best: f64, slack: f64, finishes: bool) -> bool {
+    let got = label_point(points, ring_ends, options) ?? LabelPoint { point: Point2 { x: 0.0, y: 0.0 }, distance: -1.0, gap: 0.0 }
+    let real = accept_distance(points, ring_ends, got.point)
+    let within = got.distance >= best - options.tolerance - slack && got.gap <= options.tolerance
+    got.distance > 0.0 && (got.distance - real).abs() <= slack && got.distance <= best + slack
+        && got.gap >= 0.0 && got.distance + got.gap >= best - slack && within == finishes
+}
+
+priv fn accept_error(points: [Point2], ring_ends: [u64], options: LabelOptions, want: LabelError) -> bool {
+    match try label_point(points, ring_ends, options) {
+        .Ok(_) => false,
+        .Err(e) => e == want,
+    }
+}
+
+test "accept square" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64]
+    let options = LabelOptions { tolerance: 0.001, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 0.5, 1.0000001e-08, true)
+}
+
+test "accept square with a repeated closing vertex" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0),
+        (0.0, 0.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [5u64]
+    let options = LabelOptions { tolerance: 0.001, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 0.5, 1.0000001e-08, true)
+}
+
+test "accept clockwise square" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64]
+    let options = LabelOptions { tolerance: 0.001, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 0.5, 1.0000001e-08, true)
+}
+
+test "accept rectangle on negative coordinates" {
+    let xy: Vec<(f64, f64)> = [
+        (-30.0, -8.0), (-10.0, -8.0), (-10.0, -2.0), (-30.0, -2.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64]
+    let options = LabelOptions { tolerance: 0.001, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 3.0, 2.0000003e-07, true)
+}
+
+test "accept right triangle" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (3.0, 0.0), (0.0, 4.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [3u64]
+    let options = LabelOptions { tolerance: 0.0001, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 1.0, 4.0000004e-08, true)
+}
+
+test "accept L-shaped room" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (10.0, 0.0), (10.0, 4.0), (4.0, 4.0),
+        (4.0, 10.0), (0.0, 10.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [6u64]
+    let options = LabelOptions { tolerance: 0.001, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 2.3431457505076203, 1.0000000999999999e-07, true)
+}
+
+test "accept L-shaped room in millimetres" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (10000.0, 0.0), (10000.0, 4000.0), (4000.0, 4000.0),
+        (4000.0, 10000.0), (0.0, 10000.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [6u64]
+    let options = LabelOptions { tolerance: 1.0, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 2343.1457505076205, 0.00010000001, true)
+}
+
+test "accept L-shaped room at map coordinates" {
+    let xy: Vec<(f64, f64)> = [
+        (501234.5, 4649776.25), (501244.5, 4649776.25), (501244.5, 4649780.25), (501238.5, 4649780.25),
+        (501238.5, 4649786.25), (501234.5, 4649786.25),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [6u64]
+    let options = LabelOptions { tolerance: 0.001, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 2.3431457505076203, 1.0464978624999999e-07, true)
+}
+
+test "accept U-shaped floor whose centroid is in the gap" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (30.0, 0.0), (30.0, 20.0), (22.0, 20.0),
+        (22.0, 6.0), (8.0, 6.0), (8.0, 20.0), (0.0, 20.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [8u64]
+    let options = LabelOptions { tolerance: 0.001, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 4.202041025273502, 3.0000003e-07, true)
+}
+
+test "accept square with a square courtyard" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0),
+        (4.0, 4.0), (6.0, 4.0), (6.0, 6.0), (4.0, 6.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64, 8u64]
+    let options = LabelOptions { tolerance: 0.001, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 2.3431457486003637, 1.0000000999999999e-07, true)
+}
+
+test "accept courtyard off to one side" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0),
+        (1.0, 2.0), (7.0, 2.0), (7.0, 8.0), (1.0, 8.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64, 8u64]
+    let options = LabelOptions { tolerance: 0.001, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 5.0, 2.0000001999999998e-07, true)
+}
+
+test "accept hall with six columns" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (24.0, 0.0), (24.0, 16.0), (0.0, 16.0),
+        (5.6, 4.6), (6.4, 4.6), (6.4, 5.4), (5.6, 5.4),
+        (5.6, 10.6), (6.4, 10.6), (6.4, 11.4), (5.6, 11.4),
+        (11.6, 4.6), (12.4, 4.6), (12.4, 5.4), (11.6, 5.4),
+        (11.6, 10.6), (12.4, 10.6), (12.4, 11.4), (11.6, 11.4),
+        (17.6, 4.6), (18.4, 4.6), (18.4, 5.4), (17.6, 5.4),
+        (17.6, 10.6), (18.4, 10.6), (18.4, 11.4), (17.6, 11.4),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64, 8u64, 12u64, 16u64, 20u64, 24u64, 28u64]
+    let options = LabelOptions { tolerance: 0.001, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 3.6769552463649795, 2.40000024e-07, true)
+}
+
+test "accept frame with one thick wall, almost square" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (10.1, 0.0), (10.1, 10.0), (0.0, 10.0),
+        (0.1, 0.1), (10.0, 0.1), (10.0, 9.0), (0.1, 9.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64, 8u64]
+    let options = LabelOptions { tolerance: 0.05, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 0.5, 1.0100001010000001e-07, true)
+}
+
+test "accept ring corridor wider on one side" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (25.0, 0.0), (25.0, 10.0), (0.0, 10.0),
+        (1.0, 3.0), (24.0, 3.0), (24.0, 9.0), (1.0, 9.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64, 8u64]
+    let options = LabelOptions { tolerance: 0.05, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 1.5, 2.5000002499999997e-07, true)
+}
+
+test "accept corridor with a room at the end" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (20.0, 0.0), (20.0, 5.0), (15.0, 5.0),
+        (15.0, 2.0), (0.0, 2.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [6u64]
+    let options = LabelOptions { tolerance: 0.001, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 2.5, 2.0000001999999998e-07, true)
+}
+
+test "accept long corridor" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (100.0, 0.0), (100.0, 2.0), (0.0, 2.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 1.0, 1.0000000999999999e-06, true)
+}
+
+test "accept corridor longer than 64 squares, up the y axis" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (2.0, 0.0), (2.0, 1000.0), (0.0, 1000.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64]
+    let options = LabelOptions { tolerance: 0.1, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 1.0, 1.0000001e-05, true)
+}
+
+test "accept triangle at the largest coordinates, found from its centroid" {
+    let xy: Vec<(f64, f64)> = [
+        (-1.0e+100, -1.0e+100), (1.0e+100, -1.0e+100), (-1.0e+100, 1.0e+100),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [3u64]
+    let options = LabelOptions { tolerance: 1.0e+102, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 5.857864376269049e+99, 2.0000001e+92, true)
+}
+
+test "accept tiny square" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0e-06, 0.0), (1.0e-06, 1.0e-06), (0.0, 1.0e-06),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64]
+    let options = LabelOptions { tolerance: 1.0e-09, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 5.0e-07, 1.0000001e-14, true)
+}
+
+test "accept circle of 100 sides" {
+    let xy: Vec<(f64, f64)> = [
+        (50.0, 0.0), (49.901336421413575, 3.1395259764656687), (49.60573506572389, 6.266661678215213), (49.114362536434435, 9.36906572928623),
+        (48.429158056431554, 12.43449435824274), (47.552825814757675, 15.450849718747369), (46.488824294412574, 18.406227634233897), (45.241352623300976, 21.288964578253633),
+        (43.81533400219318, 24.087683705085766), (42.216396275100756, 26.791339748949834), (40.45084971874737, 29.389262614623657), (38.525662138789464, 31.87119948743448),
+        (36.448431371070576, 34.22735529643443), (34.22735529643443, 36.448431371070576), (31.871199487434488, 38.525662138789464), (29.38926261462366, 40.450849718747364),
+        (26.791339748949827, 42.216396275100756), (24.08768370508576, 43.81533400219318), (21.288964578253633, 45.241352623300976), (18.406227634233904, 46.48882429441257),
+        (15.450849718747373, 47.552825814757675), (12.434494358242738, 48.429158056431554), (9.369065729286238, 49.11436253643443), (6.266661678215224, 49.60573506572389),
+        (3.139525976465676, 49.901336421413575), (3.061616997868383e-15, 50.0), (-3.13952597646567, 49.901336421413575), (-6.266661678215208, 49.60573506572389),
+        (-9.36906572928623, 49.114362536434435), (-12.434494358242743, 48.429158056431554), (-15.450849718747357, 47.55282581475768), (-18.406227634233886, 46.488824294412574),
+        (-21.288964578253637, 45.241352623300976), (-24.087683705085773, 43.815334002193175), (-26.791339748949845, 42.21639627510075), (-29.38926261462365, 40.45084971874737),
+        (-31.871199487434488, 38.525662138789464), (-34.22735529643444, 36.44843137107057), (-36.44843137107057, 34.22735529643444), (-38.52566213878946, 31.87119948743449),
+        (-40.450849718747364, 29.38926261462366), (-42.21639627510074, 26.79133974894985), (-43.81533400219318, 24.08768370508576), (-45.24135262330097, 21.288964578253644),
+        (-46.48882429441257, 18.406227634233908), (-47.552825814757675, 15.450849718747376), (-48.42915805643155, 12.434494358242763), (-49.114362536434435, 9.369065729286229),
+        (-49.60573506572389, 6.266661678215227), (-49.901336421413575, 3.139525976465679), (-50.0, 6.123233995736766e-15), (-49.901336421413575, -3.1395259764656673),
+        (-49.60573506572389, -6.266661678215215), (-49.11436253643443, -9.369065729286238), (-48.42915805643156, -12.434494358242729), (-47.55282581475768, -15.450849718747364),
+        (-46.488824294412574, -18.406227634233897), (-45.24135262330098, -21.288964578253612), (-43.815334002193175, -24.08768370508577), (-42.216396275100756, -26.79133974894982),
+        (-40.45084971874739, -29.389262614623636), (-38.525662138789464, -31.87119948743448), (-36.44843137107059, -34.22735529643442), (-34.22735529643443, -36.448431371070576),
+        (-31.871199487434478, -38.52566213878947), (-29.38926261462366, -40.450849718747364), (-26.791339748949817, -42.21639627510076), (-24.087683705085762, -43.81533400219318),
+        (-21.28896457825361, -45.24135262330099), (-18.40622763423389, -46.488824294412574), (-15.450849718747378, -47.552825814757675), (-12.434494358242722, -48.42915805643156),
+        (-9.369065729286232, -49.114362536434435), (-6.26666167821523, -49.60573506572389), (-3.1395259764656602, -49.901336421413575), (-9.184850993605149e-15, -50.0),
+        (3.1395259764656416, -49.901336421413575), (6.266661678215211, -49.60573506572389), (9.369065729286213, -49.114362536434435), (12.434494358242747, -48.429158056431554),
+        (15.450849718747362, -47.55282581475768), (18.406227634233872, -46.48882429441258), (21.28896457825359, -45.241352623301), (24.087683705085787, -43.81533400219317),
+        (26.791339748949838, -42.21639627510075), (29.389262614623647, -40.45084971874738), (31.871199487434467, -38.52566213878948), (34.227355296434396, -36.448431371070605),
+        (36.44843137107056, -34.227355296434446), (38.52566213878947, -31.87119948743448), (40.450849718747364, -29.389262614623668), (42.216396275100735, -26.791339748949856),
+        (43.815334002193154, -24.087683705085805), (45.24135262330097, -21.28896457825365), (46.488824294412574, -18.406227634233893), (47.552825814757675, -15.450849718747381),
+        (48.42915805643155, -12.434494358242768), (49.114362536434435, -9.369065729286234), (49.60573506572389, -6.2666616782152325), (49.901336421413575, -3.1395259764656633),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [100u64]
+    let options = LabelOptions { tolerance: 0.001, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 49.97532801828658, 1.00000005e-06, true)
+}
+
+test "accept rough coastline of 200 points" {
+    let xy: Vec<(f64, f64)> = [
+        (72.953, 0.0), (66.001, 2.074), (85.868, 5.402), (62.618, 5.919),
+        (80.793, 10.207), (73.709, 11.674), (61.216, 11.678), (78.364, 17.516),
+        (59.568, 15.294), (74.275, 21.579), (59.721, 19.404), (59.867, 21.553),
+        (71.575, 28.339), (85.419, 36.964), (58.77, 27.655), (61.417, 31.293),
+        (74.571, 40.996), (84.274, 49.839), (70.15, 44.519), (62.748, 42.644),
+        (80.133, 58.22), (48.882, 37.916), (72.689, 60.134), (53.696, 47.34),
+        (47.944, 45.023), (45.758, 45.758), (49.52, 52.733), (61.267, 69.494),
+        (42.853, 51.801), (51.033, 65.791), (50.289, 69.217), (42.098, 61.945),
+        (43.889, 69.159), (31.821, 53.806), (30.054, 54.668), (30.98, 60.801),
+        (37.135, 78.915), (30.622, 70.762), (26.713, 67.47), (28.258, 78.491),
+        (24.143, 74.304), (20.085, 69.132), (22.824, 88.892), (19.188, 85.841),
+        (13.072, 68.528), (12.98, 81.955), (10.153, 80.369), (8.941, 94.584),
+        (5.6, 89.002), (2.246, 71.482), (0.0, 99.207), (-2.033, 64.691),
+        (-4.818, 76.574), (-8.497, 89.885), (-8.282, 65.558), (-12.446, 78.579),
+        (-11.537, 60.478), (-18.919, 84.64), (-22.527, 87.737), (-23.134, 79.629),
+        (-29.363, 90.369), (-24.575, 68.261), (-32.326, 81.645), (-33.271, 76.885),
+        (-35.423, 75.278), (-35.524, 69.72), (-45.092, 82.021), (-49.778, 84.17),
+        (-42.311, 66.671), (-48.657, 71.597), (-36.694, 50.504), (-53.972, 69.581),
+        (-54.745, 66.176), (-65.949, 74.804), (-63.579, 67.704), (-50.476, 50.476),
+        (-54.987, 51.637), (-65.069, 57.366), (-46.926, 38.821), (-62.002, 48.093),
+        (-53.979, 39.218), (-53.499, 36.358), (-52.651, 33.413), (-78.095, 46.185),
+        (-57.112, 31.398), (-62.285, 31.736), (-68.439, 32.205), (-87.055, 37.672),
+        (-58.783, 23.274), (-73.358, 26.411), (-77.965, 25.332), (-91.55, 26.598),
+        (-89.857, 23.071), (-92.282, 20.627), (-69.877, 13.33), (-75.669, 11.985),
+        (-73.765, 9.319), (-94.944, 8.975), (-98.115, 6.173), (-66.004, 2.074),
+        (-67.049, 0.0), (-69.244, -2.176), (-69.197, -4.353), (-79.046, -7.472),
+        (-82.906, -10.473), (-69.642, -11.03), (-59.098, -11.274), (-74.909, -16.744),
+        (-72.421, -18.595), (-79.372, -23.06), (-93.321, -30.322), (-82.44, -29.68),
+        (-74.958, -29.678), (-77.737, -33.64), (-78.763, -37.063), (-55.385, -28.22),
+        (-84.109, -46.239), (-78.499, -46.424), (-80.195, -50.893), (-76.021, -51.664),
+        (-61.239, -44.492), (-60.02, -46.556), (-49.422, -40.885), (-64.038, -56.457),
+        (-45.553, -42.777), (-44.331, -44.331), (-46.789, -49.825), (-43.972, -49.876),
+        (-46.916, -56.711), (-38.063, -49.071), (-35.273, -48.549), (-37.126, -54.629),
+        (-34.324, -54.086), (-37.946, -64.163), (-29.397, -53.472), (-43.117, -84.622),
+        (-36.005, -76.515), (-26.189, -60.519), (-25.802, -65.168), (-25.031, -69.527),
+        (-23.042, -70.917), (-18.11, -62.336), (-23.366, -91.006), (-21.754, -97.322),
+        (-14.736, -77.247), (-12.414, -78.376), (-7.951, -62.935), (-6.031, -63.803),
+        (-4.628, -73.56), (-2.217, -70.555), (-0.0, -93.154), (2.087, -66.425),
+        (3.825, -60.804), (9.226, -97.604), (10.168, -80.491), (10.303, -65.053),
+        (15.314, -80.279), (13.325, -59.611), (20.175, -78.576), (27.659, -95.204),
+        (29.212, -89.906), (29.757, -82.654), (25.932, -65.498), (29.654, -68.527),
+        (28.392, -60.335), (41.258, -80.972), (39.168, -71.247), (46.405, -78.467),
+        (39.215, -61.793), (38.74, -57.004), (54.347, -74.802), (60.921, -78.539),
+        (59.985, -72.509), (61.001, -69.193), (63.48, -67.6), (63.353, -63.353),
+        (50.35, -47.281), (60.538, -53.372), (57.189, -47.311), (48.325, -37.485),
+        (49.445, -35.924), (58.869, -40.007), (59.413, -37.705), (75.488, -44.643),
+        (86.106, -47.337), (69.4, -35.361), (88.203, -41.505), (91.336, -39.525),
+        (91.304, -36.15), (70.176, -25.265), (65.45, -21.266), (66.331, -19.271),
+        (65.736, -16.878), (66.533, -14.872), (83.458, -15.92), (94.83, -15.02),
+        (92.879, -11.733), (78.828, -7.451), (85.949, -5.407), (91.94, -2.889),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [200u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 60.81905465674498, 1.9681100992069998e-06, true)
+}
+
+test "accept spiky star of 60 points" {
+    let xy: Vec<(f64, f64)> = [
+        (50.714, 0.0), (60.049, 6.311), (91.143, 19.373), (49.368, 16.041),
+        (50.89, 22.658), (54.442, 31.432), (21.536, 15.647), (41.669, 37.519),
+        (44.624, 49.56), (47.827, 65.828), (9.236, 15.996), (15.174, 34.081),
+        (5.612, 17.272), (17.229, 81.057), (7.569, 72.013), (0.0, 13.769),
+        (-10.285, 97.858), (-20.132, 94.712), (-21.277, 65.483), (-26.601, 59.746),
+        (-12.087, 20.936), (-6.671, 9.182), (-38.511, 42.771), (-11.414, 10.278),
+        (-21.94, 15.94), (-27.518, 15.887), (-11.609, 5.169), (-49.221, 15.993),
+        (-48.563, 10.322), (-85.348, 8.97), (-56.721, 0.0), (-67.256, -7.069),
+        (-53.778, -11.431), (-66.213, -21.514), (-46.737, -20.809), (-30.341, -17.517),
+        (-80.731, -58.655), (-74.026, -66.654), (-57.291, -63.628), (-43.321, -59.627),
+        (-19.187, -33.234), (-12.475, -28.018), (-11.129, -34.251), (-3.393, -15.963),
+        (-8.254, -78.533), (-0.0, -46.036), (9.01, -85.72), (9.312, -43.808),
+        (29.735, -91.514), (35.084, -78.8), (5.025, -8.703), (16.972, -23.36),
+        (61.509, -68.313), (38.866, -34.995), (79.472, -57.74), (39.636, -22.884),
+        (15.141, -6.741), (63.389, -20.596), (78.316, -16.647), (34.092, -3.583),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [60u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 15.942928385682666, 1.893720097858e-06, true)
+}
+
+test "accept stopped early with a point in hand" {
+    let xy: Vec<(f64, f64)> = [
+        (72.953, 0.0), (66.001, 2.074), (85.868, 5.402), (62.618, 5.919),
+        (80.793, 10.207), (73.709, 11.674), (61.216, 11.678), (78.364, 17.516),
+        (59.568, 15.294), (74.275, 21.579), (59.721, 19.404), (59.867, 21.553),
+        (71.575, 28.339), (85.419, 36.964), (58.77, 27.655), (61.417, 31.293),
+        (74.571, 40.996), (84.274, 49.839), (70.15, 44.519), (62.748, 42.644),
+        (80.133, 58.22), (48.882, 37.916), (72.689, 60.134), (53.696, 47.34),
+        (47.944, 45.023), (45.758, 45.758), (49.52, 52.733), (61.267, 69.494),
+        (42.853, 51.801), (51.033, 65.791), (50.289, 69.217), (42.098, 61.945),
+        (43.889, 69.159), (31.821, 53.806), (30.054, 54.668), (30.98, 60.801),
+        (37.135, 78.915), (30.622, 70.762), (26.713, 67.47), (28.258, 78.491),
+        (24.143, 74.304), (20.085, 69.132), (22.824, 88.892), (19.188, 85.841),
+        (13.072, 68.528), (12.98, 81.955), (10.153, 80.369), (8.941, 94.584),
+        (5.6, 89.002), (2.246, 71.482), (0.0, 99.207), (-2.033, 64.691),
+        (-4.818, 76.574), (-8.497, 89.885), (-8.282, 65.558), (-12.446, 78.579),
+        (-11.537, 60.478), (-18.919, 84.64), (-22.527, 87.737), (-23.134, 79.629),
+        (-29.363, 90.369), (-24.575, 68.261), (-32.326, 81.645), (-33.271, 76.885),
+        (-35.423, 75.278), (-35.524, 69.72), (-45.092, 82.021), (-49.778, 84.17),
+        (-42.311, 66.671), (-48.657, 71.597), (-36.694, 50.504), (-53.972, 69.581),
+        (-54.745, 66.176), (-65.949, 74.804), (-63.579, 67.704), (-50.476, 50.476),
+        (-54.987, 51.637), (-65.069, 57.366), (-46.926, 38.821), (-62.002, 48.093),
+        (-53.979, 39.218), (-53.499, 36.358), (-52.651, 33.413), (-78.095, 46.185),
+        (-57.112, 31.398), (-62.285, 31.736), (-68.439, 32.205), (-87.055, 37.672),
+        (-58.783, 23.274), (-73.358, 26.411), (-77.965, 25.332), (-91.55, 26.598),
+        (-89.857, 23.071), (-92.282, 20.627), (-69.877, 13.33), (-75.669, 11.985),
+        (-73.765, 9.319), (-94.944, 8.975), (-98.115, 6.173), (-66.004, 2.074),
+        (-67.049, 0.0), (-69.244, -2.176), (-69.197, -4.353), (-79.046, -7.472),
+        (-82.906, -10.473), (-69.642, -11.03), (-59.098, -11.274), (-74.909, -16.744),
+        (-72.421, -18.595), (-79.372, -23.06), (-93.321, -30.322), (-82.44, -29.68),
+        (-74.958, -29.678), (-77.737, -33.64), (-78.763, -37.063), (-55.385, -28.22),
+        (-84.109, -46.239), (-78.499, -46.424), (-80.195, -50.893), (-76.021, -51.664),
+        (-61.239, -44.492), (-60.02, -46.556), (-49.422, -40.885), (-64.038, -56.457),
+        (-45.553, -42.777), (-44.331, -44.331), (-46.789, -49.825), (-43.972, -49.876),
+        (-46.916, -56.711), (-38.063, -49.071), (-35.273, -48.549), (-37.126, -54.629),
+        (-34.324, -54.086), (-37.946, -64.163), (-29.397, -53.472), (-43.117, -84.622),
+        (-36.005, -76.515), (-26.189, -60.519), (-25.802, -65.168), (-25.031, -69.527),
+        (-23.042, -70.917), (-18.11, -62.336), (-23.366, -91.006), (-21.754, -97.322),
+        (-14.736, -77.247), (-12.414, -78.376), (-7.951, -62.935), (-6.031, -63.803),
+        (-4.628, -73.56), (-2.217, -70.555), (-0.0, -93.154), (2.087, -66.425),
+        (3.825, -60.804), (9.226, -97.604), (10.168, -80.491), (10.303, -65.053),
+        (15.314, -80.279), (13.325, -59.611), (20.175, -78.576), (27.659, -95.204),
+        (29.212, -89.906), (29.757, -82.654), (25.932, -65.498), (29.654, -68.527),
+        (28.392, -60.335), (41.258, -80.972), (39.168, -71.247), (46.405, -78.467),
+        (39.215, -61.793), (38.74, -57.004), (54.347, -74.802), (60.921, -78.539),
+        (59.985, -72.509), (61.001, -69.193), (63.48, -67.6), (63.353, -63.353),
+        (50.35, -47.281), (60.538, -53.372), (57.189, -47.311), (48.325, -37.485),
+        (49.445, -35.924), (58.869, -40.007), (59.413, -37.705), (75.488, -44.643),
+        (86.106, -47.337), (69.4, -35.361), (88.203, -41.505), (91.336, -39.525),
+        (91.304, -36.15), (70.176, -25.265), (65.45, -21.266), (66.331, -19.271),
+        (65.736, -16.878), (66.533, -14.872), (83.458, -15.92), (94.83, -15.02),
+        (92.879, -11.733), (78.828, -7.451), (85.949, -5.407), (91.94, -2.889),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [200u64]
+    let options = LabelOptions { tolerance: 1.0e-09, max_cells: 100u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 60.81905465674498, 1.9681100992069998e-06, false)
+}
+
+test "accept tolerance zero" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64]
+    let options = LabelOptions { tolerance: 0.0, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .InvalidOptions)
+}
+
+test "accept tolerance NaN" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64]
+    let options = LabelOptions { tolerance: std.f64.NAN, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .InvalidOptions)
+}
+
+test "accept tolerance infinite" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64]
+    let options = LabelOptions { tolerance: std.f64.INFINITY, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .InvalidOptions)
+}
+
+test "accept max_cells below 100" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 99u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .InvalidOptions)
+}
+
+test "accept options are checked before rings" {
+    let xy: Vec<(f64, f64)> = [
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = []
+    let options = LabelOptions { tolerance: -1.0, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .InvalidOptions)
+}
+
+test "accept no rings" {
+    let xy: Vec<(f64, f64)> = [
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = []
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .BadRings)
+}
+
+test "accept ring ends that do not rise" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64, 4u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .BadRings)
+}
+
+test "accept ring end past the points" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [5u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .BadRings)
+}
+
+test "accept points after the last ring" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [3u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .BadRings)
+}
+
+test "accept ring of two points" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0, 1.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [2u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .BadRings)
+}
+
+test "accept closed ring of two points" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0, 1.0), (0.0, 0.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [3u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .BadRings)
+}
+
+test "accept hole of two points" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (9.0, 0.0), (9.0, 9.0), (0.0, 9.0),
+        (1.0, 1.0), (2.0, 2.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64, 6u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .BadRings)
+}
+
+test "accept coordinate NaN" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0, std.f64.NAN), (1.0, 1.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [3u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .InvalidCoordinate)
+}
+
+test "accept coordinate infinite" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (std.f64.INFINITY, 0.0), (1.0, 1.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [3u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .InvalidCoordinate)
+}
+
+test "accept coordinate too large" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0e+151, 0.0), (1.0, 1.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [3u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .InvalidCoordinate)
+}
+
+test "accept rings are checked before coordinates" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (std.f64.NAN, 0.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [2u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .BadRings)
+}
+
+test "accept all points in one place" {
+    let xy: Vec<(f64, f64)> = [
+        (5.0, 5.0), (5.0, 5.0), (5.0, 5.0), (5.0, 5.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .NoInterior)
+}
+
+test "accept points on a slanted line" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0, 1.0), (2.0, 2.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [3u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .NoInterior)
+}
+
+test "accept points on a level line" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1.0, 0.0), (2.0, 0.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [3u64]
+    let options = LabelOptions { tolerance: 0.01, max_cells: 100000u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .NoInterior)
+}
+
+test "accept sliver too thin to hit in 100 cells" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (1000.0, 0.0), (1000.0, 1.0e-06), (1.0e-06, 1.0e-06),
+        (1.0e-06, 1000.0), (0.0, 1000.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [6u64]
+    let options = LabelOptions { tolerance: 1.0e-07, max_cells: 100u64 }
+    assert accept_error(points.view_of(), ends.view_of(), options, .SearchLimit)
+}

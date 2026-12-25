@@ -1,0 +1,10 @@
+Package {
+    name: "atrium_label_cabi"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "marrow", source: .Path { path: "../../../packages/marrow" } }
+    ]
+    ffi: Ffi {
+        symbols: ["atrium_label_point"]
+    }
+}

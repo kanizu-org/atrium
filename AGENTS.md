@@ -17,7 +17,7 @@ Atrium is for GIS and BIM users in general, in any country. [Kanizu](https://git
 - **Say what goes in and out.** Each public function's doc comment gives units, axis order, angle direction and datum.
 - **Use open standards and their names** (EPSG, OGC, ISO, IFC). Support for one vendor's or one country's format goes beside the open one, not in place of it.
 - **Test beyond one place.** General geodesy code needs cases from more than one country and from both hemispheres. General BIM code needs more than one building type and more than one length unit.
-- **Keep Kanizu out of `packages/`.** Comparisons with it go in `compare/`. What only Kanizu needs belongs in Kanizu.
+- **Keep Kanizu out of `packages/`.** Comparisons with it go in `compare/`, scored as [`compare/README.md`](compare/README.md) says. What only Kanizu needs belongs in Kanizu.
 
 If the general form would cost a lot more work or speed than the narrow one, stop and ask Daniel.
 

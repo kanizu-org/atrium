@@ -1,0 +1,25 @@
+namespace atrium_label_cabi
+
+/// Finds the label point of one polygon and writes it to `out`. See `marrow.label_point`.
+///
+/// Returns `0` on success, or `-1` invalid options, `-2` bad rings, `-3` invalid coordinate,
+/// `-4` no interior, `-5` search limit.
+@export("atrium_label_point")
+pub fn atrium_label_point(
+    points: [marrow.Point2],
+    ring_ends: [u64],
+    tolerance: f64,
+    max_cells: u64,
+    mut out: marrow.LabelPoint,
+) -> i32 {
+    try {
+        out = marrow.label_point(points, ring_ends, marrow.LabelOptions { tolerance, max_cells })?
+        0i32
+    } catch {
+        marrow.LabelError.InvalidOptions => -1i32,
+        marrow.LabelError.BadRings => -2i32,
+        marrow.LabelError.InvalidCoordinate => -3i32,
+        marrow.LabelError.NoInterior => -4i32,
+        marrow.LabelError.SearchLimit => -5i32,
+    }
+}
