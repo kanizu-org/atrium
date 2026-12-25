@@ -17,7 +17,7 @@ Measured on 2026-12-26 with Blood 0.0.23 and Rust 1.100.1, on a shared 4-core cl
 
 ## Results
 
-25 tests in both languages, on hand-made areas and made-up maps, with 1 to 64 threads. Shapely 2.2.0 agrees on 400 searches among 5,000 boxes and on 126,875 points, leaving out those that lie exactly on an edge, where Shapely has a rule of its own. The tests catch all 16 planted bugs in both languages.
+25 tests in both languages, on hand-made areas and made-up maps, with 1 to 64 threads. Shapely 2.2.0 agrees on 400 searches among 5,000 boxes and on 126,874 points, leaving out those that lie exactly on an edge, where Shapely has a rule of its own. The tests catch all 16 planted bugs in both languages.
 
 ```sh
 python3 compare/join/cases.py --check    # needs shapely and numpy
