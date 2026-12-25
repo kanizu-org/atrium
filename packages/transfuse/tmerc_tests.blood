@@ -1,0 +1,399 @@
+namespace transfuse
+
+priv fn tmerc_approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn check_tmerc_ref(
+    tm: TransverseMercator,
+    lat: f64,
+    lon: f64,
+    ref_e: f64,
+    ref_n: f64,
+    ref_conv_deg: f64,
+    ref_scale: f64,
+) fails { TmercError } {
+    let g = GeoCoord { lat_deg: lat, lon_deg: lon, height_m: 87.25 }
+
+    // Forward within 0.1 mm (0.0001 m).
+    let p = tm.forward(g)?
+    assert tmerc_approx_eq(p.x, ref_e, 0.0001)
+    assert tmerc_approx_eq(p.y, ref_n, 0.0001)
+    assert p.z == 87.25
+
+    // Inverse from rounded PROJ reference coordinates within 0.1 mm on the ground.
+    let g_from_ref = tm.inverse(ProjectedCoord { x: ref_e, y: ref_n, z: -15.5 })?
+    assert g_from_ref.height_m == -15.5
+    let p_back = tm.forward(g_from_ref)?
+    assert (p_back.x - ref_e).hypot(p_back.y - ref_n) < 0.0001
+    let dlat_m = (g_from_ref.lat_deg - lat).abs() * 111320.0
+    let dlon_m = (g_from_ref.lon_deg - lon).abs() * 111320.0 * (lat * DEG_TO_RAD).cos()
+    assert dlat_m.hypot(dlon_m) < 0.0001
+
+    // Exact round-trip.
+    let g_rt = tm.inverse(p)?
+    assert tmerc_approx_eq(g_rt.lat_deg, lat, 1.0e-12)
+    assert tmerc_approx_eq(g_rt.lon_deg, lon, 1.0e-12)
+    assert g_rt.height_m == 87.25
+
+    // Convergence and grid scale match PROJ reference digits.
+    let conv = tm.convergence_deg(g)?
+    let scale = tm.grid_scale(g)?
+    assert tmerc_approx_eq(conv, ref_conv_deg, 1.0e-7)
+    assert tmerc_approx_eq(scale, ref_scale, 1.0e-8)
+
+    let f = tm.factors(g)?
+    assert f.convergence_deg == conv
+    assert f.grid_scale == scale
+}
+
+test "tmerc proj 9.8.1 global reference grids" {
+    // WGS 84 / UTM 33N (EPSG:32633) — northern hemisphere, west of central meridian -> negative convergence.
+    let utm33n = UtmZone.from_wgs84_epsg(32633u32)?
+    assert utm33n.number() == 33u8
+    assert utm33n.hemisphere() == Hemisphere.North
+    assert utm33n.wgs84_epsg() == .Some(32633u32)
+    check_tmerc_ref(
+        utm33n.projection(),
+        52.5,
+        13.4,
+        391390.7313,
+        5817855.2408,
+        -1.26948854,
+        0.999744793,
+    )?
+
+    // WGS 84 / UTM 56S (EPSG:32756) — southern hemisphere, west of central meridian -> positive convergence.
+    let utm56s = UtmZone.from_wgs84_epsg(32756u32)?
+    assert utm56s.number() == 56u8
+    assert utm56s.hemisphere() == Hemisphere.South
+    assert utm56s.wgs84_epsg() == .Some(32756u32)
+    check_tmerc_ref(
+        utm56s.projection(),
+        -33.85,
+        151.2,
+        333471.8149,
+        6253018.1693,
+        1.00286778,
+        0.999941874,
+    )?
+
+    // Also verify UtmZone direct forward/inverse/factors on UTM 19S (EPSG:32719).
+    let utm19s = UtmZone.new(19u8, Hemisphere.South, Ellipsoid.wgs84())?
+    assert utm19s.wgs84_epsg() == .Some(32719u32)
+    let p19 = utm19s.forward(GeoCoord { lat_deg: -33.45, lon_deg: -70.65, height_m: 570.0 })?
+    assert tmerc_approx_eq(p19.x, 346642.6950, 0.0001)
+    assert tmerc_approx_eq(p19.y, 6297606.8325, 0.0001)
+    assert p19.z == 570.0
+    let g19 = utm19s.inverse(ProjectedCoord { x: 346642.6950, y: 6297606.8325, z: 570.0 })?
+    assert tmerc_approx_eq(g19.lat_deg, -33.45, 1.0e-6)
+    assert tmerc_approx_eq(g19.lon_deg, -70.65, 1.0e-6)
+    assert tmerc_approx_eq(utm19s.convergence_deg(geo_2d(-33.45, -70.65))?, 0.90967251, 1.0e-7)
+    assert tmerc_approx_eq(utm19s.grid_scale(geo_2d(-33.45, -70.65))?, 0.999889957, 1.0e-8)
+
+    // British National Grid (EPSG:27700, Airy 1830).
+    let bng = TransverseMercator.new(
+        ellipsoid: Ellipsoid.airy_1830(),
+        origin_lat_deg: 49.0,
+        origin_lon_deg: -2.0,
+        scale_factor: 0.9996012717,
+        false_easting_m: 400000.0,
+        false_northing_m: -100000.0,
+    )?
+    check_tmerc_ref(
+        bng,
+        51.5,
+        -0.1,
+        531866.1304,
+        179660.9048,
+        1.48716838,
+        0.999814805,
+    )?
+
+    // NAD83 / New York East (EPSG:32115, GRS80).
+    let ny_east = TransverseMercator.new(
+        ellipsoid: Ellipsoid.grs80(),
+        origin_lat_deg: 38.0 + 50.0 / 60.0,
+        origin_lon_deg: -74.5,
+        scale_factor: 0.9999,
+        false_easting_m: 150000.0,
+        false_northing_m: 0.0,
+    )?
+    check_tmerc_ref(
+        ny_east,
+        42.65,
+        -73.75,
+        211495.6901,
+        424067.2674,
+        0.50815443,
+        0.999946512,
+    )?
+
+    // DHDN / Gauss-Krüger zone 3 (EPSG:31467, Bessel 1841).
+    let gk3 = TransverseMercator.new(
+        ellipsoid: Ellipsoid.bessel_1841(),
+        origin_lat_deg: 0.0,
+        origin_lon_deg: 9.0,
+        scale_factor: 1.0,
+        false_easting_m: 3500000.0,
+        false_northing_m: 0.0,
+    )?
+    check_tmerc_ref(
+        gk3,
+        48.8,
+        9.2,
+        3514691.0718,
+        5406852.9759,
+        0.15048325,
+        1.000002651,
+    )?
+}
+
+test "tmerc custom ellipsoid and false offsets before inverse range checks" {
+    // Clarke 1866 custom ellipsoid with very large false easting/northing (10,000 km).
+    let clarke = Ellipsoid.new(6378206.4, 294.9786982)?
+    assert clarke.semi_major_m() == 6378206.4
+    assert clarke.inv_flattening() == 294.9786982
+
+    let tm = TransverseMercator.new(
+        ellipsoid: clarke,
+        origin_lat_deg: -15.0,
+        origin_lon_deg: -60.0,
+        scale_factor: 0.9998,
+        false_easting_m: 10000000.0,
+        false_northing_m: 10000000.0,
+    )?
+    assert tm.scale_factor() == 0.9998
+    assert tm.false_easting_m() == 10000000.0
+    assert tm.false_northing_m() == 10000000.0
+
+    // Origin maps to (false_easting, false_northing) and inverts cleanly despite > 6,000 km raw x.
+    let orig = tm.origin()
+    let p0 = tm.forward(orig)?
+    assert tmerc_approx_eq(p0.x, 10000000.0, 1.0e-8)
+    assert tmerc_approx_eq(p0.y, 10000000.0, 1.0e-8)
+    let g0 = tm.inverse(p0)?
+    assert tmerc_approx_eq(g0.lat_deg, orig.lat_deg, 1.0e-12)
+    assert tmerc_approx_eq(g0.lon_deg, orig.lon_deg, 1.0e-12)
+
+    // A point 2° east in the southern hemisphere has negative convergence.
+    let g_se = geo_2d(-16.5, -58.0)
+    let p_se = tm.forward(g_se)?
+    let g_se_rt = tm.inverse(p_se)?
+    assert tmerc_approx_eq(g_se_rt.lat_deg, g_se.lat_deg, 1.0e-12)
+    assert tmerc_approx_eq(g_se_rt.lon_deg, g_se.lon_deg, 1.0e-12)
+    assert tm.convergence_deg(g_se)? < 0.0
+
+    // Raw x = 0 is 10,000 km west of false easting -> must fail OutOfRange after subtracting offset.
+    assert (try tm.inverse(projected_2d(0.0, 10000000.0))).err() == .Some(TmercError.OutOfRange)
+}
+
+test "tmerc utm zones 1 to 60 in both hemispheres" {
+    for z in 1u8..=60u8 {
+        let zn = UtmZone.new(z, Hemisphere.North, Ellipsoid.wgs84())?
+        let zs = UtmZone.new(z, Hemisphere.South, Ellipsoid.wgs84())?
+        let cm = -183.0 + 6.0 * z.to_f64()
+
+        assert zn.central_meridian_deg() == cm
+        assert zs.central_meridian_deg() == cm
+        assert zn.wgs84_epsg() == .Some(32600u32 + z.to_u32())
+        assert zs.wgs84_epsg() == .Some(32700u32 + z.to_u32())
+
+        let pn = zn.forward(geo_2d(0.0, cm))?
+        assert tmerc_approx_eq(pn.x, 500000.0, 1.0e-9)
+        assert tmerc_approx_eq(pn.y, 0.0, 1.0e-9)
+
+        let ps = zs.forward(geo_2d(0.0, cm))?
+        assert tmerc_approx_eq(ps.x, 500000.0, 1.0e-9)
+        assert tmerc_approx_eq(ps.y, 10000000.0, 1.0e-9)
+
+        let fn_orig = zn.factors(geo_2d(0.0, cm))?
+        assert tmerc_approx_eq(fn_orig.convergence_deg, 0.0, 1.0e-12)
+        assert tmerc_approx_eq(fn_orig.grid_scale, 0.9996, 1.0e-12)
+    }
+
+    // Non-WGS84 UTM grid returns .None for wgs84_epsg.
+    let grs_utm = UtmZone.new(33u8, Hemisphere.North, Ellipsoid.grs80())?
+    assert grs_utm.wgs84_epsg() == .None
+}
+
+test "tmerc and utm batch conversions match scalar and do not allocate" {
+    let utm = UtmZone.from_wgs84_epsg(32756u32)?
+    let tm = utm.projection()
+    let geos: Vec<GeoCoord> = [
+        GeoCoord { lat_deg: -33.85, lon_deg: 151.2, height_m: 12.0 },
+        GeoCoord { lat_deg: -35.28, lon_deg: 149.13, height_m: 580.5 },
+        GeoCoord { lat_deg: -27.47, lon_deg: 153.02, height_m: 0.0 },
+        GeoCoord { lat_deg: -37.81, lon_deg: 144.96, height_m: -4.25 },
+    ]
+    let n = geos.len()
+    let projs: Vec<ProjectedCoord> = Vec.filled<ProjectedCoord>(n, projected_2d(0.0, 0.0))
+    let roundtrip: Vec<GeoCoord> = Vec.filled<GeoCoord>(n, geo_2d(0.0, 0.0))
+
+    // Warm up then check zero allocations on TransverseMercator and UtmZone batches.
+    tm.forward_batch(geos.view_of(), mut projs.slice_mut(0u64, n))?
+    tm.inverse_batch(projs.view_of(), mut roundtrip.slice_mut(0u64, n))?
+
+    let allocs_before = std.perf.heap_allocs()
+    tm.forward_batch(geos.view_of(), mut projs.slice_mut(0u64, n))?
+    tm.inverse_batch(projs.view_of(), mut roundtrip.slice_mut(0u64, n))?
+    utm.forward_batch(geos.view_of(), mut projs.slice_mut(0u64, n))?
+    utm.inverse_batch(projs.view_of(), mut roundtrip.slice_mut(0u64, n))?
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+
+    for i in 0u64..n {
+        let ep = utm.forward(geos[i])?
+        assert projs[i].x == ep.x
+        assert projs[i].y == ep.y
+        assert projs[i].z == ep.z
+        assert tmerc_approx_eq(roundtrip[i].lat_deg, geos[i].lat_deg, 1.0e-12)
+        assert tmerc_approx_eq(roundtrip[i].lon_deg, geos[i].lon_deg, 1.0e-12)
+        assert roundtrip[i].height_m == geos[i].height_m
+    }
+
+    let short_p: Vec<ProjectedCoord> = Vec.filled<ProjectedCoord>(2u64, projected_2d(0.0, 0.0))
+    assert (try tm.forward_batch(geos.view_of(), mut short_p.slice_mut(0u64, 2u64))).err()
+        == .Some(TmercError.BufferLengthMismatch { input_len: 4u64, output_len: 2u64 })
+    assert (try utm.forward_batch(geos.view_of(), mut short_p.slice_mut(0u64, 2u64))).err()
+        == .Some(UtmError.BufferLengthMismatch { input_len: 4u64, output_len: 2u64 })
+}
+
+test "tmerc invalid ellipsoids, scales, utm zones, and out-of-range inputs" {
+    // Invalid ellipsoids.
+    assert (try Ellipsoid.new(0.0, 298.25)).err() == .Some(TmercError.InvalidEllipsoid)
+    assert (try Ellipsoid.new(-6378137.0, 298.25)).err() == .Some(TmercError.InvalidEllipsoid)
+    assert (try Ellipsoid.new(std.f64.NAN, 298.25)).err() == .Some(TmercError.InvalidEllipsoid)
+    assert (try Ellipsoid.new(std.f64.INFINITY, 298.25)).err() == .Some(TmercError.InvalidEllipsoid)
+    assert (try Ellipsoid.new(6378137.0, 2.0)).err() == .Some(TmercError.InvalidEllipsoid)
+    assert (try Ellipsoid.new(6378137.0, 1.0)).err() == .Some(TmercError.InvalidEllipsoid)
+    assert (try Ellipsoid.new(6378137.0, -298.25)).err() == .Some(TmercError.InvalidEllipsoid)
+    assert (try Ellipsoid.new(6378137.0, std.f64.NAN)).err() == .Some(TmercError.InvalidEllipsoid)
+    assert (try Ellipsoid.new(6378137.0, std.f64.INFINITY)).err() == .Some(TmercError.InvalidEllipsoid)
+
+    // Invalid scales.
+    assert (try TransverseMercator.new(
+        ellipsoid: Ellipsoid.wgs84(),
+        origin_lat_deg: 0.0,
+        origin_lon_deg: 0.0,
+        scale_factor: 0.0,
+        false_easting_m: 0.0,
+        false_northing_m: 0.0,
+    )).err() == .Some(TmercError.InvalidScale)
+
+    assert (try TransverseMercator.new(
+        ellipsoid: Ellipsoid.wgs84(),
+        origin_lat_deg: 0.0,
+        origin_lon_deg: 0.0,
+        scale_factor: -0.9996,
+        false_easting_m: 0.0,
+        false_northing_m: 0.0,
+    )).err() == .Some(TmercError.InvalidScale)
+
+    assert (try TransverseMercator.new(
+        ellipsoid: Ellipsoid.wgs84(),
+        origin_lat_deg: 0.0,
+        origin_lon_deg: 0.0,
+        scale_factor: std.f64.NAN,
+        false_easting_m: 0.0,
+        false_northing_m: 0.0,
+    )).err() == .Some(TmercError.InvalidScale)
+
+    // Invalid origin or false offsets.
+    assert (try TransverseMercator.new(
+        ellipsoid: Ellipsoid.wgs84(),
+        origin_lat_deg: 91.0,
+        origin_lon_deg: 0.0,
+        scale_factor: 1.0,
+        false_easting_m: 0.0,
+        false_northing_m: 0.0,
+    )).err() == .Some(TmercError.InvalidGeographicCoord)
+
+    assert (try TransverseMercator.new(
+        ellipsoid: Ellipsoid.wgs84(),
+        origin_lat_deg: 0.0,
+        origin_lon_deg: 0.0,
+        scale_factor: 1.0,
+        false_easting_m: std.f64.INFINITY,
+        false_northing_m: 0.0,
+    )).err() == .Some(TmercError.NonFiniteInput)
+
+    // Invalid UTM zones and EPSG codes.
+    assert (try UtmZone.new(0u8, Hemisphere.North, Ellipsoid.wgs84())).err()
+        == .Some(UtmError.InvalidZone { zone: 0u8 })
+    assert (try UtmZone.new(61u8, Hemisphere.South, Ellipsoid.wgs84())).err()
+        == .Some(UtmError.InvalidZone { zone: 61u8 })
+    assert (try UtmZone.from_wgs84_epsg(32600u32)).err()
+        == .Some(UtmError.InvalidEpsg { epsg: 32600u32 })
+    assert (try UtmZone.from_wgs84_epsg(32661u32)).err()
+        == .Some(UtmError.InvalidEpsg { epsg: 32661u32 })
+    assert (try UtmZone.from_wgs84_epsg(32700u32)).err()
+        == .Some(UtmError.InvalidEpsg { epsg: 32700u32 })
+    assert (try UtmZone.from_wgs84_epsg(32761u32)).err()
+        == .Some(UtmError.InvalidEpsg { epsg: 32761u32 })
+    assert (try UtmZone.from_wgs84_epsg(4326u32)).err()
+        == .Some(UtmError.InvalidEpsg { epsg: 4326u32 })
+}
+
+test "tmerc property roundtrip across named ellipsoids and both hemispheres within 3 deg" (seed: u64) {
+    let rng = std.rand.seeded(seed ^ 0xA6_2026_1225u64)
+    let ellipsoids: [Ellipsoid; 4] = [
+        Ellipsoid.grs80(),
+        Ellipsoid.wgs84(),
+        Ellipsoid.airy_1830(),
+        Ellipsoid.bessel_1841(),
+    ]
+
+    for ell in ellipsoids {
+        // Test 12 random grids per ellipsoid (half northern origin, half southern origin).
+        for grid_idx in 0u64..12u64 {
+            let hemi_sign = if grid_idx % 2u64 == 0u64 { 1.0 } else { -1.0 }
+            let origin_lat_deg = hemi_sign * (rng.unit() * 65.0)
+            let origin_lon_deg = (rng.unit() * 2.0 - 1.0) * 180.0
+            let scale_factor = 0.999 + rng.unit() * 0.002
+            let false_easting_m = (rng.unit() * 2.0 - 1.0) * 5000000.0
+            let false_northing_m = (rng.unit() * 2.0 - 1.0) * 10000000.0
+
+            let tm = TransverseMercator.new(TransverseMercatorParams {
+                ellipsoid: ell,
+                origin_lat_deg,
+                origin_lon_deg,
+                scale_factor,
+                false_easting_m,
+                false_northing_m,
+            })?
+
+            for _ in 0u64..25u64 {
+                let lat_deg = (origin_lat_deg + (rng.unit() * 2.0 - 1.0) * 10.0).clamp(-80.0, 80.0)
+                let dlon_deg = (rng.unit() * 2.0 - 1.0) * 3.0
+                let lon_deg = wrap_delta_lon_deg(origin_lon_deg + dlon_deg)
+                let height_m = (rng.unit() * 2.0 - 1.0) * 4000.0
+
+                let g = GeoCoord { lat_deg, lon_deg, height_m }
+                let p = tm.forward(g)?
+                let g_back = tm.inverse(p)?
+                let p_back = tm.forward(g_back)?
+
+                // Round-trip error under 0.1 mm in both plane and geographic coordinates.
+                assert (p_back.x - p.x).hypot(p_back.y - p.y) < 0.0001
+                let lat_err_m = (g_back.lat_deg - g.lat_deg).abs() * 111320.0
+                let lon_diff = wrap_delta_lon_deg(g_back.lon_deg - g.lon_deg).abs()
+                let lon_err_m = lon_diff * 111320.0 * (g.lat_deg * DEG_TO_RAD).cos()
+                assert lat_err_m.hypot(lon_err_m) < 0.0001
+                assert g_back.height_m == height_m
+
+                // Convergence sign: positive when lat and dlon share sign, negative when opposite.
+                let f = tm.factors(g)?
+                assert f.grid_scale >= scale_factor - 1.0e-12
+                if lat_deg.abs() > 1.0e-3 && dlon_deg.abs() > 1.0e-5 {
+                    let prod = lat_deg * dlon_deg
+                    if prod > 0.0 {
+                        assert f.convergence_deg > 0.0
+                    } else {
+                        assert f.convergence_deg < 0.0
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,636 @@
+namespace transfuse
+
+const DEG_TO_RAD: f64 = std.f64.PI / 180.0
+const RAD_TO_DEG: f64 = 180.0 / std.f64.PI
+const LN_2: f64 = 0.693147180559945309417232121458176568
+
+// Domain limits where the 5th-order Gauss-Krüger series stays accurate and away from singularities.
+// Forward accepts |lat| <= 85° and wrapped |lon - lon0| <= 45°.
+// Inverse checks reduced coordinates |eta| <= 0.9424 (~6,000 km on Earth at k0 = 1)
+// and |xi| <= 1.5707 (just below pi/2) after subtracting false easting and northing.
+const MAX_ABS_LAT_DEG: f64 = 85.0
+const MAX_ABS_DLON_DEG: f64 = 45.0
+const MAX_ABS_ETA: f64 = 6000000.0 / 6366812.4008564716
+const MAX_ABS_XI: f64 = 10000000.0 / 6366812.4008564716
+const INV_DOMAIN_EPS_DEG: f64 = 1.0e-6
+
+/// Errors returned by general transverse Mercator ellipsoid construction and projection operations.
+@derive(Copy, Eq, Show)
+pub enum TmercError {
+    /// Semi-major axis is non-finite or `<= 0`, or inverse flattening is non-finite or `<= 2`.
+    InvalidEllipsoid
+    /// Central-meridian scale factor is non-finite or `<= 0`.
+    InvalidScale
+    /// An input coordinate or projection parameter contains `NaN` or infinity.
+    NonFiniteInput
+    /// Latitude is outside `[-90.0, 90.0]` or longitude is outside `[-180.0, 180.0]`.
+    InvalidGeographicCoord
+    /// Point lies outside the supported 5th-order Gauss-Krüger domain (`|lat| <= 85°`,
+    /// wrapped `|lon - lon0| <= 45°`, or corresponding reduced plane coordinates).
+    OutOfRange
+    /// Output buffer length does not match input slice length in a batch conversion.
+    BufferLengthMismatch { input_len: u64, output_len: u64 }
+}
+
+/// Meridian convergence and point grid scale factor on a transverse Mercator grid.
+@derive(Copy)
+pub struct GridFactors {
+    /// Meridian convergence in decimal degrees.
+    ///
+    /// Sign convention (matching PROJ's `meridian_convergence`): positive east of the
+    /// central meridian in the northern hemisphere (grid north east of true north) and
+    /// opposite in sign south of the equator (positive west of the central meridian in
+    /// the southern hemisphere).
+    pub convergence_deg: f64
+    /// Point grid scale factor `k` (equals the projection's `scale_factor` along the central meridian).
+    pub grid_scale: f64
+}
+
+/// A validated reference ellipsoid defined by semi-major axis (metres) and inverse flattening (`1/f`).
+@derive(Copy)
+pub struct Ellipsoid {
+    priv a_m: f64
+    priv inv_f: f64
+}
+
+/// Validates and constructs a reference ellipsoid from semi-major axis `semi_major_m` (metres)
+/// and inverse flattening `inv_flattening` (`1/f > 2`).
+pub fn Ellipsoid.new(semi_major_m: f64, inv_flattening: f64) -> Ellipsoid fails { TmercError } {
+    if !semi_major_m.is_finite()
+        || semi_major_m <= 0.0
+        || !inv_flattening.is_finite()
+        || inv_flattening <= 2.0
+    {
+        fail TmercError.InvalidEllipsoid
+    }
+    Ellipsoid { a_m: semi_major_m, inv_f: inv_flattening }
+}
+
+/// GRS 1980 ellipsoid (`a = 6,378,137.0 m`, `1/f = 298.257222101`).
+pub fn Ellipsoid.grs80() -> Ellipsoid {
+    Ellipsoid { a_m: 6378137.0, inv_f: 298.257222101 }
+}
+
+/// WGS 84 ellipsoid (`a = 6,378,137.0 m`, `1/f = 298.257223563`).
+pub fn Ellipsoid.wgs84() -> Ellipsoid {
+    Ellipsoid { a_m: 6378137.0, inv_f: 298.257223563 }
+}
+
+/// Airy 1830 ellipsoid (`a = 6,377,563.396 m`, `1/f = 299.3249646`).
+pub fn Ellipsoid.airy_1830() -> Ellipsoid {
+    Ellipsoid { a_m: 6377563.396, inv_f: 299.3249646 }
+}
+
+/// Bessel 1841 ellipsoid (`a = 6,377,397.155 m`, `1/f = 299.1528128`).
+pub fn Ellipsoid.bessel_1841() -> Ellipsoid {
+    Ellipsoid { a_m: 6377397.155, inv_f: 299.1528128 }
+}
+
+/// Returns the semi-major axis `a` in metres.
+pub fn Ellipsoid.semi_major_m(e: Ellipsoid) -> f64 {
+    e.a_m
+}
+
+/// Returns the inverse flattening `1/f`.
+pub fn Ellipsoid.inv_flattening(e: Ellipsoid) -> f64 {
+    e.inv_f
+}
+
+/// Parameters defining a general transverse Mercator grid.
+///
+/// All angles are in decimal degrees and all distances are in metres.
+/// No default place, datum, or zone is assumed; callers supply every parameter.
+@derive(Copy)
+pub struct TransverseMercatorParams {
+    pub ellipsoid: Ellipsoid
+    pub origin_lat_deg: f64
+    pub origin_lon_deg: f64
+    pub scale_factor: f64
+    pub false_easting_m: f64
+    pub false_northing_m: f64
+}
+
+/// A validated transverse Mercator projection with 5th-order Krüger / Kawase series
+/// coefficients precomputed once for its ellipsoid and origin.
+///
+/// Projects geographic coordinates (`lat_deg`, `lon_deg` in decimal degrees on the caller's datum)
+/// to planar coordinates (`x = easting`, `y = northing` in metres) and back without shifting datums.
+pub struct TransverseMercator {
+    priv ellipsoid: Ellipsoid
+    priv origin_lat_deg: f64
+    priv origin_lon_deg: f64
+    priv scale_factor: f64
+    priv false_easting_m: f64
+    priv false_northing_m: f64
+    priv e: f64
+    priv e2: f64
+    priv a_bar: f64
+    priv a_bar_over_a: f64
+    priv s_bar_origin: f64
+    priv alpha1: f64
+    priv alpha2: f64
+    priv alpha3: f64
+    priv alpha4: f64
+    priv alpha5: f64
+    priv beta1: f64
+    priv beta2: f64
+    priv beta3: f64
+    priv beta4: f64
+    priv beta5: f64
+    priv delta1: f64
+    priv delta2: f64
+    priv delta3: f64
+    priv delta4: f64
+    priv delta5: f64
+    priv delta6: f64
+}
+
+/// Validates parameters and precomputes all 5th-order series coefficients for the ellipsoid and origin.
+pub fn TransverseMercator.new(params: TransverseMercatorParams) -> TransverseMercator fails { TmercError } {
+    let a = params.ellipsoid.a_m
+    let inv_f = params.ellipsoid.inv_f
+    if !a.is_finite() || a <= 0.0 || !inv_f.is_finite() || inv_f <= 2.0 {
+        fail TmercError.InvalidEllipsoid
+    }
+    if !params.scale_factor.is_finite() || params.scale_factor <= 0.0 {
+        fail TmercError.InvalidScale
+    }
+    if !params.origin_lat_deg.is_finite()
+        || !params.origin_lon_deg.is_finite()
+        || !params.false_easting_m.is_finite()
+        || !params.false_northing_m.is_finite()
+    {
+        fail TmercError.NonFiniteInput
+    }
+    if params.origin_lat_deg < -90.0
+        || params.origin_lat_deg > 90.0
+        || params.origin_lon_deg < -180.0
+        || params.origin_lon_deg > 180.0
+    {
+        fail TmercError.InvalidGeographicCoord
+    }
+    build_tmerc_unchecked(params)
+}
+
+/// Returns the projection's reference ellipsoid.
+pub fn TransverseMercator.ellipsoid(tm: TransverseMercator) -> Ellipsoid {
+    tm.ellipsoid
+}
+
+/// Returns the geographic origin (`origin_lat_deg`, `origin_lon_deg`, `height_m = 0.0`).
+pub fn TransverseMercator.origin(tm: TransverseMercator) -> GeoCoord {
+    GeoCoord {
+        lat_deg: tm.origin_lat_deg,
+        lon_deg: tm.origin_lon_deg,
+        height_m: 0.0,
+    }
+}
+
+/// Returns the central-meridian scale factor `k0`.
+pub fn TransverseMercator.scale_factor(tm: TransverseMercator) -> f64 {
+    tm.scale_factor
+}
+
+/// Returns the false easting in metres.
+pub fn TransverseMercator.false_easting_m(tm: TransverseMercator) -> f64 {
+    tm.false_easting_m
+}
+
+/// Returns the false northing in metres.
+pub fn TransverseMercator.false_northing_m(tm: TransverseMercator) -> f64 {
+    tm.false_northing_m
+}
+
+/// Converts geographic coordinates (decimal degrees, caller's datum) to projected grid
+/// coordinates in metres (`x = easting`, `y = northing`). `height_m` passes through into `z`.
+///
+/// Never shifts between datums. Fails on non-finite values, invalid geographic angles, or
+/// points with `|lat| > 85°` or wrapped `|lon - origin_lon| > 45°`.
+pub fn TransverseMercator.forward(
+    tm: TransverseMercator,
+    coord: GeoCoord,
+) -> ProjectedCoord fails { TmercError } {
+    let dlon_deg = tmerc_validate_geo(tm, coord)?
+    let phi = coord.lat_deg * DEG_TO_RAD
+    let dl = dlon_deg * DEG_TO_RAD
+
+    let sin_phi = phi.sin()
+    let t = (atanh(sin_phi) - tm.e * atanh(tm.e * sin_phi)).sinh()
+    let (sin_dl, cos_dl) = dl.sin_cos()
+
+    let xi_p = t.atan2(cos_dl)
+    let denom = t.hypot(cos_dl)
+    let eta_p = asinh(sin_dl / denom)
+
+    // Recurrence for sin/cos(2*j*xi_p) and sinh/cosh(2*j*eta_p), j = 1..5.
+    let (s1, c1) = (2.0 * xi_p).sin_cos()
+    let sh1 = (2.0 * eta_p).sinh()
+    let ch1 = (1.0 + sh1 * sh1).sqrt()
+
+    let s2 = 2.0 * s1 * c1
+    let c2 = c1 * c1 - s1 * s1
+    let sh2 = 2.0 * sh1 * ch1
+    let ch2 = ch1 * ch1 + sh1 * sh1
+
+    let s3 = s2 * c1 + c2 * s1
+    let c3 = c2 * c1 - s2 * s1
+    let sh3 = sh2 * ch1 + ch2 * sh1
+    let ch3 = ch2 * ch1 + sh2 * sh1
+
+    let s4 = s3 * c1 + c3 * s1
+    let c4 = c3 * c1 - s3 * s1
+    let sh4 = sh3 * ch1 + ch3 * sh1
+    let ch4 = ch3 * ch1 + sh3 * sh1
+
+    let s5 = s4 * c1 + c4 * s1
+    let c5 = c4 * c1 - s4 * s1
+    let sh5 = sh4 * ch1 + ch4 * sh1
+    let ch5 = ch4 * ch1 + sh4 * sh1
+
+    let xi = xi_p
+        + tm.alpha1 * s1 * ch1
+        + tm.alpha2 * s2 * ch2
+        + tm.alpha3 * s3 * ch3
+        + tm.alpha4 * s4 * ch4
+        + tm.alpha5 * s5 * ch5
+
+    let eta = eta_p
+        + tm.alpha1 * c1 * sh1
+        + tm.alpha2 * c2 * sh2
+        + tm.alpha3 * c3 * sh3
+        + tm.alpha4 * c4 * sh4
+        + tm.alpha5 * c5 * sh5
+
+    let easting = tm.false_easting_m + tm.a_bar * eta
+    let northing = tm.false_northing_m + (tm.a_bar * xi - tm.s_bar_origin)
+    ProjectedCoord { x: easting, y: northing, z: coord.height_m }
+}
+
+/// Converts projected grid coordinates in metres (`x = easting`, `y = northing`) back to
+/// geographic coordinates in decimal degrees on the same ellipsoid/datum. `z` passes through
+/// into `height_m`.
+///
+/// Subtracts `false_easting_m` and `false_northing_m` before domain range checks.
+pub fn TransverseMercator.inverse(
+    tm: TransverseMercator,
+    coord: ProjectedCoord,
+) -> GeoCoord fails { TmercError } {
+    if !coord.x.is_finite() || !coord.y.is_finite() || !coord.z.is_finite() {
+        fail TmercError.NonFiniteInput
+    }
+    let x_rel = coord.x - tm.false_easting_m
+    let y_meridian = (coord.y - tm.false_northing_m) + tm.s_bar_origin
+    let xi = y_meridian / tm.a_bar
+    let eta = x_rel / tm.a_bar
+    if eta.abs() > MAX_ABS_ETA || xi.abs() > MAX_ABS_XI {
+        fail TmercError.OutOfRange
+    }
+
+    // Recurrence for sin/cos(2*j*xi) and sinh/cosh(2*j*eta), j = 1..5.
+    let (s1, c1) = (2.0 * xi).sin_cos()
+    let sh1 = (2.0 * eta).sinh()
+    let ch1 = (1.0 + sh1 * sh1).sqrt()
+
+    let s2 = 2.0 * s1 * c1
+    let c2 = c1 * c1 - s1 * s1
+    let sh2 = 2.0 * sh1 * ch1
+    let ch2 = ch1 * ch1 + sh1 * sh1
+
+    let s3 = s2 * c1 + c2 * s1
+    let c3 = c2 * c1 - s2 * s1
+    let sh3 = sh2 * ch1 + ch2 * sh1
+    let ch3 = ch2 * ch1 + sh2 * sh1
+
+    let s4 = s3 * c1 + c3 * s1
+    let c4 = c3 * c1 - s3 * s1
+    let sh4 = sh3 * ch1 + ch3 * sh1
+    let ch4 = ch3 * ch1 + sh3 * sh1
+
+    let s5 = s4 * c1 + c4 * s1
+    let c5 = c4 * c1 - s4 * s1
+    let sh5 = sh4 * ch1 + ch4 * sh1
+    let ch5 = ch4 * ch1 + sh4 * sh1
+
+    let xi_p = xi
+        - tm.beta1 * s1 * ch1
+        - tm.beta2 * s2 * ch2
+        - tm.beta3 * s3 * ch3
+        - tm.beta4 * s4 * ch4
+        - tm.beta5 * s5 * ch5
+
+    let eta_p = eta
+        - tm.beta1 * c1 * sh1
+        - tm.beta2 * c2 * sh2
+        - tm.beta3 * c3 * sh3
+        - tm.beta4 * c4 * sh4
+        - tm.beta5 * c5 * sh5
+
+    let (sin_xi_p, cos_xi_p) = xi_p.sin_cos()
+    let sinh_eta_p = eta_p.sinh()
+    let cosh_eta_p = (1.0 + sinh_eta_p * sinh_eta_p).sqrt()
+
+    let sin_chi = (sin_xi_p / cosh_eta_p).clamp(-1.0, 1.0)
+    let chi = sin_chi.asin()
+
+    // Recurrence for sin(2*j*chi), j = 1..6.
+    let (cs1, cc1) = (2.0 * chi).sin_cos()
+    let cs2 = 2.0 * cs1 * cc1
+    let cc2 = cc1 * cc1 - cs1 * cs1
+    let cs3 = cs2 * cc1 + cc2 * cs1
+    let cc3 = cc2 * cc1 - cs2 * cs1
+    let cs4 = cs3 * cc1 + cc3 * cs1
+    let cc4 = cc3 * cc1 - cs3 * cs1
+    let cs5 = cs4 * cc1 + cc4 * cs1
+    let cc5 = cc4 * cc1 - cs4 * cs1
+    let cs6 = cs5 * cc1 + cc5 * cs1
+
+    let phi = chi
+        + tm.delta1 * cs1
+        + tm.delta2 * cs2
+        + tm.delta3 * cs3
+        + tm.delta4 * cs4
+        + tm.delta5 * cs5
+        + tm.delta6 * cs6
+
+    let dlon_rad = sinh_eta_p.atan2(cos_xi_p)
+    let lat_deg = phi * RAD_TO_DEG
+    let dlon_deg = dlon_rad * RAD_TO_DEG
+    if lat_deg.abs() > MAX_ABS_LAT_DEG + INV_DOMAIN_EPS_DEG
+        || dlon_deg.abs() > MAX_ABS_DLON_DEG + INV_DOMAIN_EPS_DEG
+    {
+        fail TmercError.OutOfRange
+    }
+
+    let lon_deg = wrap_delta_lon_deg(tm.origin_lon_deg + dlon_deg)
+    GeoCoord { lat_deg, lon_deg, height_m: coord.z }
+}
+
+/// Returns the meridian convergence in decimal degrees at `coord`.
+///
+/// Sign convention (matching PROJ's `meridian_convergence`): positive east of the
+/// central meridian in the northern hemisphere, and opposite in sign south of the
+/// equator (positive west of the central meridian in the southern hemisphere).
+pub fn TransverseMercator.convergence_deg(
+    tm: TransverseMercator,
+    coord: GeoCoord,
+) -> f64 fails { TmercError } {
+    let f = tm.factors(coord)?
+    f.convergence_deg
+}
+
+/// Returns the point grid scale factor `k` at `coord` (equals `scale_factor` on the central meridian).
+pub fn TransverseMercator.grid_scale(
+    tm: TransverseMercator,
+    coord: GeoCoord,
+) -> f64 fails { TmercError } {
+    let f = tm.factors(coord)?
+    f.grid_scale
+}
+
+/// Computes both meridian convergence (decimal degrees, positive east of the central meridian
+/// in the northern hemisphere and opposite in sign south of the equator) and point grid scale
+/// factor `k` at `coord` in one pass.
+pub fn TransverseMercator.factors(
+    tm: TransverseMercator,
+    coord: GeoCoord,
+) -> GridFactors fails { TmercError } {
+    let dlon_deg = tmerc_validate_geo(tm, coord)?
+    let phi = coord.lat_deg * DEG_TO_RAD
+    let dl = dlon_deg * DEG_TO_RAD
+
+    let (sin_phi, cos_phi) = phi.sin_cos()
+    let t = (atanh(sin_phi) - tm.e * atanh(tm.e * sin_phi)).sinh()
+    let t_bar = t.hypot(1.0)
+    let (sin_dl, cos_dl) = dl.sin_cos()
+
+    let xi_p = t.atan2(cos_dl)
+    let denom = t.hypot(cos_dl)
+    let eta_p = asinh(sin_dl / denom)
+
+    let (s1, c1) = (2.0 * xi_p).sin_cos()
+    let sh1 = (2.0 * eta_p).sinh()
+    let ch1 = (1.0 + sh1 * sh1).sqrt()
+
+    let s2 = 2.0 * s1 * c1
+    let c2 = c1 * c1 - s1 * s1
+    let sh2 = 2.0 * sh1 * ch1
+    let ch2 = ch1 * ch1 + sh1 * sh1
+
+    let s3 = s2 * c1 + c2 * s1
+    let c3 = c2 * c1 - s2 * s1
+    let sh3 = sh2 * ch1 + ch2 * sh1
+    let ch3 = ch2 * ch1 + sh2 * sh1
+
+    let s4 = s3 * c1 + c3 * s1
+    let c4 = c3 * c1 - s3 * s1
+    let sh4 = sh3 * ch1 + ch3 * sh1
+    let ch4 = ch3 * ch1 + sh3 * sh1
+
+    let s5 = s4 * c1 + c4 * s1
+    let c5 = c4 * c1 - s4 * s1
+    let sh5 = sh4 * ch1 + ch4 * sh1
+    let ch5 = ch4 * ch1 + sh4 * sh1
+
+    let sigma = 1.0
+        + 2.0 * tm.alpha1 * c1 * ch1
+        + 4.0 * tm.alpha2 * c2 * ch2
+        + 6.0 * tm.alpha3 * c3 * ch3
+        + 8.0 * tm.alpha4 * c4 * ch4
+        + 10.0 * tm.alpha5 * c5 * ch5
+
+    let tau = 2.0 * tm.alpha1 * s1 * sh1
+        + 4.0 * tm.alpha2 * s2 * sh2
+        + 6.0 * tm.alpha3 * s3 * sh3
+        + 8.0 * tm.alpha4 * s4 * sh4
+        + 10.0 * tm.alpha5 * s5 * sh5
+
+    let num = tau * t_bar * cos_dl + sigma * t * sin_dl
+    let den = sigma * t_bar * cos_dl - tau * t * sin_dl
+    let convergence_deg = num.atan2(den) * RAD_TO_DEG
+
+    let grid_scale = tm.a_bar_over_a
+        * sigma.hypot(tau)
+        * (1.0 - tm.e2 * sin_phi * sin_phi).sqrt()
+        / (cos_phi * denom)
+
+    GridFactors { convergence_deg, grid_scale }
+}
+
+/// Converts a slice of geographic coordinates into `output` (metres) without heap allocation.
+pub fn TransverseMercator.forward_batch(
+    tm: TransverseMercator,
+    input: [GeoCoord],
+    mut output: [ProjectedCoord],
+) -> () fails { TmercError } {
+    let n = input.len()
+    if n != output.len() {
+        fail TmercError.BufferLengthMismatch { input_len: n, output_len: output.len() }
+    }
+    for i in 0u64..n {
+        output[i] = tm.forward(input[i])?
+    }
+}
+
+/// Converts a slice of projected coordinates (metres) into `output` (degrees) without heap allocation.
+pub fn TransverseMercator.inverse_batch(
+    tm: TransverseMercator,
+    input: [ProjectedCoord],
+    mut output: [GeoCoord],
+) -> () fails { TmercError } {
+    let n = input.len()
+    if n != output.len() {
+        fail TmercError.BufferLengthMismatch { input_len: n, output_len: output.len() }
+    }
+    for i in 0u64..n {
+        output[i] = tm.inverse(input[i])?
+    }
+}
+
+/// Precomputes all series coefficients for a validated `TransverseMercatorParams`.
+priv fn build_tmerc_unchecked(params: TransverseMercatorParams) -> TransverseMercator {
+    let a = params.ellipsoid.a_m
+    let inv_f = params.ellipsoid.inv_f
+    let n1 = 1.0 / (2.0 * inv_f - 1.0)
+    let n2 = n1 * n1
+    let n3 = n2 * n1
+    let n4 = n2 * n2
+    let n5 = n4 * n1
+    let n6 = n3 * n3
+
+    let one_plus_n = 1.0 + n1
+    let e = (2.0 * n1.sqrt()) / one_plus_n
+    let e2 = (4.0 * n1) / (one_plus_n * one_plus_n)
+
+    let m_a0 = 1.0 + n2 / 4.0 + n4 / 64.0
+    let m_a1 = -1.5 * (n1 - n3 / 8.0 - n5 / 64.0)
+    let m_a2 = (15.0 / 16.0) * (n2 - n4 / 4.0)
+    let m_a3 = -(35.0 / 48.0) * (n3 - (5.0 / 16.0) * n5)
+    let m_a4 = (315.0 / 512.0) * n4
+    let m_a5 = -(693.0 / 1280.0) * n5
+
+    let meridian_scale = (params.scale_factor * a) / one_plus_n
+    let a_bar = meridian_scale * m_a0
+    let a_bar_over_a = a_bar / a
+
+    let phi0 = params.origin_lat_deg * DEG_TO_RAD
+    let s_bar_origin = if params.origin_lat_deg == 0.0 {
+        0.0
+    } else {
+        let (s2, c2) = (2.0 * phi0).sin_cos()
+        let s4 = 2.0 * s2 * c2
+        let c4 = c2 * c2 - s2 * s2
+        let s6 = s4 * c2 + c4 * s2
+        let c6 = c4 * c2 - s4 * s2
+        let s8 = s6 * c2 + c6 * s2
+        let c8 = c6 * c2 - s6 * s2
+        let s10 = s8 * c2 + c8 * s2
+        meridian_scale
+            * (m_a0 * phi0
+                + m_a1 * s2
+                + m_a2 * s4
+                + m_a3 * s6
+                + m_a4 * s8
+                + m_a5 * s10)
+    }
+
+    let alpha1 = 0.5 * n1 - (2.0 / 3.0) * n2 + (5.0 / 16.0) * n3 + (41.0 / 180.0) * n4 - (127.0 / 288.0) * n5
+    let alpha2 = (13.0 / 48.0) * n2 - (3.0 / 5.0) * n3 + (557.0 / 1440.0) * n4 + (281.0 / 630.0) * n5
+    let alpha3 = (61.0 / 240.0) * n3 - (103.0 / 140.0) * n4 + (15061.0 / 26880.0) * n5
+    let alpha4 = (49561.0 / 161280.0) * n4 - (179.0 / 168.0) * n5
+    let alpha5 = (34729.0 / 80640.0) * n5
+
+    let beta1 = 0.5 * n1 - (2.0 / 3.0) * n2 + (37.0 / 96.0) * n3 - (1.0 / 360.0) * n4 - (81.0 / 512.0) * n5
+    let beta2 = (1.0 / 48.0) * n2 + (1.0 / 15.0) * n3 - (437.0 / 1440.0) * n4 + (46.0 / 105.0) * n5
+    let beta3 = (17.0 / 480.0) * n3 - (37.0 / 840.0) * n4 - (209.0 / 4480.0) * n5
+    let beta4 = (4397.0 / 161280.0) * n4 - (11.0 / 504.0) * n5
+    let beta5 = (4583.0 / 161280.0) * n5
+
+    let delta1 = 2.0 * n1 - (2.0 / 3.0) * n2 - 2.0 * n3 + (116.0 / 45.0) * n4 + (26.0 / 45.0) * n5 - (2854.0 / 675.0) * n6
+    let delta2 = (7.0 / 3.0) * n2 - (8.0 / 5.0) * n3 - (227.0 / 45.0) * n4 + (2704.0 / 315.0) * n5 + (2323.0 / 945.0) * n6
+    let delta3 = (56.0 / 15.0) * n3 - (136.0 / 35.0) * n4 - (1262.0 / 105.0) * n5 + (73814.0 / 2835.0) * n6
+    let delta4 = (4279.0 / 630.0) * n4 - (332.0 / 35.0) * n5 - (399572.0 / 14175.0) * n6
+    let delta5 = (4174.0 / 315.0) * n5 - (144838.0 / 6237.0) * n6
+    let delta6 = (601676.0 / 22275.0) * n6
+
+    TransverseMercator {
+        ellipsoid: params.ellipsoid,
+        origin_lat_deg: params.origin_lat_deg,
+        origin_lon_deg: params.origin_lon_deg,
+        scale_factor: params.scale_factor,
+        false_easting_m: params.false_easting_m,
+        false_northing_m: params.false_northing_m,
+        e,
+        e2,
+        a_bar,
+        a_bar_over_a,
+        s_bar_origin,
+        alpha1,
+        alpha2,
+        alpha3,
+        alpha4,
+        alpha5,
+        beta1,
+        beta2,
+        beta3,
+        beta4,
+        beta5,
+        delta1,
+        delta2,
+        delta3,
+        delta4,
+        delta5,
+        delta6,
+    }
+}
+
+/// Inverse hyperbolic sine built from `log1p` to avoid cancellation near zero.
+priv fn asinh(x: f64) -> f64 {
+    let ax = x.abs()
+    if !ax.is_finite() {
+        return x
+    }
+    let r = if ax > 268435456.0 {
+        ax.ln() + LN_2
+    } else {
+        let ax2 = ax * ax
+        (ax + ax2 / (1.0 + (1.0 + ax2).sqrt())).log1p()
+    }
+    r.copysign(x)
+}
+
+/// Inverse hyperbolic tangent built from `log1p` to avoid cancellation near zero.
+priv fn atanh(x: f64) -> f64 {
+    let ax = x.abs()
+    if ax < 1.0 {
+        let r = 0.5 * ((2.0 * ax) / (1.0 - ax)).log1p()
+        r.copysign(x)
+    } else if ax == 1.0 {
+        std.f64.INFINITY.copysign(x)
+    } else {
+        std.f64.NAN
+    }
+}
+
+priv fn wrap_delta_lon_deg(dlon_deg: f64) -> f64 {
+    if dlon_deg > 180.0 {
+        dlon_deg - 360.0
+    } else if dlon_deg <= -180.0 {
+        dlon_deg + 360.0
+    } else {
+        dlon_deg
+    }
+}
+
+priv fn tmerc_validate_geo(tm: TransverseMercator, coord: GeoCoord) -> f64 fails { TmercError } {
+    if !coord.lat_deg.is_finite() || !coord.lon_deg.is_finite() || !coord.height_m.is_finite() {
+        fail TmercError.NonFiniteInput
+    }
+    if coord.lat_deg < -90.0 || coord.lat_deg > 90.0 || coord.lon_deg < -180.0 || coord.lon_deg > 180.0 {
+        fail TmercError.InvalidGeographicCoord
+    }
+    let dlon_deg = wrap_delta_lon_deg(coord.lon_deg - tm.origin_lon_deg)
+    if coord.lat_deg.abs() > MAX_ABS_LAT_DEG || dlon_deg.abs() > MAX_ABS_DLON_DEG {
+        fail TmercError.OutOfRange
+    }
+    dlon_deg
+}
