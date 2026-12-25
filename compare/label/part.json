@@ -4,13 +4,21 @@
     "source": "label.blood",
     "tests": "label_tests.blood",
     "acceptance": "packages/marrow/label_acceptance_tests.blood",
-    "change_acceptance": "compare/label/change/enough_tests.blood"
+    "change_acceptance": "compare/label/change/enough_tests.blood",
+    "edit": [
+      "let half = longer / count * 0.5\n",
+      "let half = longer / count * 0.500001\n"
+    ]
   },
   "rust": {
     "package": "compare/label/rust",
     "source": "src/lib.rs",
     "tests": "tests/label.rs",
     "acceptance": "compare/label/rust/tests/acceptance.rs",
-    "change_acceptance": "compare/label/change/enough.rs"
+    "change_acceptance": "compare/label/change/enough.rs",
+    "edit": [
+      "let half = longer / count * 0.5;\n",
+      "let half = longer / count * 0.500001;\n"
+    ]
   }
 }

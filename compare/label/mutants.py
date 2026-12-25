@@ -39,8 +39,8 @@ MUTANTS = [
     ),
     (
         "edges go on past their second end",
-        ".max(0.0).min(1.0)",
-        ".max(0.0)",
+        "else if along > 1.0 { 1.0 } else { along }",
+        "else { along }",
         ".clamp(0.0, 1.0)",
         ".max(0.0)",
     ),
