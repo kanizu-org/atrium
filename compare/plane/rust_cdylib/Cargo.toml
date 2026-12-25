@@ -1,0 +1,13 @@
+[package]
+name = "rust-plane-cdylib"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "rust_plane"
+path = "../rust_bench/src/kawase.rs"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+overflow-checks = true

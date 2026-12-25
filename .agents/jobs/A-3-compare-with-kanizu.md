@@ -1,7 +1,7 @@
 ---
 id: A-3
 title: A repeatable comparison of the plane conversion in Blood, Rust and PROJ
-status: claimed
+status: done
 waits_on: A-2
 agent: Antigravity, 2026-12-25T12:45:47Z
 ---
