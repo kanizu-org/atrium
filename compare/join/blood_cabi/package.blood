@@ -1,0 +1,10 @@
+Package {
+    name: "atrium_join_cabi"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "marrow", source: .Path { path: "../../../packages/marrow" } }
+    ]
+    ffi: Ffi {
+        symbols: ["atrium_join_locate", "atrium_join_boxes"]
+    }
+}

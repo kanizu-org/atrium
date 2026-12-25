@@ -3,6 +3,7 @@
 use std::sync::Mutex;
 
 /// Corners and queries.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point2 {
     pub x: f64,
@@ -10,6 +11,7 @@ pub struct Point2 {
 }
 
 /// A box. It may be a single point or a line.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Box2 {
     pub min_x: f64,
@@ -72,6 +74,35 @@ impl Box2 {
     }
 }
 
+/// Sorts box numbers by the middles of their boxes, roughly: the place along the way from the
+/// lowest to the highest is cut to as many bits as the numbers leave free. The order only decides
+/// how fast a search is, and whole numbers sort much faster than floats with a tie break.
+fn sort_by_middle(ids: &mut [u64], boxes: &[Box2], span: impl Fn(&Box2) -> (f64, f64)) {
+    // Halving before adding keeps the middle of huge boxes finite.
+    let middle = |id: u64| {
+        let (low, high) = span(&boxes[id as usize]);
+        low / 4.0 + high / 4.0
+    };
+    let (low, high) = ids.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &id| {
+        (low.min(middle(id)), high.max(middle(id)))
+    });
+    let id_bits = u64::BITS - (boxes.len() as u64).leading_zeros();
+    let places = (1u64 << (64 - id_bits).min(32)) - 1;
+    let scale = places as f64 / (high - low);
+    if !scale.is_finite() {
+        // All in one spot, or as good as.
+        return;
+    }
+    for id in ids.iter_mut() {
+        let place = ((middle(*id) - low) * scale) as u64;
+        *id |= place.min(places) << id_bits;
+    }
+    ids.sort_unstable();
+    for id in ids {
+        *id &= (1 << id_bits) - 1;
+    }
+}
+
 /// Finds the boxes that touch a box. It can't be changed once it is built.
 #[derive(Debug, Clone)]
 pub struct BoxIndex {
@@ -89,20 +120,16 @@ impl BoxIndex {
         if !boxes.iter().all(Box2::is_valid) {
             return Err(IndexError::InvalidBox);
         }
-        // Upright strips from left to right, each sorted from bottom to top. Halving before adding
-        // keeps the middle of huge boxes finite.
-        let mut order: Vec<(f64, f64, usize)> = (0..)
-            .zip(boxes)
-            .map(|(i, b)| (b.min_x / 2.0 + b.max_x / 2.0, b.min_y / 2.0 + b.max_y / 2.0, i))
-            .collect();
+        // Upright strips from left to right, each sorted from bottom to top.
+        let mut order: Vec<u64> = (0..boxes.len() as u64).collect();
         let nodes = boxes.len().div_ceil(NODE);
         let strip = ((nodes as f64).sqrt().ceil() as usize * NODE).max(1);
-        order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+        sort_by_middle(&mut order, boxes, |b| (b.min_x, b.max_x));
         for part in order.chunks_mut(strip) {
-            part.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.2.cmp(&b.2)));
+            sort_by_middle(part, boxes, |b| (b.min_y, b.max_y));
         }
 
-        let ids: Vec<usize> = order.iter().map(|o| o.2).collect();
+        let ids: Vec<usize> = order.iter().map(|&i| i as usize).collect();
         let mut all: Vec<Box2> = ids.iter().map(|&i| boxes[i]).collect();
         let mut level_ends = vec![all.len()];
         let mut start = 0;

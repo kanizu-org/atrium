@@ -60,38 +60,27 @@ priv struct Edge {
     b: Point2
 }
 
-// The middle of a box, and its number.
-@derive(Copy)
-priv struct Middle {
-    x: f64
-    y: f64
-    id: u64
-}
-
 /// Makes an index over boxes. The number of a box is its position in `boxes`.
 pub fn BoxIndex.build(boxes: [Box2]) -> BoxIndex fails { IndexError } {
-    // Halving before adding keeps the middle of huge boxes finite.
-    let order: Vec<Middle> = Vec.with_capacity(boxes.len())
+    let ids: Vec<u64> = Vec.with_capacity(boxes.len())
     for i in 0u64..boxes.len() {
-        let b = boxes[i]
-        if !box_is_valid(b) {
+        if !box_is_valid(boxes[i]) {
             fail IndexError.InvalidBox
         }
-        order.push(Middle { x: b.min_x / 2.0 + b.max_x / 2.0, y: b.min_y / 2.0 + b.max_y / 2.0, id: i })
+        ids.push(i)
     }
     // Upright strips from left to right, each sorted from bottom to top.
     let nodes = div_up(boxes.len(), NODE)
     let strip = nodes.to_f64().sqrt().ceil().to_u64() * NODE
-    order.sort_unstable_by({ a, b => compare_then(a.x, b.x, a.id, b.id) })
+    sort_by_middle(mut ids, boxes, { b => b.min_x / 4.0 + b.max_x / 4.0 })
     let from = 0u64
-    while from < order.len() {
-        let to = smaller(from + strip, order.len())
-        let part = order.slice_mut(from, to)
-        part.sort_unstable_by({ a, b => compare_then(a.y, b.y, a.id, b.id) })
+    while from < ids.len() {
+        let to = smaller(from + strip, ids.len())
+        let part = ids.slice_mut(from, to)
+        sort_by_middle(mut part, boxes, { b => b.min_y / 4.0 + b.max_y / 4.0 })
         from = to
     }
 
-    let ids: Vec<u64> = order.map({ middle => middle.id })
     let all: Vec<Box2> = ids.map({ id => boxes[id] })
     let level_ends: Vec<u64> = [all.len()]
     let start = 0u64
@@ -126,9 +115,34 @@ priv fn div_up(a: u64, b: u64) -> u64 {
     a / b + if a % b == 0u64 { 0u64 } else { 1u64 }
 }
 
-// Neither `x` nor `y` is NaN.
-priv fn compare_then(x: f64, y: f64, i: u64, j: u64) -> std.Ordering {
-    if x < y { .Less } else if x > y { .Greater } else { i.cmp(j) }
+// Sorts box numbers by the middles of their boxes, roughly: the place along the way from the
+// lowest to the highest is cut to as many bits as the numbers leave free. The order only decides
+// how fast a search is, and whole numbers sort much faster than floats with a tie break.
+priv fn sort_by_middle(mut ids: [u64], boxes: [Box2], middle: |Box2| -> f64) {
+    let low = std.f64.INFINITY
+    let high = -std.f64.INFINITY
+    for id in ids {
+        let at = middle(boxes[id])
+        low = if at < low { at } else { low }
+        high = if at > high { at } else { high }
+    }
+    let id_bits = 64u64 - boxes.len().leading_zeros()
+    let free_bits = 64u64 - id_bits
+    let places = (1u64 << if free_bits < 32u64 { free_bits } else { 32u64 }) - 1u64
+    let scale = places.to_f64() / (high - low)
+    if !scale.is_finite() {
+        // All in one spot, or as good as.
+        return
+    }
+    for i in 0u64..ids.len() {
+        let place = ((middle(boxes[ids[i]]) - low) * scale).to_u64()
+        ids[i] = ids[i] | (smaller(place, places) << id_bits)
+    }
+    ids.sort_u64()
+    let id_mask = (1u64 << id_bits) - 1u64
+    for i in 0u64..ids.len() {
+        ids[i] = ids[i] & id_mask
+    }
 }
 
 priv fn box_is_valid(b: Box2) -> bool {
