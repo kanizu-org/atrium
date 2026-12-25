@@ -1,0 +1,11 @@
+namespace marrow
+
+/// A point in a plane, in whatever unit the caller's data uses.
+///
+/// `marrow` works in flat coordinates only. Project longitude and latitude first,
+/// for example with `transfuse`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Point2 {
+    pub x: f64
+    pub y: f64
+}

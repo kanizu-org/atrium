@@ -1,0 +1,82 @@
+namespace plasma
+
+const DOORS_AND_WALLS: str = r#"ISO-10303-21;HEADER;SCHEMA('X');NAME('n');ENDSEC;DATA;#9=DOOR(#1,#2,#50);#1=POINT(1.,#60);#4=(LINK(1)DOOR(#3));#2=!DOOR(#61);#7=WALL(LINK((#1,#62)));ENDSEC;DATA;#3=DOOR();ENDSEC;END-ISO-10303-21;"#
+
+priv fn ids(file: StepFile) -> Vec<u64> {
+    file.entities.map({ entity => entity.id })
+}
+
+test "only keeps the named types, in order" {
+    let file = read_step_only(DOORS_AND_WALLS, ["DOOR"])?
+    assert ids(file) == [9u64, 4u64, 3u64]
+    assert file.skipped() == 3u64
+    assert file.header.len() == 2u64
+    assert file.header[1u64].name == "NAME"
+    assert ids(read_step_only(DOORS_AND_WALLS, ["WALL", "POINT", "WALL"])?) == [1u64, 7u64]
+}
+
+test "only keeps every record of an entity" {
+    let file = read_step_only(DOORS_AND_WALLS, ["DOOR"])?
+    assert file.find(4u64) is .Some(entity) && entity.records.len() == 2u64
+    let links = read_step_only(DOORS_AND_WALLS, ["LINK"])?
+    assert ids(links) == [4u64]
+    assert links.ids_of_type("DOOR") == [4u64]
+}
+
+test "only matches whole names" {
+    assert ids(read_step_only(DOORS_AND_WALLS, ["!DOOR"])?) == [2u64]
+    assert ids(read_step_only(DOORS_AND_WALLS, ["door", "DOO", "DOORS", ""])?).is_empty()
+}
+
+test "only with no names keeps nothing" {
+    let names: Vec<str> = []
+    let file = read_step_only(DOORS_AND_WALLS, names)?
+    assert file.entities.is_empty()
+    assert file.skipped() == 6u64
+    assert file.header.len() == 2u64
+    assert file.missing_refs().is_empty()
+}
+
+test "only leaves read_step as it was" {
+    let whole = read_step(DOORS_AND_WALLS)?
+    assert whole.skipped() == 0u64
+    assert ids(whole) == [9u64, 1u64, 4u64, 2u64, 7u64, 3u64]
+    assert whole.missing_refs() == [50u64, 60u64, 61u64, 62u64]
+    let all = read_step_only(DOORS_AND_WALLS, ["DOOR", "POINT", "!DOOR", "WALL"])?
+    assert all.skipped() == 0u64
+    assert ids(all) == ids(whole)
+}
+
+test "only does not find what was left out" {
+    let file = read_step_only(DOORS_AND_WALLS, ["DOOR"])?
+    assert file.find(9u64) is .Some(door) && door.id == 9u64
+    assert file.find(3u64) is .Some(last) && last.id == 3u64
+    for id in [1u64, 2u64, 7u64, 50u64] {
+        assert file.find(id) is .None
+    }
+    assert file.ids_of_type("WALL").is_empty()
+}
+
+test "only does not call left out entities missing" {
+    assert read_step_only(DOORS_AND_WALLS, ["DOOR"])?.missing_refs() == [50u64]
+    assert read_step_only(DOORS_AND_WALLS, ["WALL"])?.missing_refs() == [62u64]
+}
+
+priv fn error_of(text: str) -> Option<StepError> {
+    try {
+        let _ = read_step_only(text, ["DOOR"])?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+}
+
+test "only refuses what read_step refuses" {
+    assert error_of(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=DOOR();#2=WALL('a\b');ENDSEC;END-ISO-10303-21;"#) == .Some(StepError { kind: .InvalidText, at: 52u64 })
+    assert error_of(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=WALL(1.E999);#2=DOOR();ENDSEC;END-ISO-10303-21;"#) == .Some(StepError { kind: .InvalidNumber, at: 40u64 })
+    assert error_of(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=WALL();#1=DOOR();ENDSEC;END-ISO-10303-21;"#) == .Some(StepError { kind: .DuplicateId, at: 42u64 })
+    assert error_of(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=DOOR();#1=WALL();ENDSEC;END-ISO-10303-21;"#) == .Some(StepError { kind: .DuplicateId, at: 42u64 })
+    assert error_of(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=WALL();#1=WALL();ENDSEC;END-ISO-10303-21;"#) == .Some(StepError { kind: .DuplicateId, at: 42u64 })
+    assert error_of(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=WALL();#2=DOOR();#1=POINT();#3=DOOR(&);ENDSEC;END-ISO-10303-21;"#) == .Some(StepError { kind: .DuplicateId, at: 52u64 })
+    assert error_of(r#"ISO-10303-21;HEADER;ENDSEC;DATA;#1=WALL(&);#1=WALL();ENDSEC;END-ISO-10303-21;"#) == .Some(StepError { kind: .UnexpectedCharacter, at: 40u64 })
+}
