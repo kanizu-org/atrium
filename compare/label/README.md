@@ -6,13 +6,13 @@ The label point of a polygon is the inside spot farthest from any edge, where a 
 - **Plain Rust:** [`rust/src/lib.rs`](rust/src/lib.rs)
 - **Kanizu:** [`polylabel.rs`](https://github.com/kanizu-org/kanizu/blob/a84712724212526fa7f49f9ff353ae4b9a2b6fdc/crates/kanizu-core/src/editing/polylabel.rs) at `a847127`, fetched by `run.sh` and never checked in
 
-Measured on 2026-12-25 with Blood 0.0.23 and Rust 1.100.1, on a shared 4-core cloud machine (Intel Xeon at 2.10 GHz, Linux). Neighbours on that machine come and go. A fourth run was 10% to 50% slower for all three versions, so trust the ratios more than the times.
+Measured on 2026-12-25 with Blood 0.0.23 and Rust 1.100.1, on a shared 4-core cloud machine (Intel Xeon at 2.10 GHz, Linux). Neighbours on that machine come and go. A fourth run was up to 50% slower for all three versions, so trust the ratios more than the times.
 
 ## In short
 
 - **Results:** Blood and Rust give the same distances to the last bit on all 1,202 benchmark shapes.
 - **Speed:** Blood takes 1.0 to 2.0 times as long as plain Rust, after one round of tuning. Both are faster than Kanizu's version at the same tolerance.
-- **Agents:** every agent got it right in both languages. Writing from nothing took 1.7 times the tokens in Blood, nearly all of it learning the language. Changing existing code took 1.1 times.
+- **Agents:** every agent got it right in both languages. Writing from nothing took 1.7 times the tokens in Blood. Those agents looked things up 21 to 25 times each, and the Rust agents never did. Changing existing code took 1.1 times.
 - **Not shown:** anything about a large codebase, or about Windows.
 
 ## Results
