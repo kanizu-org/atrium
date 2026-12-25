@@ -1,0 +1,10 @@
+Package {
+    name: "atrium_route_cabi"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "capillary", source: .Path { path: "../../../packages/capillary" } }
+    ]
+    ffi: Ffi {
+        symbols: ["atrium_route_bench"]
+    }
+}

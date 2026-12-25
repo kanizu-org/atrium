@@ -1,0 +1,5 @@
+/// Shortest paths and network routing for GIS and BIM graphs.
+///
+/// Pure Blood with no host services. Link costs are plain non-negative numbers in whatever
+/// unit or rule set the caller chooses.
+namespace capillary

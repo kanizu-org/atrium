@@ -55,6 +55,8 @@ def fill(text, language, part, meta=None):
         "some_prefix": ".Some" if language == "blood" else "Some",
         "slice_type": "[u8]" if language == "blood" else "&[u8]",
         "ret_type": "WkbGeometry fails { WkbError }" if language == "blood" else "Result<WkbGeometry, WkbError>",
+        "u32_slice": "[u32]" if language == "blood" else "&[u32]",
+        "inf_lit": "std.f64.INFINITY" if language == "blood" else "f64::INFINITY",
     }
     values = {
         **WORDS[language],

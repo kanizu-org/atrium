@@ -1,0 +1,112 @@
+namespace capillary
+
+test "route: basic one-way, two-way, closed links, and multi-start" {
+    let links: Vec<Link> = [
+        Link { from: 0u32, to: 1u32, cost: 2.0, one_way: false },
+        Link { from: 1u32, to: 2u32, cost: 3.0, one_way: true },
+        Link { from: 0u32, to: 2u32, cost: 10.0, one_way: false },
+        Link { from: 2u32, to: 3u32, cost: 1.5, one_way: false },
+    ]
+    let net = Network.build(4u32, links.view_of())?
+    assert net.node_count() == 4u32
+    assert net.link_count() == 4u32
+
+    let empty_closed: [u32; 0] = []
+    let p = net.shortest_path([0u32], 3u32, empty_closed)?
+    assert p == .Some(Path {
+        start: 0u32,
+        target: 3u32,
+        cost: 6.5,
+        nodes: [0u32, 1u32, 2u32, 3u32],
+        links: [0u32, 1u32, 3u32],
+    })
+
+    // Closing link 1 forces detour via link 2 without rebuilding net.
+    let detour = net.shortest_path([0u32], 3u32, [1u32])?
+    assert detour == .Some(Path {
+        start: 0u32,
+        target: 3u32,
+        cost: 11.5,
+        nodes: [0u32, 2u32, 3u32],
+        links: [2u32, 3u32],
+    })
+
+    // Original network still works with nothing closed.
+    let again = net.shortest_path([0u32], 3u32, empty_closed)?
+    assert again == p
+
+    // Reverse from 2 to 1 cannot traverse one-way link 1; must go 2 -> 0 -> 1.
+    let rev = net.shortest_path([2u32], 1u32, empty_closed)?
+    assert rev == .Some(Path {
+        start: 2u32,
+        target: 1u32,
+        cost: 12.0,
+        nodes: [2u32, 0u32, 1u32],
+        links: [2u32, 0u32],
+    })
+}
+
+test "route: deterministic tie-breaking across hops, start, parent, parallel links, and zero-cost cycles" {
+    // 0 -> 1 (cost 0), 1 -> 0 (cost 0), 0 -> 2 (cost 0), 1 -> 2 (cost 0)
+    // Plus parallel links 2 -> 3 with same cost 1.0 (links 4 and 5).
+    let links: Vec<Link> = [
+        Link { from: 0u32, to: 1u32, cost: 0.0, one_way: false },
+        Link { from: 0u32, to: 2u32, cost: 0.0, one_way: false },
+        Link { from: 1u32, to: 2u32, cost: 0.0, one_way: false },
+        Link { from: 2u32, to: 3u32, cost: 1.0, one_way: true },
+        Link { from: 2u32, to: 3u32, cost: 1.0, one_way: true },
+    ]
+    let net = Network.build(4u32, links.view_of())?
+    let no_closed: [u32; 0] = []
+
+    // Starts [1, 0]: 0 and 1 both reach 2 in 1 hop with cost 0 -> smaller start (0) wins.
+    let p = net.shortest_path([1u32, 0u32], 3u32, no_closed)?
+    assert p == .Some(Path {
+        start: 0u32,
+        target: 3u32,
+        cost: 1.0,
+        nodes: [0u32, 2u32, 3u32],
+        links: [1u32, 3u32],
+    })
+
+    // Equal-cost different hops: 0 -> 2 (1 hop) beats 0 -> 1 -> 2 (2 hops).
+    let p2 = net.shortest_path([0u32], 2u32, no_closed)?
+    assert p2 == .Some(Path {
+        start: 0u32,
+        target: 2u32,
+        cost: 0.0,
+        nodes: [0u32, 2u32],
+        links: [1u32],
+    })
+
+    // Nearest target tie-break: targets [3, 2, 1] from [0]: 1 and 2 both cost 0, 1 hop -> smaller target (1) wins.
+    let nt = net.nearest_target([0u32], [3u32, 2u32, 1u32], no_closed)?
+    assert nt == .Some(Path {
+        start: 0u32,
+        target: 1u32,
+        cost: 0.0,
+        nodes: [0u32, 1u32],
+        links: [0u32],
+    })
+}
+
+test "route: validation errors on build and query" {
+    let bad_neg: [Link; 1] = [Link { from: 0u32, to: 1u32, cost: -0.1, one_way: false }]
+    assert (try Network.build(2u32, bad_neg)).err() == .Some(RouteError.InvalidCost { link: 0u32 })
+
+    let bad_nan: [Link; 1] = [Link { from: 0u32, to: 1u32, cost: std.f64.NAN, one_way: false }]
+    assert (try Network.build(2u32, bad_nan)).err() == .Some(RouteError.InvalidCost { link: 0u32 })
+
+    let bad_inf: [Link; 1] = [Link { from: 0u32, to: 1u32, cost: std.f64.INFINITY, one_way: false }]
+    assert (try Network.build(2u32, bad_inf)).err() == .Some(RouteError.InvalidCost { link: 0u32 })
+
+    let bad_node: [Link; 1] = [Link { from: 0u32, to: 5u32, cost: 1.0, one_way: false }]
+    assert (try Network.build(2u32, bad_node)).err() == .Some(RouteError.NodeOutOfRange { node: 5u32 })
+
+    let net = Network.build(3u32, [Link { from: 0u32, to: 1u32, cost: 1.0, one_way: false }])?
+    let empty_u32: [u32; 0] = []
+    assert (try net.shortest_path([9u32], 0u32, empty_u32)).err() == .Some(RouteError.NodeOutOfRange { node: 9u32 })
+    assert (try net.shortest_path(empty_u32, 9u32, empty_u32)).err() == .Some(RouteError.NodeOutOfRange { node: 9u32 })
+    assert (try net.shortest_path([0u32], 0u32, [7u32])).err() == .Some(RouteError.LinkOutOfRange { link: 7u32 })
+    assert (try net.shortest_from([0u32], [1u32])).err() == .Some(RouteError.LinkOutOfRange { link: 1u32 })
+}

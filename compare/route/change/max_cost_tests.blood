@@ -1,0 +1,96 @@
+namespace capillary
+
+priv fn mc_chain_net() -> Network fails { RouteError } {
+    Network.build(5u32, [
+        Link { from: 0u32, to: 1u32, cost: 0.0, one_way: false },
+        Link { from: 1u32, to: 2u32, cost: 2.5, one_way: false },
+        Link { from: 2u32, to: 3u32, cost: 2.5, one_way: false },
+        Link { from: 3u32, to: 4u32, cost: 5.0, one_way: false },
+    ])?
+}
+
+test "max_cost: inclusive boundary and cutoff" {
+    let net = mc_chain_net()?
+    let no_closed: [u32; 0] = []
+    let tree = net.shortest_from_with([0u32], no_closed, RouteOptions { max_cost: 5.0 })?
+    assert tree.cost_to(0u32)? == .Some(0.0)
+    assert tree.cost_to(1u32)? == .Some(0.0)
+    assert tree.cost_to(2u32)? == .Some(2.5)
+    assert tree.cost_to(3u32)? == .Some(5.0)
+    assert tree.cost_to(4u32)? == .None
+    assert tree.path_to(4u32)? == .None
+    let p3 = tree.path_to(3u32)?
+    assert p3 == .Some(Path {
+        start: 0u32, target: 3u32, cost: 5.0, nodes: [0u32, 1u32, 2u32, 3u32], links: [0u32, 1u32, 2u32],
+    })
+}
+
+test "max_cost: zero budget reaches starts and zero-cost neighbors only" {
+    let net = mc_chain_net()?
+    let no_closed: [u32; 0] = []
+    let tree = net.shortest_from_with([0u32], no_closed, RouteOptions { max_cost: 0.0 })?
+    assert tree.cost_to(0u32)? == .Some(0.0)
+    assert tree.cost_to(1u32)? == .Some(0.0)
+    assert tree.cost_to(2u32)? == .None
+    assert tree.cost_to(3u32)? == .None
+}
+
+test "max_cost: infinity matches shortest_from" {
+    let net = mc_chain_net()?
+    let no_closed: [u32; 0] = []
+    let t_inf = net.shortest_from_with([0u32], no_closed, RouteOptions { max_cost: std.f64.INFINITY })?
+    let t_all = net.shortest_from([0u32], no_closed)?
+    for i in 0u32..5u32 {
+        assert t_inf.path_to(i)? == t_all.path_to(i)?
+    }
+}
+
+test "max_cost: closed links interact with budget" {
+    let net = Network.build(3u32, [
+        Link { from: 0u32, to: 1u32, cost: 2.0, one_way: false },
+        Link { from: 1u32, to: 2u32, cost: 2.0, one_way: false },
+        Link { from: 0u32, to: 2u32, cost: 7.0, one_way: false },
+    ])?
+    let no_closed: [u32; 0] = []
+    let t_open = net.shortest_from_with([0u32], no_closed, RouteOptions { max_cost: 5.0 })?
+    assert t_open.cost_to(2u32)? == .Some(4.0)
+    let t_closed = net.shortest_from_with([0u32], [1u32], RouteOptions { max_cost: 5.0 })?
+    assert t_closed.cost_to(2u32)? == .None
+    let t_closed_big = net.shortest_from_with([0u32], [1u32], RouteOptions { max_cost: 7.0 })?
+    assert t_closed_big.cost_to(2u32)? == .Some(7.0)
+}
+
+test "max_cost: tie-breaking preserved at exact budget" {
+    let net = Network.build(4u32, [
+        Link { from: 0u32, to: 2u32, cost: 2.0, one_way: true },
+        Link { from: 2u32, to: 3u32, cost: 3.0, one_way: true },
+        Link { from: 0u32, to: 1u32, cost: 2.0, one_way: true },
+        Link { from: 1u32, to: 3u32, cost: 3.0, one_way: true },
+    ])?
+    let no_closed: [u32; 0] = []
+    let tree = net.shortest_from_with([0u32], no_closed, RouteOptions { max_cost: 5.0 })?
+    assert tree.path_to(3u32)? == .Some(Path {
+        start: 0u32, target: 3u32, cost: 5.0, nodes: [0u32, 1u32, 3u32], links: [2u32, 3u32],
+    })
+}
+
+test "max_cost: invalid options and validation order" {
+    let net = mc_chain_net()?
+    let no_closed: [u32; 0] = []
+    for bad in [-0.1f64, -10.0, std.f64.NAN, -std.f64.INFINITY] {
+        assert (try net.shortest_from_with([0u32], no_closed, RouteOptions { max_cost: bad })).err()
+            == .Some(RouteError.InvalidOptions)
+    }
+    // starts checked before closed, closed checked before max_cost.
+    assert (try net.shortest_from_with([99u32], [99u32], RouteOptions { max_cost: -1.0 })).err()
+        == .Some(RouteError.NodeOutOfRange { node: 99u32 })
+    assert (try net.shortest_from_with([0u32], [99u32], RouteOptions { max_cost: -1.0 })).err()
+        == .Some(RouteError.LinkOutOfRange { link: 99u32 })
+}
+
+test "max_cost: Blood default field value omits max_cost" {
+    let net = mc_chain_net()?
+    let no_closed: [u32; 0] = []
+    let t_def = net.shortest_from_with([0u32], no_closed, RouteOptions {})?
+    assert t_def.cost_to(4u32)? == .Some(10.0)
+}

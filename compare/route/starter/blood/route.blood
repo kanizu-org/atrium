@@ -1,0 +1,94 @@
+namespace capillary
+
+/// One link in a weighted network, joining node `from` to node `to`. See SPEC.md.
+@derive(Copy, Show)
+pub struct Link {
+    pub from: u32
+    pub to: u32
+    pub cost: f64
+    pub one_way: bool
+}
+
+/// Errors returned when building a `Network` or running a shortest-path query.
+@derive(Copy, Eq, Show)
+pub enum RouteError {
+    InvalidCost { link: u32 }
+    NodeOutOfRange { node: u32 }
+    LinkOutOfRange { link: u32 }
+    TooLarge
+}
+
+/// A canonical shortest path from `start` to `target`.
+@derive(Eq, Show)
+pub struct Path {
+    pub start: u32
+    pub target: u32
+    pub cost: f64
+    pub nodes: Vec<u32>
+    pub links: Vec<u32>
+}
+
+/// An immutable weighted network. You may add private fields as needed.
+pub struct Network {
+    nodes: u32
+    links: u32
+}
+
+/// All-nodes shortest-path tree produced by `Network.shortest_from`. You may add private fields as needed.
+pub struct ShortestTree {
+    nodes: u32
+}
+
+pub fn Network.build(node_count: u32, links: [Link]) -> Network fails { RouteError } {
+    fail RouteError.TooLarge
+}
+
+pub fn Network.node_count(net: Network) -> u32 {
+    net.nodes
+}
+
+pub fn Network.link_count(net: Network) -> u32 {
+    net.links
+}
+
+pub fn Network.shortest_path(
+    net: Network,
+    starts: [u32],
+    target: u32,
+    closed: [u32],
+) -> Option<Path> fails { RouteError } {
+    .None
+}
+
+pub fn Network.nearest_target(
+    net: Network,
+    starts: [u32],
+    targets: [u32],
+    closed: [u32],
+) -> Option<Path> fails { RouteError } {
+    .None
+}
+
+pub fn Network.shortest_from(
+    net: Network,
+    starts: [u32],
+    closed: [u32],
+) -> ShortestTree fails { RouteError } {
+    ShortestTree { nodes: net.nodes }
+}
+
+pub fn ShortestTree.node_count(tree: ShortestTree) -> u32 {
+    tree.nodes
+}
+
+pub fn ShortestTree.cost_to(tree: ShortestTree, target: u32) -> Option<f64> fails { RouteError } {
+    .None
+}
+
+pub fn ShortestTree.path_to(tree: ShortestTree, target: u32) -> Option<Path> fails { RouteError } {
+    .None
+}
+
+pub fn ShortestTree.nearest_of(tree: ShortestTree, targets: [u32]) -> Option<Path> fails { RouteError } {
+    .None
+}
