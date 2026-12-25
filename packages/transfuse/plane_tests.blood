@@ -1,0 +1,354 @@
+namespace transfuse
+
+@overflow(wrap)
+priv fn splitmix64_next(state: u64) -> (u64, u64) {
+    let next_state = state + 0x9e3779b97f4a7c15u64
+    let z = next_state
+    let z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    let z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    let out = z ^ (z >> 31u64)
+    (next_state, out)
+}
+
+priv fn u64_to_unit_signed(bits: u64) -> f64 {
+    // Map upper 53 bits uniformly into [-1.0, 1.0).
+    let frac = (bits >> 11u64).to_f64() / 9007199254740992.0
+    2.0 * frac - 1.0
+}
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn check_ref_point(
+    zone_num: u8,
+    lat: f64,
+    lon: f64,
+    ref_e: f64,
+    ref_n: f64,
+    ref_conv_deg: f64,
+    ref_scale: f64,
+) fails { PlaneError } {
+    let z = PlaneZone.from_number(zone_num)?
+    let g = GeoCoord { lat_deg: lat, lon_deg: lon, height_m: 123.45 }
+
+    // Forward matches PROJ reference values within 0.1 mm (0.0001 m).
+    let p = z.forward(g)?
+    assert approx_eq(p.x, ref_e, 0.0001)
+    assert approx_eq(p.y, ref_n, 0.0001)
+    assert p.z == 123.45
+
+    // Inverse from rounded PROJ reference coordinates matches within 0.1 mm on the ground.
+    let p_ref = ProjectedCoord { x: ref_e, y: ref_n, z: -42.5 }
+    let g_from_ref = z.inverse(p_ref)?
+    assert g_from_ref.height_m == -42.5
+    let p_back = z.forward(g_from_ref)?
+    assert (p_back.x - ref_e).hypot(p_back.y - ref_n) < 0.0001
+    // Approximate meters per degree at latitude.
+    let dlat_m = (g_from_ref.lat_deg - lat).abs() * 111320.0
+    let dlon_m = (g_from_ref.lon_deg - lon).abs() * 111320.0 * (lat * DEG_TO_RAD).cos()
+    assert dlat_m.hypot(dlon_m) < 0.0001
+
+    // Exact forward -> inverse round-trip is far tighter than 0.1 mm.
+    let g_rt = z.inverse(p)?
+    assert approx_eq(g_rt.lat_deg, lat, 1.0e-12)
+    assert approx_eq(g_rt.lon_deg, lon, 1.0e-12)
+    assert g_rt.height_m == 123.45
+
+    // Convergence and grid scale match PROJ reference values.
+    let conv = z.convergence_deg(g)?
+    let scale = z.grid_scale(g)?
+    assert approx_eq(conv, ref_conv_deg, 1.0e-7)
+    assert approx_eq(scale, ref_scale, 1.0e-8)
+
+    let f = z.factors(g)?
+    assert f.convergence_deg == conv
+    assert f.grid_scale == scale
+}
+
+test "plane eccentricity constant matches e2" {
+    assert approx_eq(ECCENTRICITY * ECCENTRICITY, E2, 1.0e-16)
+}
+
+test "plane asinh and atanh near zero and across range" {
+    // Exact zero and sign preservation.
+    assert asinh(0.0) == 0.0
+    assert atanh(0.0) == 0.0
+    assert asinh(-0.0).to_bits() == (-0.0f64).to_bits()
+    assert atanh(-0.0).to_bits() == (-0.0f64).to_bits()
+
+    // Near zero: asinh(x) = x - x^3/6 + ... and atanh(x) = x + x^3/3 + ...
+    let small_xs: [f64; 6] = [1.0e-16, 1.0e-12, 1.0e-9, 1.0e-6, 1.0e-4, 1.0e-2]
+    for x in small_xs {
+        let a = asinh(x)
+        let t = atanh(x)
+        // Check odd symmetry.
+        assert asinh(-x) == -a
+        assert atanh(-x) == -t
+        // Check inverse identities.
+        assert approx_eq(a.sinh(), x, x * 1.0e-14 + 1.0e-30)
+        assert approx_eq(t.tanh(), x, x * 1.0e-14 + 1.0e-30)
+        // Check cubic Taylor term near zero (no catastrophic cancellation).
+        if x <= 1.0e-4 {
+            let expected_asinh = x - (x * x * x) / 6.0
+            let expected_atanh = x + (x * x * x) / 3.0
+            assert approx_eq(a, expected_asinh, x * 1.0e-12 + 1.0e-28)
+            assert approx_eq(t, expected_atanh, x * 1.0e-12 + 1.0e-28)
+        }
+    }
+
+    // Moderate and large values for asinh.
+    let asinh_xs: [f64; 6] = [0.5, 1.0, 5.0, 100.0, 1.0e10, 1.0e100]
+    for x in asinh_xs {
+        let a = asinh(x)
+        assert asinh(-x) == -a
+        if x <= 100.0 {
+            assert approx_eq(a.sinh(), x, x * 1.0e-13)
+        } else {
+            assert approx_eq(a, x.ln() + LN_2, 1.0e-12)
+        }
+    }
+
+    // Moderate and near-1 values for atanh.
+    let atanh_xs: [f64; 4] = [0.25, 0.5, 0.9, 0.999999]
+    for x in atanh_xs {
+        let t = atanh(x)
+        assert atanh(-x) == -t
+        assert approx_eq(t.tanh(), x, 1.0e-13)
+    }
+
+    // Boundary and non-finite cases.
+    assert atanh(1.0) == std.f64.INFINITY
+    assert atanh(-1.0) == std.f64.NEG_INFINITY
+    assert atanh(1.5).is_nan()
+    assert atanh(-1.5).is_nan()
+    assert atanh(std.f64.NAN).is_nan()
+    assert asinh(std.f64.INFINITY) == std.f64.INFINITY
+    assert asinh(std.f64.NEG_INFINITY) == std.f64.NEG_INFINITY
+    assert asinh(std.f64.NAN).is_nan()
+}
+
+test "plane zones 1 to 19 origins and epsg codes" {
+    for num in 1u8..=19u8 {
+        let z = PlaneZone.from_number(num)?
+        assert z.number() == num
+        let epsg = z.epsg()
+        assert epsg == 6668u32 + num.to_u32()
+
+        let z_epsg = PlaneZone.from_epsg(epsg)?
+        assert z_epsg == z
+
+        let orig = z.origin()
+        assert orig.height_m == 0.0
+
+        // Origin maps to (0, 0) within a few ULPs (~2 nm) and back.
+        let p = z.forward(orig)?
+        assert approx_eq(p.x, 0.0, 1.0e-9)
+        assert approx_eq(p.y, 0.0, 1.0e-8)
+        assert p.z == 0.0
+
+        let g = z.inverse(projected_2d(0.0, 0.0))?
+        assert approx_eq(g.lat_deg, orig.lat_deg, 1.0e-12)
+        assert approx_eq(g.lon_deg, orig.lon_deg, 1.0e-12)
+        assert g.height_m == 0.0
+
+        // On the central meridian at the origin: convergence is 0, grid scale is 0.9999.
+        let f = z.factors(orig)?
+        assert approx_eq(f.convergence_deg, 0.0, 1.0e-12)
+        assert approx_eq(f.grid_scale, 0.9999, 1.0e-12)
+    }
+}
+
+test "plane proj 9.8.1 reference values" {
+    // Zone 9 (Tokyo Station)
+    check_ref_point(9u8, 35.681236, 139.767125, -5992.9196, -35363.2377, -0.03861769, 0.999900442)?
+    // Zone 6 (Osaka)
+    check_ref_point(6u8, 34.702485, 135.495951, -46175.2301, -143825.4140, -0.28696782, 0.999926271)?
+    // Zone 12 (Sapporo)
+    check_ref_point(12u8, 43.068661, 141.350755, -73236.4925, -103071.8787, -0.61409850, 0.999965961)?
+    // Zone 15 (Naha, east of central meridian -> positive convergence)
+    check_ref_point(15u8, 26.212313, 127.679153, 17902.2523, 23532.0873, 0.07913185, 0.999903956)?
+}
+
+test "plane invalid zone and epsg errors" {
+    let r0 = try PlaneZone.from_number(0u8)
+    assert r0 == .Err(PlaneError.InvalidZone { zone: 0u8 })
+
+    let r20 = try PlaneZone.from_number(20u8)
+    assert r20 == .Err(PlaneError.InvalidZone { zone: 20u8 })
+
+    let r255 = try PlaneZone.from_number(255u8)
+    assert r255 == .Err(PlaneError.InvalidZone { zone: 255u8 })
+
+    let e_low = try PlaneZone.from_epsg(6668u32)
+    assert e_low == .Err(PlaneError.InvalidEpsg { epsg: 6668u32 })
+
+    let e_high = try PlaneZone.from_epsg(6688u32)
+    assert e_high == .Err(PlaneError.InvalidEpsg { epsg: 6688u32 })
+
+    let e_wgs84 = try PlaneZone.from_epsg(4326u32)
+    assert e_wgs84 == .Err(PlaneError.InvalidEpsg { epsg: 4326u32 })
+}
+
+test "plane non-finite and out-of-range inputs" {
+    let z = PlaneZone.from_number(9u8)?
+
+    // Non-finite geographic coordinates.
+    let bad_geos: [GeoCoord; 6] = [
+        GeoCoord { lat_deg: std.f64.NAN, lon_deg: 139.8, height_m: 0.0 },
+        GeoCoord { lat_deg: 36.0, lon_deg: std.f64.NAN, height_m: 0.0 },
+        GeoCoord { lat_deg: 36.0, lon_deg: 139.8, height_m: std.f64.NAN },
+        GeoCoord { lat_deg: std.f64.INFINITY, lon_deg: 139.8, height_m: 0.0 },
+        GeoCoord { lat_deg: 36.0, lon_deg: std.f64.NEG_INFINITY, height_m: 0.0 },
+        GeoCoord { lat_deg: 36.0, lon_deg: 139.8, height_m: std.f64.INFINITY },
+    ]
+    for g in bad_geos {
+        let rf = try z.forward(g)
+        assert rf.err() == .Some(PlaneError.NonFiniteInput)
+        let rc = try z.convergence_deg(g)
+        assert rc.err() == .Some(PlaneError.NonFiniteInput)
+        let rk = try z.grid_scale(g)
+        assert rk.err() == .Some(PlaneError.NonFiniteInput)
+    }
+
+    // Non-finite projected coordinates.
+    let bad_projs: [ProjectedCoord; 6] = [
+        ProjectedCoord { x: std.f64.NAN, y: 0.0, z: 0.0 },
+        ProjectedCoord { x: 0.0, y: std.f64.NAN, z: 0.0 },
+        ProjectedCoord { x: 0.0, y: 0.0, z: std.f64.NAN },
+        ProjectedCoord { x: std.f64.INFINITY, y: 0.0, z: 0.0 },
+        ProjectedCoord { x: 0.0, y: std.f64.NEG_INFINITY, z: 0.0 },
+        ProjectedCoord { x: 0.0, y: 0.0, z: std.f64.INFINITY },
+    ]
+    for p in bad_projs {
+        let ri = try z.inverse(p)
+        assert ri.err() == .Some(PlaneError.NonFiniteInput)
+    }
+
+    // Invalid geographic coordinates outside [-90, 90] or [-180, 180].
+    assert (try z.forward(geo_2d(90.1, 139.8))).err() == .Some(PlaneError.InvalidGeographicCoord)
+    assert (try z.forward(geo_2d(-90.1, 139.8))).err() == .Some(PlaneError.InvalidGeographicCoord)
+    assert (try z.forward(geo_2d(36.0, 180.1))).err() == .Some(PlaneError.InvalidGeographicCoord)
+    assert (try z.forward(geo_2d(36.0, -180.1))).err() == .Some(PlaneError.InvalidGeographicCoord)
+
+    // Points far outside the zone (> 45 deg from central meridian or |lat| > 85 deg).
+    assert (try z.forward(geo_2d(51.5074, -0.1278))).err() == .Some(PlaneError.OutOfZoneRange)
+    assert (try z.forward(geo_2d(36.0, 90.0))).err() == .Some(PlaneError.OutOfZoneRange)
+    assert (try z.forward(geo_2d(85.5, 139.8))).err() == .Some(PlaneError.OutOfZoneRange)
+    assert (try z.forward(geo_2d(-85.5, 139.8))).err() == .Some(PlaneError.OutOfZoneRange)
+    assert (try z.convergence_deg(geo_2d(51.5074, -0.1278))).err() == .Some(PlaneError.OutOfZoneRange)
+    assert (try z.grid_scale(geo_2d(86.0, 139.8))).err() == .Some(PlaneError.OutOfZoneRange)
+
+    // Far-outside projected coordinates on inverse.
+    assert (try z.inverse(projected_2d(6500000.0, 0.0))).err() == .Some(PlaneError.OutOfZoneRange)
+    assert (try z.inverse(projected_2d(-6500000.0, 0.0))).err() == .Some(PlaneError.OutOfZoneRange)
+    assert (try z.inverse(projected_2d(0.0, 7000000.0))).err() == .Some(PlaneError.OutOfZoneRange)
+    assert (try z.inverse(projected_2d(0.0, -15000000.0))).err() == .Some(PlaneError.OutOfZoneRange)
+}
+
+test "plane zone 19 wraps across antimeridian" {
+    let z19 = PlaneZone.from_number(19u8)?
+    // 154°E + 27° = 181°E -> -179° (within 45° limit).
+    let g = GeoCoord { lat_deg: 26.5, lon_deg: -179.0, height_m: 10.0 }
+    let p = z19.forward(g)?
+    assert p.x > 0.0
+    let g_rt = z19.inverse(p)?
+    assert approx_eq(g_rt.lat_deg, g.lat_deg, 1.0e-11)
+    assert approx_eq(g_rt.lon_deg, g.lon_deg, 1.0e-11)
+    assert g_rt.height_m == 10.0
+}
+
+test "plane batch conversions match scalar and do not allocate" {
+    let z = PlaneZone.from_number(9u8)?
+    let geos: Vec<GeoCoord> = [
+        GeoCoord { lat_deg: 35.681236, lon_deg: 139.767125, height_m: 5.0 },
+        GeoCoord { lat_deg: 36.0, lon_deg: 139.0 + 50.0 / 60.0, height_m: 0.0 },
+        GeoCoord { lat_deg: 36.5, lon_deg: 140.5, height_m: 3776.24 },
+        GeoCoord { lat_deg: 34.8, lon_deg: 138.9, height_m: -12.5 },
+    ]
+    let n = geos.len()
+    let projs: Vec<ProjectedCoord> = Vec.filled<ProjectedCoord>(n, projected_2d(0.0, 0.0))
+    let roundtrip: Vec<GeoCoord> = Vec.filled<GeoCoord>(n, geo_2d(0.0, 0.0))
+
+    // Warm up once, then confirm zero heap allocations during batch calls.
+    z.forward_batch(geos.view_of(), mut projs.slice_mut(0u64, n))?
+    z.inverse_batch(projs.view_of(), mut roundtrip.slice_mut(0u64, n))?
+
+    let allocs_before = std.perf.heap_allocs()
+    z.forward_batch(geos.view_of(), mut projs.slice_mut(0u64, n))?
+    z.inverse_batch(projs.view_of(), mut roundtrip.slice_mut(0u64, n))?
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+
+    for i in 0u64..n {
+        let expected_p = z.forward(geos[i])?
+        assert projs[i].x == expected_p.x
+        assert projs[i].y == expected_p.y
+        assert projs[i].z == expected_p.z
+
+        let expected_g = z.inverse(projs[i])?
+        assert roundtrip[i].lat_deg == expected_g.lat_deg
+        assert roundtrip[i].lon_deg == expected_g.lon_deg
+        assert roundtrip[i].height_m == expected_g.height_m
+    }
+
+    // Empty slices succeed.
+    let empty_g: Vec<GeoCoord> = []
+    let empty_p: Vec<ProjectedCoord> = []
+    z.forward_batch(empty_g.view_of(), mut empty_p.slice_mut(0u64, 0u64))?
+    z.inverse_batch(empty_p.view_of(), mut empty_g.slice_mut(0u64, 0u64))?
+
+    // Length mismatches return BufferLengthMismatch.
+    let short_p: Vec<ProjectedCoord> = Vec.filled<ProjectedCoord>(2u64, projected_2d(0.0, 0.0))
+    let r_short = try z.forward_batch(geos.view_of(), mut short_p.slice_mut(0u64, 2u64))
+    assert r_short == .Err(PlaneError.BufferLengthMismatch { input_len: 4u64, output_len: 2u64 })
+
+    let short_g: Vec<GeoCoord> = Vec.filled<GeoCoord>(3u64, geo_2d(0.0, 0.0))
+    let r_inv_short = try z.inverse_batch(projs.view_of(), mut short_g.slice_mut(0u64, 3u64))
+    assert r_inv_short == .Err(PlaneError.BufferLengthMismatch { input_len: 4u64, output_len: 3u64 })
+}
+
+test "plane property roundtrip within 2 deg of every zone origin" (seed: u64) {
+    let state = seed ^ 0x517cc1b727220a95u64
+    for zone_num in 1u8..=19u8 {
+        let z = PlaneZone.from_number(zone_num)?
+        let orig = z.origin()
+        for _ in 0u64..100u64 {
+            let (s1, r1) = splitmix64_next(state)
+            let (s2, r2) = splitmix64_next(s1)
+            let (s3, r3) = splitmix64_next(s2)
+            state = s3
+
+            let dlat = u64_to_unit_signed(r1) * 2.0
+            let dlon = u64_to_unit_signed(r2) * 2.0
+            let height = u64_to_unit_signed(r3) * 4000.0
+
+            let g = GeoCoord {
+                lat_deg: orig.lat_deg + dlat,
+                lon_deg: orig.lon_deg + dlon,
+                height_m: height,
+            }
+            let p = z.forward(g)?
+            let g_back = z.inverse(p)?
+            let p_back = z.forward(g_back)?
+
+            // Round-trip error well under 0.1 mm in plane coordinates and geographic coordinates.
+            let dist_m = (p_back.x - p.x).hypot(p_back.y - p.y)
+            assert dist_m < 0.0001
+
+            let lat_err_m = (g_back.lat_deg - g.lat_deg).abs() * 111320.0
+            let lon_err_m = (g_back.lon_deg - g.lon_deg).abs() * 111320.0 * (g.lat_deg * DEG_TO_RAD).cos()
+            assert lat_err_m.hypot(lon_err_m) < 0.0001
+            assert g_back.height_m == height
+
+            // Convergence sign and scale lower bound.
+            let f = z.factors(g)?
+            assert f.grid_scale >= 0.9999 - 1.0e-12
+            if dlon > 1.0e-6 {
+                assert f.convergence_deg > 0.0
+            } else if dlon < -1.0e-6 {
+                assert f.convergence_deg < 0.0
+            }
+        }
+    }
+}

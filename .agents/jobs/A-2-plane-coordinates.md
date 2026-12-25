@@ -1,7 +1,7 @@
 ---
 id: A-2
 title: transfuse converts between latitude and longitude and Japan's plane zones
-status: claimed
+status: done
 waits_on: A-1
 agent: Antigravity, 2026-12-25T12:15:04Z
 ---
