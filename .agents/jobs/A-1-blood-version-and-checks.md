@@ -1,14 +1,14 @@
 ---
 id: A-1
 title: Atrium uses a current Blood and checks itself on every PR
-status: claimed
+status: done
 waits_on:
 agent: Claude, started by Daniel 2026-12-25
 ---
 
 # A-1: Update Blood and add checks
 
-This job is taken. Don't start it.
+This job is done.
 
 ## Why
 

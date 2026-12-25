@@ -56,11 +56,7 @@ If you can't push or open a PR, commit on your local branch and tell Daniel. The
 
 ## Held by other work
 
-Don't edit these until A-1 is merged:
-
-- `workspace.blood`
-- `.github/workflows/`
-- the Blood version in `README.md` and `AGENTS.md`
+Nothing right now.
 
 ## Add a job
 
