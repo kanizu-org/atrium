@@ -11,7 +11,7 @@ Measured on 2026-12-25 with Blood 0.0.23 (`#304e45c1`), Rust 1.100.0 (`0ef1bc386
 ## In short
 
 - **Results:** Costs agree with NetworkX 3.4.2 on all 1,000 synthetic networks (18,377 nodes, 27,449 links, 780 networks with disconnected/unreachable nodes). All 30 acceptance test suites (covering the 1,000 networks plus 10 explicit edge/tie-break/validation suites) pass in both languages and catch all 14 planted bugs.
-- **Speed and memory (including 1,000,000-node grid):** After one round of cache-layout tuning in both languages, Blood builds graphs faster than Plain Rust (`0.87–1.06x`), searches within `1.01–1.20x` of Plain Rust (`272–321 ms` single-target and `351–409 ms` full tree on a 1,000,000-node / 2,000,000-link grid), and uses virtually identical memory (`64.79 MB` graph, `87.86 MB` peak vs Rust's `64.79 MB` / `87.96 MB`). Both are `5–40x` faster and use `3.4–5.8x` less memory than Kanizu's `BTreeMap`-based graph.
+- **Speed and memory (including 1,000,000-node grid):** After one round of cache-layout tuning in both languages, Blood builds graphs faster than Plain Rust (`0.87–1.06x`), takes `1.01–1.20x` of Plain Rust's time to search, and up to `1.34x` in the noisiest closed-links row (`272–321 ms` single-target and `351–409 ms` full tree on a 1,000,000-node / 2,000,000-link grid), and uses virtually identical memory (`64.79 MB` graph, `87.86 MB` peak vs Rust's `64.79 MB` / `87.96 MB`). Both are `5–40x` faster and use `3.4–5.8x` less memory than Kanizu's `BTreeMap`-based graph. The high end is for calls where Kanizu builds its graph again each time. On a [second machine](#a-second-machine) searches took `0.76–1.27x` of Plain Rust's time.
 - **Size:** Stripped shared library is `149,536` bytes in Blood vs `333,056` bytes in Plain Rust (`0.45x`).
 - **Agents:** Every agent passed every hidden test (`30/30` write, `7/7` Blood change, `6/6` Rust change), answered `10/10` reading questions, and wrote tests that caught `14/14` planted bugs with zero false failures. Blood `write` agents made `12–13` `blood guide` lookups (`0` in Rust) and `0–1` compiler stops (same as Rust's `0–1`).
 - **Not shown:** Per-agent token counts and total tool-call counts (not exposed by this remote agent runtime; logged toolchain runs and doc lookups are shown instead), multi-threaded queries, or Windows.
@@ -71,6 +71,20 @@ Milliseconds per operation, single thread, interleaved, fastest of 15 rounds (7 
 | `shortest_path` w/ 100 closed links | 284.192–365.066 | 271.496–278.692 | 1.03–1.34 |
 | `shortest_from` (all 1,000,000 nodes) | 351.387–408.709 | 327.697–370.392 | 1.06–1.10 |
 | Memory (graph / peak) | 64.79 / 87.86 MB | 64.79 / 87.96 MB | 1.00 |
+
+### A second machine
+
+Run once more in review on an Intel Xeon at 2.10 GHz with the same Blood, Rust 1.100.1 and Ubuntu's Clang 18.1.3. Results and memory were the same. Blood ÷ Rust:
+
+| Operation | Building | City grid | District | Mega grid |
+|---|---:|---:|---:|---:|
+| build graph | 0.92 | 0.75 | 0.98 | 0.85 |
+| `shortest_path` | 1.12 | 1.18 | 1.20 | 1.09 |
+| `nearest_target` | 0.76 | 1.27 | 1.22 | 1.11 |
+| `shortest_path` w/ closed links | 1.10 | 1.25 | 1.19 | 1.14 |
+| `shortest_from` (all nodes) | 1.05 | 1.25 | 1.22 | 1.12 |
+
+Blood's stripped library was `123,736` bytes there and Plain Rust's `333,024`. The first machine's Clang version was not recorded, which may explain the difference in Blood's size.
 
 **Library size, stripped:** Blood `libatrium_route.so` `149,536` bytes; Plain Rust `librust_route.so` `333,056` bytes.
 
@@ -157,6 +171,6 @@ Blood has one extra change case because `RouteOptions` has a default field value
 ## What this can't show yet
 
 - **Three tries, one model, one package.** All 12 agents passed 100% of hidden cases, reading questions, and planted bugs; token counts and total tool calls were not available from this runtime.
-- **Shared cloud host noise.** On the 1,000,000-node grid, run 1 was ~15% slower than runs 2 and 3 for both Blood and Rust, so trust the ratios (`0.87–1.20x`) more than isolated absolute milliseconds.
+- **Shared cloud host noise.** On the 1,000,000-node grid, run 1 was ~15% slower than runs 2 and 3 for both Blood and Rust, so trust the ratios more than isolated absolute milliseconds. The ratios moved by up to about 0.3 between the two machines.
 - **Folder isolation was by instruction.** Each agent was told to work only in its folder outside the repository; from reading their implementations and test suites, each wrote independent code.
 - **Linux only.** Windows builds, DLL sizes, and MSVC/Clang differences are not measured here.
