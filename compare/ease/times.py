@@ -47,7 +47,9 @@ def measure(language, part, step):
         folder = home / "package"
         source = (trial.ROOT / part["package"] / part["source"]).read_text()
         tests = [trial.ROOT / part["acceptance"], trial.ROOT / part["package"] / part["tests"]]
-        shutil.copytree(trial.stage(language, part, source, tests), folder)
+        staged = trial.stage(language, part, source, tests)
+        shutil.move(staged, folder)
+        staged.parent.rmdir()
         env = {**os.environ, "BLOOD_CACHE_DIR": str(home / "cache")}
         env.pop("RUSTFLAGS", None)
         fresh.append(seconds(command, folder, env))

@@ -1,0 +1,294 @@
+namespace marrow
+
+// Written by compare/join/cases.py. Change that file, not this one.
+
+priv fn at(x: f64, y: f64) -> Point2 {
+    Point2 { x, y }
+}
+
+// SplitMix64.
+@derive(Copy)
+priv struct TestRandom {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn TestRandom.below(mut r: TestRandom, n: u64) -> u64 {
+    r.state += 0x9E3779B97F4A7C15u64
+    let z = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    (z ^ (z >> 31u64)) % n
+}
+
+priv struct TestAreas {
+    points: Vec<Point2>
+    ring_ends: Vec<u64>
+    area_ends: Vec<u64>
+}
+
+const TURNS: [Point2; 16] = [
+    Point2 { x: 16.0, y: 0.0 }, Point2 { x: 15.0, y: 6.0 }, Point2 { x: 11.0, y: 11.0 }, Point2 { x: 6.0, y: 15.0 },
+    Point2 { x: 0.0, y: 16.0 }, Point2 { x: -6.0, y: 15.0 }, Point2 { x: -11.0, y: 11.0 }, Point2 { x: -15.0, y: 6.0 },
+    Point2 { x: -16.0, y: 0.0 }, Point2 { x: -15.0, y: -6.0 }, Point2 { x: -11.0, y: -11.0 }, Point2 { x: -6.0, y: -15.0 },
+    Point2 { x: 0.0, y: -16.0 }, Point2 { x: 6.0, y: -15.0 }, Point2 { x: 11.0, y: -11.0 }, Point2 { x: 15.0, y: -6.0 },
+]
+
+priv fn star(mut areas: TestAreas, mut r: TestRandom, middle: Point2, low: u64, high: u64) {
+    for turn in TURNS {
+        let reach = (low + r.below(high - low)).to_f64()
+        areas.points.push(at(middle.x + turn.x * reach / 64.0, middle.y + turn.y * reach / 64.0))
+    }
+    areas.ring_ends.push(areas.points.len())
+}
+
+// Stars with holes, second outlines and overlaps.
+priv fn made_up_areas(seed: u64, count: u64, world: u64, size: u64) -> TestAreas {
+    let r = TestRandom { state: seed }
+    let areas = TestAreas { points: [], ring_ends: [], area_ends: [] }
+    for i in 0u64..count {
+        let x = r.below(world).to_f64() / 8.0
+        let y = r.below(world).to_f64() / 8.0
+        star(mut areas, mut r, at(x, y), size, 4u64 * size)
+        if i % 2u64 == 0u64 {
+            star(mut areas, mut r, at(x, y), 1u64, size)
+        }
+        if i % 3u64 == 0u64 {
+            star(mut areas, mut r, at(x + size.to_f64(), y), size, 2u64 * size)
+        }
+        areas.area_ends.push(areas.ring_ends.len())
+    }
+    areas
+}
+
+// Every eighth point is exactly the corner of an area.
+priv fn made_up_points(seed: u64, count: u64, world: u64, corners: [Point2]) -> Vec<Point2> {
+    let r = TestRandom { state: seed }
+    let points: Vec<Point2> = []
+    for i in 0u64..count {
+        if i % 8u64 == 0u64 {
+            points.push(corners[r.below(corners.len())])
+        } else {
+            let x = r.below(world * 8u64).to_f64() / 64.0
+            let y = r.below(world * 8u64).to_f64() / 64.0
+            points.push(at(x, y))
+        }
+    }
+    points
+}
+
+@overflow(wrap)
+priv fn add_to_digest(mut digest: u64, number: u64) {
+    for i in 0u64..8u64 {
+        digest = (digest ^ ((number >> (i * 8u64)) & 255u64)) * 0x100000001B3u64
+    }
+}
+
+priv fn expect(points: Vec<Point2>, ring_ends: Vec<u64>, area_ends: Vec<u64>, asked: Vec<Point2>, wanted: Vec<Option<u64>>)
+    needs { std.tasks.Tasks }
+    fails { IndexError }
+{
+    let index = AreaIndex.build(points, ring_ends, area_ends)?
+    assert index.locate(asked, 1u64)? == wanted
+    assert index.locate(asked, 3u64)? == wanted
+}
+
+priv fn expect_map(areas: TestAreas, seed: u64, asked: u64, world: u64, wanted_none: u64, wanted_digest: u64)
+    needs { std.tasks.Tasks }
+    fails { IndexError }
+{
+    let index = AreaIndex.build(areas.points, areas.ring_ends, areas.area_ends)?
+    let points = made_up_points(seed, asked, world, areas.points)
+    let one = index.locate(points, 1u64)?
+    let none = 0u64
+    let digest = 0xCBF29CE484222325u64
+    for answer in one {
+        none += if answer is .None { 1u64 } else { 0u64 }
+        add_to_digest(mut digest, answer ?? u64.MAX)
+    }
+    assert one.len() == asked
+    assert none == wanted_none
+    assert digest == wanted_digest
+    for workers in [2u64, 3u64, 4u64, 7u64, 64u64] {
+        assert index.locate(points, workers)? == one
+    }
+}
+
+priv fn area_error(points: Vec<Point2>, ring_ends: Vec<u64>, area_ends: Vec<u64>) -> Option<IndexError> {
+    try {
+        let _ = AreaIndex.build(points, ring_ends, area_ends)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+}
+
+priv fn box_error(box: Box2) -> Option<IndexError> {
+    try {
+        let _ = BoxIndex.build([box])?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+}
+
+priv fn box(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Box2 {
+    Box2 { min_x, min_y, max_x, max_y }
+}
+
+priv fn expect_near(
+    points: Vec<Point2>,
+    ring_ends: Vec<u64>,
+    area_ends: Vec<u64>,
+    reach: f64,
+    asked: Vec<Point2>,
+    wanted: Vec<Option<u64>>,
+)
+    needs { std.tasks.Tasks }
+    fails { IndexError }
+{
+    let index = AreaIndex.build(points, ring_ends, area_ends)?
+    assert index.locate_near(asked, reach, 1u64)? == wanted
+    assert index.locate_near(asked, reach, 3u64)? == wanted
+}
+
+priv fn expect_near_map(
+    areas: TestAreas,
+    reach: f64,
+    seed: u64,
+    asked: u64,
+    world: u64,
+    wanted_none: u64,
+    wanted_digest: u64,
+)
+    needs { std.tasks.Tasks }
+    fails { IndexError }
+{
+    let index = AreaIndex.build(areas.points, areas.ring_ends, areas.area_ends)?
+    let points = made_up_points(seed, asked, world, areas.points)
+    let one = index.locate_near(points, reach, 1u64)?
+    let none = 0u64
+    let digest = 0xCBF29CE484222325u64
+    for answer in one {
+        none += if answer is .None { 1u64 } else { 0u64 }
+        add_to_digest(mut digest, answer ?? u64.MAX)
+    }
+    assert one.len() == asked
+    assert none == wanted_none
+    assert digest == wanted_digest
+    assert index.locate_near(points, reach, 4u64)? == one
+}
+
+test "near a square with a hole" {
+    provide { std.tasks.PoolTasks } {
+        expect_near([at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0), at(4.0, 4.0), at(6.0, 4.0), at(6.0, 6.0), at(4.0, 6.0)], [4u64, 8u64], [2u64],
+            2.0, [at(1.0, 1.0), at(5.0, 5.0), at(12.0, 5.0), at(12.1, 5.0), at(5.0, 12.0), at(5.0, -2.0), at(5.0, -2.1), at(-2.0, 5.0), at(11.0, 11.0), at(11.5, 11.5), at(10.0, 5.0), at(3.0, 12.0), at(-1.0, 0.0)],
+            [.Some(0u64), .Some(0u64), .Some(0u64), .None, .Some(0u64), .Some(0u64), .None, .Some(0u64), .Some(0u64), .None, .Some(0u64), .Some(0u64), .Some(0u64)])?
+    }
+}
+
+test "near takes the nearest and then the lowest" {
+    provide { std.tasks.PoolTasks } {
+        expect_near([at(0.0, 0.0), at(1.0, 0.0), at(1.0, 1.0), at(0.0, 1.0), at(4.0, 0.0), at(5.0, 0.0), at(5.0, 1.0), at(4.0, 1.0), at(4.0, 0.0), at(5.0, 0.0), at(5.0, 1.0), at(4.0, 1.0), at(0.0, 5.0), at(1.0, 5.0), at(1.0, 6.0), at(0.0, 6.0)], [4u64, 8u64, 12u64, 16u64], [1u64, 2u64, 3u64, 4u64],
+            10.0, [at(2.0, 0.5), at(2.5, 0.5), at(2.6, 0.5), at(3.9, 0.5), at(0.5, 3.0), at(0.5, 2.9), at(0.5, 3.1), at(5.0, 1.0), at(30.0, 30.0)],
+            [.Some(0u64), .Some(0u64), .Some(1u64), .Some(1u64), .Some(0u64), .Some(0u64), .Some(3u64), .Some(1u64), .None])?
+    }
+}
+
+test "near counts level edges, points and lines" {
+    provide { std.tasks.PoolTasks } {
+        expect_near([at(0.0, 0.0), at(4.0, 0.0), at(2.0, 0.0), at(9.0, 9.0), at(9.0, 9.0), at(9.0, 9.0), at(0.0, 20.0), at(0.0, 24.0), at(0.0, 22.0)], [3u64, 6u64, 9u64], [1u64, 2u64, 3u64],
+            1.0, [at(2.0, 0.5), at(2.0, -1.0), at(2.0, 1.01), at(5.0, 0.0), at(5.1, 0.0), at(9.0, 9.0), at(9.5, 9.5), at(10.0, 10.0), at(1.0, 23.0), at(0.0, 25.0), at(0.0, 22.0)],
+            [.Some(0u64), .Some(0u64), .None, .Some(0u64), .None, .Some(1u64), .Some(1u64), .None, .Some(2u64), .Some(2u64), .Some(2u64)])?
+    }
+}
+
+test "near with no reach finds what lies on an edge" {
+    provide { std.tasks.PoolTasks } {
+        expect_near([at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0)], [4u64], [1u64],
+            0.0, [at(10.0, 5.0), at(5.0, 10.0), at(10.0, 10.0), at(10.001, 5.0), at(5.0, 5.0)],
+            [.Some(0u64), .Some(0u64), .Some(0u64), .None, .Some(0u64)])?
+    }
+}
+
+test "near with a great reach" {
+    provide { std.tasks.PoolTasks } {
+        expect_near([at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0), at(20.0, 0.0), at(30.0, 0.0), at(30.0, 10.0), at(20.0, 10.0)], [4u64, 8u64], [1u64, 2u64],
+            1e100, [at(1e50, 0.0), at(-1e50, 5.0), at(16.0, 5.0), at(14.0, 5.0), at(15.0, 5.0)],
+            [.Some(0u64), .Some(0u64), .Some(1u64), .Some(0u64), .Some(0u64)])?
+    }
+}
+
+test "near on a made up map, reach 0" {
+    provide { std.tasks.PoolTasks } {
+        expect_near_map(made_up_areas(41u64, 60u64, 4000u64, 60u64), 0.0, 141u64, 20000u64, 4000u64, 6470u64, 0xb637077ac0108e58u64)?
+    }
+}
+
+test "near on a made up map, reach 3" {
+    provide { std.tasks.PoolTasks } {
+        expect_near_map(made_up_areas(41u64, 60u64, 4000u64, 60u64), 3.0, 141u64, 20000u64, 4000u64, 5080u64, 0xf7861bfec383352du64)?
+    }
+}
+
+test "near on a made up map, reach 40" {
+    provide { std.tasks.PoolTasks } {
+        expect_near_map(made_up_areas(41u64, 60u64, 4000u64, 60u64), 40.0, 141u64, 20000u64, 4000u64, 60u64, 0x3f19bde44206499du64)?
+    }
+}
+
+test "near on a made up map, reach 1000" {
+    provide { std.tasks.PoolTasks } {
+        expect_near_map(made_up_areas(41u64, 60u64, 4000u64, 60u64), 1000.0, 141u64, 2000u64, 4000u64, 0u64, 0x212da675261e0261u64)?
+    }
+}
+
+test "near is no help to points that aren't finite" {
+    let index = AreaIndex.build([at(-5.0, -5.0), at(5.0, -5.0), at(5.0, 5.0), at(-5.0, 5.0)], [4u64], [1u64])?
+    let nan = std.f64.NAN
+    let far = std.f64.INFINITY
+    provide { std.tasks.PoolTasks } {
+        let asked = [at(nan, 0.0), at(0.0, nan), at(far, 0.0), at(0.0, -far), at(6.0, 0.0)]
+        assert index.locate_near(asked, 1e100, 1u64)? == [.None, .None, .None, .None, .Some(0u64)]
+        assert index.locate(asked, 1u64)? == [.None, .None, .None, .None, .None]
+    }
+}
+
+test "near with a wrong reach or number of workers" {
+    let index = AreaIndex.build([at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0)], [3u64], [1u64])?
+    provide { std.tasks.PoolTasks } {
+        for (reach, workers, wanted) in [
+            (std.f64.NAN, 1u64, IndexError.InvalidReach),
+            (-1.0, 1u64, IndexError.InvalidReach),
+            (std.f64.INFINITY, 1u64, IndexError.InvalidReach),
+            (1.1e100, 1u64, IndexError.InvalidReach),
+            (-1.0, 0u64, IndexError.InvalidWorkers),
+            (1.0, 65u64, IndexError.InvalidWorkers),
+        ] {
+            let error: Option<IndexError> = .None
+            try {
+                let _ = index.locate_near([], reach, workers)?
+            } catch {
+                found => error = .Some(found),
+            }
+            assert error == .Some(wanted)
+        }
+    }
+}
+
+test "near with nothing around" {
+    let empty = AreaIndex.build([], [], [])?
+    provide { std.tasks.PoolTasks } {
+        assert empty.locate_near([at(0.0, 0.0)], 1e100, 2u64)? == [.None]
+        assert empty.locate_near([], 1.0, 2u64)?.is_empty()
+    }
+}
+
+test "near answers for a large map in reasonable time" {
+    let areas = made_up_areas(77u64, 20000u64, 400000u64, 20u64)
+    let index = AreaIndex.build(areas.points, areas.ring_ends, areas.area_ends)?
+    let points = made_up_points(78u64, 250000u64, 400000u64, areas.points)
+    provide { std.tasks.PoolTasks } {
+        assert index.locate_near(points, 50.0, 4u64)?.len() == 250000u64
+    }
+}

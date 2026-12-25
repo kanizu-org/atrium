@@ -1,0 +1,33 @@
+{
+  "target": "`BoxIndex` and `AreaIndex`",
+  "summary": "finds which area holds each point",
+  "blood": {
+    "package": "packages/marrow",
+    "source": "index.blood",
+    "tests": "index_tests.blood",
+    "leave_out": ["label*.blood"],
+    "words": {
+      "signature": "AreaIndex.locate_near(index: AreaIndex, points: [Point2], reach: f64, workers: u64) -> Vec<Option<u64>> needs { std.tasks.Tasks } fails { IndexError }"
+    },
+    "acceptance": "packages/marrow/index_acceptance_tests.blood",
+    "change_acceptance": "compare/join/change/near_tests.blood",
+    "edit": [
+      "    let inside = false\n",
+      "    let inside = 1u64 == 2u64\n"
+    ]
+  },
+  "rust": {
+    "package": "compare/join/rust",
+    "source": "src/lib.rs",
+    "tests": "tests/join.rs",
+    "words": {
+      "signature": "AreaIndex::locate_near(&self, points: &[Point2], reach: f64, workers: usize) -> Result<Vec<Option<usize>>, IndexError>"
+    },
+    "acceptance": "compare/join/rust/tests/acceptance.rs",
+    "change_acceptance": "compare/join/change/near.rs",
+    "edit": [
+      "        let mut inside = false;\n",
+      "        let mut inside = 1 == 2;\n"
+    ]
+  }
+}

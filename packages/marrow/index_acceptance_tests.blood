@@ -1,0 +1,458 @@
+namespace marrow
+
+// Written by compare/join/cases.py. Change that file, not this one.
+
+priv fn at(x: f64, y: f64) -> Point2 {
+    Point2 { x, y }
+}
+
+// SplitMix64.
+@derive(Copy)
+priv struct TestRandom {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn TestRandom.below(mut r: TestRandom, n: u64) -> u64 {
+    r.state += 0x9E3779B97F4A7C15u64
+    let z = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    (z ^ (z >> 31u64)) % n
+}
+
+priv struct TestAreas {
+    points: Vec<Point2>
+    ring_ends: Vec<u64>
+    area_ends: Vec<u64>
+}
+
+const TURNS: [Point2; 16] = [
+    Point2 { x: 16.0, y: 0.0 }, Point2 { x: 15.0, y: 6.0 }, Point2 { x: 11.0, y: 11.0 }, Point2 { x: 6.0, y: 15.0 },
+    Point2 { x: 0.0, y: 16.0 }, Point2 { x: -6.0, y: 15.0 }, Point2 { x: -11.0, y: 11.0 }, Point2 { x: -15.0, y: 6.0 },
+    Point2 { x: -16.0, y: 0.0 }, Point2 { x: -15.0, y: -6.0 }, Point2 { x: -11.0, y: -11.0 }, Point2 { x: -6.0, y: -15.0 },
+    Point2 { x: 0.0, y: -16.0 }, Point2 { x: 6.0, y: -15.0 }, Point2 { x: 11.0, y: -11.0 }, Point2 { x: 15.0, y: -6.0 },
+]
+
+priv fn star(mut areas: TestAreas, mut r: TestRandom, middle: Point2, low: u64, high: u64) {
+    for turn in TURNS {
+        let reach = (low + r.below(high - low)).to_f64()
+        areas.points.push(at(middle.x + turn.x * reach / 64.0, middle.y + turn.y * reach / 64.0))
+    }
+    areas.ring_ends.push(areas.points.len())
+}
+
+// Stars with holes, second outlines and overlaps.
+priv fn made_up_areas(seed: u64, count: u64, world: u64, size: u64) -> TestAreas {
+    let r = TestRandom { state: seed }
+    let areas = TestAreas { points: [], ring_ends: [], area_ends: [] }
+    for i in 0u64..count {
+        let x = r.below(world).to_f64() / 8.0
+        let y = r.below(world).to_f64() / 8.0
+        star(mut areas, mut r, at(x, y), size, 4u64 * size)
+        if i % 2u64 == 0u64 {
+            star(mut areas, mut r, at(x, y), 1u64, size)
+        }
+        if i % 3u64 == 0u64 {
+            star(mut areas, mut r, at(x + size.to_f64(), y), size, 2u64 * size)
+        }
+        areas.area_ends.push(areas.ring_ends.len())
+    }
+    areas
+}
+
+// Every eighth point is exactly the corner of an area.
+priv fn made_up_points(seed: u64, count: u64, world: u64, corners: [Point2]) -> Vec<Point2> {
+    let r = TestRandom { state: seed }
+    let points: Vec<Point2> = []
+    for i in 0u64..count {
+        if i % 8u64 == 0u64 {
+            points.push(corners[r.below(corners.len())])
+        } else {
+            let x = r.below(world * 8u64).to_f64() / 64.0
+            let y = r.below(world * 8u64).to_f64() / 64.0
+            points.push(at(x, y))
+        }
+    }
+    points
+}
+
+@overflow(wrap)
+priv fn add_to_digest(mut digest: u64, number: u64) {
+    for i in 0u64..8u64 {
+        digest = (digest ^ ((number >> (i * 8u64)) & 255u64)) * 0x100000001B3u64
+    }
+}
+
+priv fn expect(points: Vec<Point2>, ring_ends: Vec<u64>, area_ends: Vec<u64>, asked: Vec<Point2>, wanted: Vec<Option<u64>>)
+    needs { std.tasks.Tasks }
+    fails { IndexError }
+{
+    let index = AreaIndex.build(points, ring_ends, area_ends)?
+    assert index.locate(asked, 1u64)? == wanted
+    assert index.locate(asked, 3u64)? == wanted
+}
+
+priv fn expect_map(areas: TestAreas, seed: u64, asked: u64, world: u64, wanted_none: u64, wanted_digest: u64)
+    needs { std.tasks.Tasks }
+    fails { IndexError }
+{
+    let index = AreaIndex.build(areas.points, areas.ring_ends, areas.area_ends)?
+    let points = made_up_points(seed, asked, world, areas.points)
+    let one = index.locate(points, 1u64)?
+    let none = 0u64
+    let digest = 0xCBF29CE484222325u64
+    for answer in one {
+        none += if answer is .None { 1u64 } else { 0u64 }
+        add_to_digest(mut digest, answer ?? u64.MAX)
+    }
+    assert one.len() == asked
+    assert none == wanted_none
+    assert digest == wanted_digest
+    for workers in [2u64, 3u64, 4u64, 7u64, 64u64] {
+        assert index.locate(points, workers)? == one
+    }
+}
+
+priv fn area_error(points: Vec<Point2>, ring_ends: Vec<u64>, area_ends: Vec<u64>) -> Option<IndexError> {
+    try {
+        let _ = AreaIndex.build(points, ring_ends, area_ends)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+}
+
+priv fn box_error(box: Box2) -> Option<IndexError> {
+    try {
+        let _ = BoxIndex.build([box])?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+}
+
+priv fn box(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Box2 {
+    Box2 { min_x, min_y, max_x, max_y }
+}
+
+test "a square with a hole" {
+    provide { std.tasks.PoolTasks } {
+        expect([at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0), at(4.0, 4.0), at(6.0, 4.0), at(6.0, 6.0), at(4.0, 6.0)], [4u64, 8u64], [2u64],
+            [at(1.0, 1.0), at(5.0, 5.0), at(5.0, 3.0), at(5.0, 7.0), at(11.0, 5.0), at(-1.0, 5.0), at(5.0, 11.0), at(5.0, -1.0), at(3.0, 5.0), at(7.0, 5.0)],
+            [.Some(0u64), .None, .Some(0u64), .Some(0u64), .None, .None, .None, .None, .Some(0u64), .Some(0u64)])?
+    }
+}
+
+test "corners and edges follow the rule" {
+    provide { std.tasks.PoolTasks } {
+        expect([at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0)], [4u64], [1u64],
+            [at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0), at(0.0, 5.0), at(10.0, 5.0), at(5.0, 0.0), at(5.0, 10.0)],
+            [.Some(0u64), .None, .None, .None, .Some(0u64), .None, .Some(0u64), .None])?
+    }
+}
+
+test "which way a ring turns doesn't matter" {
+    provide { std.tasks.PoolTasks } {
+        expect([at(0.0, 0.0), at(0.0, 10.0), at(10.0, 10.0), at(10.0, 0.0), at(4.0, 4.0), at(6.0, 4.0), at(6.0, 6.0), at(4.0, 6.0), at(20.0, 0.0), at(30.0, 0.0), at(30.0, 10.0), at(20.0, 10.0), at(24.0, 4.0), at(26.0, 4.0), at(26.0, 6.0), at(24.0, 6.0)], [4u64, 8u64, 12u64, 16u64], [2u64, 4u64],
+            [at(1.0, 1.0), at(5.0, 5.0), at(21.0, 1.0), at(25.0, 5.0)],
+            [.Some(0u64), .None, .Some(1u64), .None])?
+    }
+}
+
+test "a hole may come before its outline" {
+    provide { std.tasks.PoolTasks } {
+        expect([at(4.0, 4.0), at(6.0, 4.0), at(6.0, 6.0), at(4.0, 6.0), at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0)], [4u64, 8u64], [2u64],
+            [at(1.0, 1.0), at(5.0, 5.0), at(4.0, 4.0), at(6.0, 6.0)],
+            [.Some(0u64), .None, .None, .Some(0u64)])?
+    }
+}
+
+test "one area with two outlines and an island in a hole" {
+    provide { std.tasks.PoolTasks } {
+        expect([at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0), at(2.0, 2.0), at(8.0, 2.0), at(8.0, 8.0), at(2.0, 8.0), at(4.0, 4.0), at(6.0, 4.0), at(6.0, 6.0), at(4.0, 6.0), at(20.0, 0.0), at(22.0, 0.0), at(22.0, 10.0)], [4u64, 8u64, 12u64, 15u64], [4u64],
+            [at(1.0, 1.0), at(3.0, 3.0), at(5.0, 5.0), at(21.5, 1.0), at(20.5, 5.0), at(15.0, 5.0)],
+            [.Some(0u64), .None, .Some(0u64), .Some(0u64), .None, .None])?
+    }
+}
+
+test "the lowest number wins where areas overlap" {
+    provide { std.tasks.PoolTasks } {
+        expect([at(5.0, 0.0), at(15.0, 0.0), at(15.0, 10.0), at(5.0, 10.0), at(0.0, 0.0), at(20.0, 0.0), at(20.0, 20.0), at(0.0, 20.0), at(5.0, 0.0), at(15.0, 0.0), at(15.0, 10.0), at(5.0, 10.0), at(-5.0, -5.0), at(50.0, -5.0), at(50.0, 50.0), at(-5.0, 50.0)], [4u64, 8u64, 12u64, 16u64], [1u64, 2u64, 3u64, 4u64],
+            [at(6.0, 1.0), at(1.0, 1.0), at(6.0, 15.0), at(30.0, 30.0), at(60.0, 0.0)],
+            [.Some(0u64), .Some(1u64), .Some(1u64), .Some(3u64), .None])?
+    }
+}
+
+test "a spike with level edges and a corner on the ray" {
+    provide { std.tasks.PoolTasks } {
+        expect([at(0.0, 0.0), at(4.0, 2.0), at(8.0, 0.0), at(8.0, 4.0), at(6.0, 4.0), at(6.0, 2.0), at(5.0, 4.0), at(0.0, 4.0)], [8u64], [1u64],
+            [at(1.0, 2.0), at(4.5, 2.0), at(5.9, 2.0), at(7.0, 2.0), at(5.0, 3.0), at(5.6, 3.0), at(3.0, 1.0), at(7.0, 4.0), at(2.0, 4.0), at(-1.0, 2.0), at(-1.0, 4.0), at(-1.0, 0.0)],
+            [.Some(0u64), .Some(0u64), .Some(0u64), .Some(0u64), .Some(0u64), .None, .None, .None, .None, .None, .None, .None])?
+    }
+}
+
+test "a ring that repeats its first corner, and one without any surface" {
+    provide { std.tasks.PoolTasks } {
+        expect([at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 0.0), at(0.0, 20.0), at(10.0, 20.0), at(5.0, 20.0), at(7.0, 7.0), at(7.0, 7.0), at(7.0, 7.0)], [4u64, 7u64, 10u64], [1u64, 2u64, 3u64],
+            [at(9.0, 1.0), at(1.0, 9.0), at(5.0, 20.0), at(7.0, 7.0), at(8.0, 7.0)],
+            [.Some(0u64), .None, .None, .Some(0u64), .Some(0u64)])?
+    }
+}
+
+test "rounding can put a crossing to the right of both corners of its edge" {
+    provide { std.tasks.PoolTasks } {
+        expect([at(-3.0, -6.65), at(1.2, 2.35), at(-20.0, 0.0)], [3u64], [1u64],
+            [at(1.2, 2.3499999999999996), at(1.2, 2.35), at(0.0, 0.0)],
+            [.Some(0u64), .None, .Some(0u64)])?
+    }
+}
+
+test "rounding can put a crossing to the left of both corners of its edge" {
+    provide { std.tasks.PoolTasks } {
+        expect([at(8.58, -3.753), at(-2.2, 1.72), at(20.0, 0.0)], [3u64], [1u64],
+            [at(-2.200000000000001, 1.7199999999999998), at(-2.2, 1.72), at(8.0, 0.0)],
+            [.Some(0u64), .None, .Some(0u64)])?
+    }
+}
+
+test "coordinates up to the limit" {
+    provide { std.tasks.PoolTasks } {
+        expect([at(-1e100, -1e100), at(1e100, -1e100), at(1e100, 1e100), at(-1e100, 1e100)], [4u64], [1u64],
+            [at(0.0, 0.0), at(9e99, 9e99), at(1.1e100, 0.0), at(0.0, -1.1e100), at(1e300, 1e300)],
+            [.Some(0u64), .Some(0u64), .None, .None, .None])?
+    }
+}
+
+test "many small areas" {
+    provide { std.tasks.PoolTasks } {
+        expect_map(made_up_areas(11u64, 3000u64, 60000u64, 60u64), 111u64, 100000u64, 60000u64, 73367u64, 0xa2e06f009bdd2632u64)?
+    }
+}
+
+test "few areas that overlap a lot" {
+    provide { std.tasks.PoolTasks } {
+        expect_map(made_up_areas(12u64, 40u64, 4000u64, 400u64), 112u64, 20000u64, 4000u64, 101u64, 0x3e83db61de0e7de4u64)?
+    }
+}
+
+test "one area" {
+    provide { std.tasks.PoolTasks } {
+        expect_map(made_up_areas(13u64, 1u64, 100u64, 200u64), 113u64, 5000u64, 100u64, 3538u64, 0xc4d16fc4df6ec495u64)?
+    }
+}
+
+test "on a map without gaps exactly one area holds each point" {
+    let r = TestRandom { state: 21u64 }
+    let side = 24u64
+    let corners: Vec<Point2> = []
+    for j in 0u64..(side + 1u64) {
+        for i in 0u64..(side + 1u64) {
+            let x = 100.0 * i.to_f64() + r.below(4096u64).to_f64() / 64.0 + 0.1
+            let y = 100.0 * j.to_f64() + r.below(4096u64).to_f64() / 64.0 + 0.7
+            corners.push(at(x, y))
+        }
+    }
+    let areas = TestAreas { points: [], ring_ends: [], area_ends: [] }
+    for j in 0u64..side {
+        for i in 0u64..side {
+            let a = j * (side + 1u64) + i
+            for k in [a, a + 1u64, a + side + 2u64, a, a + side + 2u64, a + side + 1u64] {
+                areas.points.push(corners[k])
+                if areas.points.len() % 3u64 == 0u64 {
+                    areas.ring_ends.push(areas.points.len())
+                    areas.area_ends.push(areas.ring_ends.len())
+                }
+            }
+        }
+    }
+    let asked = made_up_points(21u64 + 100u64, 20000u64, side * 800u64, areas.points)
+    provide { std.tasks.PoolTasks } {
+        expect_map(areas, 21u64 + 100u64, 20000u64, side * 800u64, 646u64, 0x3e2683f29f15d1afu64)?
+    }
+    // The same areas in the opposite order still agree on who holds what.
+    let back = TestAreas { points: [], ring_ends: [], area_ends: [] }
+    for j in 0u64..side {
+        for i in 0u64..side {
+            let a = (side - 1u64 - j) * (side + 1u64) + (side - 1u64 - i)
+            for k in [a + side + 1u64, a + side + 2u64, a, a + side + 2u64, a + 1u64, a] {
+                back.points.push(corners[k])
+                if back.points.len() % 3u64 == 0u64 {
+                    back.ring_ends.push(back.points.len())
+                    back.area_ends.push(back.ring_ends.len())
+                }
+            }
+        }
+    }
+    let index = AreaIndex.build(back.points, back.ring_ends, back.area_ends)?
+    provide { std.tasks.PoolTasks } {
+        let none = index.locate(asked, 2u64)?.fold(0u64, { n, answer => n + if answer is .None { 1u64 } else { 0u64 } })
+        assert none == 646u64
+    }
+}
+
+test "queries that aren't finite are in no area" {
+    let index = AreaIndex.build([at(-5.0, -5.0), at(5.0, -5.0), at(5.0, 5.0), at(-5.0, 5.0)], [4u64], [1u64])?
+    let nan = std.f64.NAN
+    let far = std.f64.INFINITY
+    provide { std.tasks.PoolTasks } {
+        let asked = [at(nan, 0.0), at(0.0, nan), at(far, 0.0), at(-far, 0.0), at(0.0, far), at(0.0, -far), at(0.0, 0.0)]
+        assert index.locate(asked, 1u64)? == [.None, .None, .None, .None, .None, .None, .Some(0u64)]
+    }
+}
+
+test "nothing in, nothing out" {
+    let empty = AreaIndex.build([], [], [])?
+    let one = AreaIndex.build([at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0)], [3u64], [1u64])?
+    provide { std.tasks.PoolTasks } {
+        assert empty.locate([], 1u64)?.is_empty()
+        assert empty.locate([at(0.0, 0.0), at(1.0, 1.0)], 4u64)? == [.None, .None]
+        assert one.locate([], 4u64)?.is_empty()
+        assert one.locate([at(0.25, 0.25)], 64u64)? == [.Some(0u64)]
+    }
+    assert BoxIndex.build([])?.search(box(0.0, 0.0, 1.0, 1.0)).is_empty()
+}
+
+test "a wrong number of workers" {
+    let index = AreaIndex.build([at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0)], [3u64], [1u64])?
+    for workers in [0u64, 65u64, u64.MAX] {
+        let error: Option<IndexError> = .None
+        provide { std.tasks.PoolTasks } {
+            try {
+                let _ = index.locate([], workers)?
+            } catch {
+                found => error = .Some(found),
+            }
+        }
+        assert error == .Some(IndexError.InvalidWorkers)
+    }
+}
+
+test "lists of rings and areas that don't fit" {
+    let four = [at(0.0, 0.0), at(1.0, 0.0), at(1.0, 1.0), at(0.0, 1.0)]
+    let six = [at(0.0, 0.0), at(1.0, 0.0), at(1.0, 1.0), at(0.0, 1.0), at(2.0, 2.0), at(3.0, 2.0)]
+    let wrong: Option<IndexError> = .Some(.InvalidRings)
+    assert area_error(four.to_vec(), [3u64], [1u64]) == wrong
+    assert area_error(four.to_vec(), [5u64], [1u64]) == wrong
+    assert area_error(four.to_vec(), [], []) == wrong
+    assert area_error(four.to_vec(), [4u64], []) == wrong
+    assert area_error(four.to_vec(), [4u64], [2u64]) == wrong
+    assert area_error(four.to_vec(), [4u64], [0u64, 1u64]) == wrong
+    assert area_error(four.to_vec(), [4u64], [1u64, 1u64]) == wrong
+    assert area_error(four.to_vec(), [2u64, 4u64], [1u64]) == wrong
+    assert area_error(four.to_vec(), [2u64, 4u64], [2u64]) == wrong
+    assert area_error(four.to_vec(), [0u64, 4u64], [2u64]) == wrong
+    assert area_error(six.to_vec(), [6u64, 3u64], [2u64]) == wrong
+    assert area_error(six.to_vec(), [3u64, 6u64], [2u64, 1u64]) == wrong
+    assert area_error(six.to_vec(), [u64.MAX, 6u64], [2u64]) == wrong
+    assert area_error([], [], [1u64]) == wrong
+    assert area_error([], [0u64], [1u64]) == wrong
+    assert area_error([at(std.f64.NAN, 0.0)], [1u64], [1u64]) == wrong
+    assert area_error(six.to_vec(), [3u64, 6u64], [2u64]) == .None
+}
+
+test "corners that are too far away or not a number" {
+    for bad in [std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY, 1.1e100, -1.1e100] {
+        for where in 0u64..3u64 {
+            for upright in [false, true] {
+                let points: Vec<Point2> = [at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0)]
+                points[where] = if upright { at(0.0, bad) } else { at(bad, 0.0) }
+                assert area_error(points, [3u64], [1u64]) == .Some(IndexError.InvalidCoordinate)
+            }
+        }
+    }
+    assert area_error([at(1e100, 0.0), at(-1e100, 0.0), at(0.0, -1e100)], [3u64], [1u64]) == .None
+}
+
+test "boxes that aren't right" {
+    let nan = std.f64.NAN
+    let far = std.f64.INFINITY
+    let wrong: Option<IndexError> = .Some(.InvalidBox)
+    for bad in [nan, far, -far] {
+        assert box_error(box(bad, 0.0, 1.0, 1.0)) == wrong
+        assert box_error(box(0.0, bad, 1.0, 1.0)) == wrong
+        assert box_error(box(0.0, 0.0, bad, 1.0)) == wrong
+        assert box_error(box(0.0, 0.0, 1.0, bad)) == wrong
+    }
+    assert box_error(box(1.0, 0.0, 0.5, 1.0)) == wrong
+    assert box_error(box(0.0, 1.0, 1.0, 0.5)) == wrong
+    assert box_error(box(1.0, 1.0, 1.0, 1.0)) == .None
+    // Searching with one finds nothing.
+    let index = BoxIndex.build([box(0.0, 0.0, 10.0, 10.0)])?
+    assert index.search(box(nan, 0.0, 1.0, 1.0)).is_empty()
+    assert index.search(box(0.0, 0.0, far, 1.0)).is_empty()
+    assert index.search(box(2.0, 1.0, 1.0, 2.0)).is_empty()
+    assert index.search(box(1.0, 2.0, 2.0, 1.0)).is_empty()
+}
+
+test "boxes that touch count" {
+    let index = BoxIndex.build([box(0.0, 0.0, 1.0, 1.0), box(1.0, 1.0, 2.0, 2.0), box(3.0, 0.0, 3.0, 5.0), box(1.0, 1.0, 1.0, 1.0)])?
+    assert index.search(box(1.0, 1.0, 1.0, 1.0)) == [0u64, 1u64, 3u64]
+    assert index.search(box(2.0, 2.0, 3.0, 2.0)) == [1u64, 2u64]
+    assert index.search(box(2.5, 0.0, 2.9, 9.0)).is_empty()
+    assert index.search(box(-9.0, -9.0, 9.0, 9.0)) == [0u64, 1u64, 2u64, 3u64]
+    assert index.search(box(0.2, 0.2, 0.3, 0.3)) == [0u64]
+    assert index.search(box(0.0, 5.0, 9.0, 6.0)) == [2u64]
+    assert index.search(box(0.0, 5.1, 9.0, 6.0)).is_empty()
+}
+
+test "a great many equal boxes, and the largest there are" {
+    let same: Vec<Box2> = Vec.filled(100000u64, box(3.0, 4.0, 5.0, 6.0))
+    let index = BoxIndex.build(same)?
+    assert index.search(box(5.0, 6.0, 7.0, 7.0)).len() == 100000u64
+    assert index.search(box(5.5, 6.0, 7.0, 7.0)).is_empty()
+    let most = std.f64.MAX
+    let huge = BoxIndex.build([box(-most, -most, most, most), box(most, most, most, most), box(-most, 0.0, -most, 0.0)])?
+    assert huge.search(box(0.0, 0.0, 0.0, 0.0)) == [0u64]
+    assert huge.search(box(0.0, 0.0, most, most)) == [0u64, 1u64]
+}
+
+priv fn made_up_boxes(seed: u64, count: u64, world: u64) -> Vec<Box2> {
+    let r = TestRandom { state: seed }
+    let boxes: Vec<Box2> = []
+    for i in 0u64..count {
+        let x = r.below(world).to_f64() / 4.0
+        let y = r.below(world).to_f64() / 4.0
+        let w = if i % 5u64 == 0u64 { 0.0 } else { r.below(200u64).to_f64() / 4.0 }
+        let h = if i % 97u64 == 0u64 {
+            r.below(world).to_f64() / 8.0
+        } else if i % 7u64 == 0u64 {
+            0.0
+        } else {
+            r.below(200u64).to_f64() / 4.0
+        }
+        if i % 11u64 == 10u64 {
+            let before = boxes[i - 10u64]
+            boxes.push(before)
+        } else {
+            boxes.push(box(x, y, x + w, y + h))
+        }
+    }
+    boxes
+}
+
+test "searches among thousands of boxes" {
+    let index = BoxIndex.build(made_up_boxes(31u64, 5000u64, 20000u64))?
+    let total = 0u64
+    let digest = 0xCBF29CE484222325u64
+    for window in made_up_boxes(31u64 + 100u64, 400u64, 20000u64) {
+        let found = index.search(window)
+        total += found.len()
+        add_to_digest(mut digest, found.len())
+        for id in found {
+            add_to_digest(mut digest, id)
+        }
+    }
+    assert total == 236u64
+    assert digest == 0x9906294293c33029u64
+}
+
+test "a large map answers in reasonable time" {
+    // Looking at every area for every point would take 5 billion tries.
+    let areas = made_up_areas(77u64, 20000u64, 400000u64, 20u64)
+    let index = AreaIndex.build(areas.points, areas.ring_ends, areas.area_ends)?
+    let points = made_up_points(78u64, 250000u64, 400000u64, areas.points)
+    provide { std.tasks.PoolTasks } {
+        assert index.locate(points, 4u64)?.len() == 250000u64
+    }
+}

@@ -8,6 +8,6 @@
 
 - Run the toolchain only as `{command}`, from this folder: for example {examples}. It is the normal tool, with a log.
 - {help}
-- Work only from this folder and the toolchain's own documentation. Don't look at other folders on this machine or at the web.
+- Work only from this folder and the toolchain's own documentation, and keep any scratch files in this folder too. Don't look at other folders on this machine or at the web.
 
 You are done when the change does everything `CHANGE.md` asks. Then stop. Other tests that you can't see decide the score.

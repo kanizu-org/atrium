@@ -1,0 +1,80 @@
+namespace atrium_join_cabi
+
+// Writes the area of each point, or `u64.MAX` for none.
+priv fn locate(
+    points: [marrow.Point2],
+    ring_ends: [u64],
+    area_ends: [u64],
+    asked: [marrow.Point2],
+    workers: u64,
+    mut found: [u64],
+    mut ns: [u64],
+)
+    needs { std.tasks.Tasks }
+    fails { marrow.IndexError }
+{
+    let start = std.perf.now_ns()
+    let index = marrow.AreaIndex.build(points, ring_ends, area_ends)?
+    let built = std.perf.now_ns()
+    let answers = index.locate(asked, workers)?
+    ns[0u64] = built - start
+    ns[1u64] = std.perf.now_ns() - built
+    for i in 0u64..answers.len() {
+        found[i] = answers[i] ?? u64.MAX
+    }
+}
+
+/// Builds an index over areas, and finds the area of each asked point. `ns` gets the time that
+/// the building and the finding took. Returns `0`, or `-1` when the input is wrong.
+@export("atrium_join_locate")
+pub fn atrium_join_locate(
+    points: [marrow.Point2],
+    ring_ends: [u64],
+    area_ends: [u64],
+    asked: [marrow.Point2],
+    workers: u64,
+    mut found: [u64],
+    mut ns: [u64],
+) -> i32 {
+    provide { std.tasks.PoolTasks } {
+        try {
+            locate(points, ring_ends, area_ends, asked, workers, mut found, mut ns)?
+            0i32
+        } catch {
+            marrow.IndexError.InvalidBox
+            | marrow.IndexError.InvalidRings
+            | marrow.IndexError.InvalidCoordinate
+            | marrow.IndexError.InvalidWorkers => -1i32,
+        }
+    }
+}
+
+/// Builds an index over boxes and searches it once with each window. `sums` gets how many boxes
+/// were found and the sum of their numbers.
+@export("atrium_join_boxes")
+pub fn atrium_join_boxes(boxes: [marrow.Box2], windows: [marrow.Box2], mut sums: [u64], mut ns: [u64]) -> i32 {
+    try {
+        let start = std.perf.now_ns()
+        let index = marrow.BoxIndex.build(boxes)?
+        let built = std.perf.now_ns()
+        let count = 0u64
+        let sum = 0u64
+        for window in windows {
+            let found = index.search(window)
+            count += found.len()
+            for id in found {
+                sum += id
+            }
+        }
+        ns[0u64] = built - start
+        ns[1u64] = std.perf.now_ns() - built
+        sums[0u64] = count
+        sums[1u64] = sum
+        0i32
+    } catch {
+        marrow.IndexError.InvalidBox
+            | marrow.IndexError.InvalidRings
+            | marrow.IndexError.InvalidCoordinate
+            | marrow.IndexError.InvalidWorkers => -1i32,
+    }
+}

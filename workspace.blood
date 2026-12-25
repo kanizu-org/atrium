@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.23"
-    members: ["packages/*", "compare/plane/blood_cabi", "compare/label/blood_cabi", "compare/wkb/blood_cabi", "compare/route/blood_cabi", "compare/step/blood_cabi"]
+    members: ["packages/*", "compare/plane/blood_cabi", "compare/label/blood_cabi", "compare/wkb/blood_cabi", "compare/route/blood_cabi", "compare/step/blood_cabi", "compare/join/blood_cabi"]
 }

@@ -1,0 +1,386 @@
+namespace marrow
+
+/// The farthest from zero that a corner of an area may lie.
+pub const MAX_CORNER: f64 = 1e100
+
+/// The most threads that `AreaIndex.locate` accepts.
+pub const MAX_WORKERS: u64 = 64u64
+
+// How many boxes share one parent in the tree.
+const NODE: u64 = 16u64
+
+// How many points one thread takes at a time.
+const CHUNK: u64 = 4096u64
+
+/// A box. It may be a single point or a line.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Box2 {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
+/// What is wrong with the input of an index.
+@derive(Copy, Eq, Show)
+pub enum IndexError {
+    /// A box has a coordinate that is NaN or infinite, or a minimum above its maximum.
+    InvalidBox
+    /// The lists of rings and areas don't fit together, or a ring has fewer than 3 points.
+    InvalidRings
+    /// A corner is NaN, or beyond `MAX_CORNER` on either side of zero.
+    InvalidCoordinate
+    /// `workers` is 0 or above `MAX_WORKERS`.
+    InvalidWorkers
+}
+
+/// Finds the boxes that touch a box. It can't be changed once it is built.
+pub struct BoxIndex {
+    // The given boxes, near ones side by side, then a box around each `NODE` of those, and so on
+    // up to a last level of at most `NODE`.
+    priv boxes: Vec<Box2>
+    // Where each level ends in `boxes`.
+    priv level_ends: Vec<u64>
+    // The number of each box of the first level, and the lowest number inside each other box.
+    priv lowest: Vec<u64>
+}
+
+/// Finds the area that holds a point. It can't be changed once it is built.
+pub struct AreaIndex {
+    priv boxes: BoxIndex
+    // The edges of all areas. Those of each area start with a new run.
+    priv edges: Vec<Edge>
+    priv runs: Vec<Run>
+    priv ends: Vec<AreaEnd>
+}
+
+// An edge that isn't level, from its lower to its upper end.
+@derive(Copy)
+priv struct Edge {
+    a: Point2
+    b: Point2
+}
+
+// How many neighbouring edges are looked at together.
+const RUN: u64 = 16u64
+
+// Around up to `RUN` edges, so that most points can pass over all of them at once.
+@derive(Copy)
+priv struct Run {
+    low: f64
+    high: f64
+    right: f64
+}
+
+// Where the edges and the runs of an area end.
+@derive(Copy)
+priv struct AreaEnd {
+    edge: u64
+    run: u64
+}
+
+/// Makes an index over boxes. The number of a box is its position in `boxes`.
+pub fn BoxIndex.build(boxes: [Box2]) -> BoxIndex fails { IndexError } {
+    let lowest: Vec<u64> = Vec.with_capacity(boxes.len())
+    for i in 0u64..boxes.len() {
+        if !box_is_valid(boxes[i]) {
+            fail IndexError.InvalidBox
+        }
+        lowest.push(i)
+    }
+    // Upright strips from left to right, each sorted from bottom to top.
+    let nodes = div_up(boxes.len(), NODE)
+    let strip = nodes.to_f64().sqrt().ceil().to_u64() * NODE
+    sort_by_middle(mut lowest, boxes, { b => b.min_x / 4.0 + b.max_x / 4.0 })
+    let from = 0u64
+    while from < boxes.len() {
+        let to = smaller(from + strip, boxes.len())
+        let part = lowest.slice_mut(from, to)
+        sort_by_middle(mut part, boxes, { b => b.min_y / 4.0 + b.max_y / 4.0 })
+        from = to
+    }
+
+    let all: Vec<Box2> = lowest.map({ id => boxes[id] })
+    let level_ends: Vec<u64> = [all.len()]
+    let start = 0u64
+    while all.len() - start > NODE {
+        let end = all.len()
+        let first = start
+        while first < end {
+            let last = smaller(first + NODE, end)
+            all.push(box_around(all[first..last]))
+            let least = lowest[first]
+            for id in lowest[first..last] {
+                least = smaller(least, id)
+            }
+            lowest.push(least)
+            first += NODE
+        }
+        start = end
+        level_ends.push(all.len())
+    }
+    BoxIndex { boxes: all, level_ends, lowest }
+}
+
+/// Numbers of all boxes that share a point with `area`, rising. Boxes that only touch count.
+pub fn BoxIndex.search(index: BoxIndex, area: Box2) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if box_is_valid(area) {
+        collect(index, index.level_ends.len() - 1u64, 0u64, area, mut found)
+    }
+    found.sort_u64()
+    found
+}
+
+priv fn smaller(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn div_up(a: u64, b: u64) -> u64 {
+    a / b + if a % b == 0u64 { 0u64 } else { 1u64 }
+}
+
+// Sorts box numbers by the middles of their boxes, roughly: the place along the way from the
+// lowest to the highest is cut to as many bits as the numbers leave free. The order only decides
+// how fast a search is, and whole numbers sort much faster than floats with a tie break.
+priv fn sort_by_middle(mut ids: [u64], boxes: [Box2], middle: |Box2| -> f64) {
+    let low = std.f64.INFINITY
+    let high = -std.f64.INFINITY
+    for id in ids {
+        let at = middle(boxes[id])
+        low = if at < low { at } else { low }
+        high = if at > high { at } else { high }
+    }
+    let id_bits = 64u64 - boxes.len().leading_zeros()
+    let free_bits = 64u64 - id_bits
+    let places = (1u64 << if free_bits < 32u64 { free_bits } else { 32u64 }) - 1u64
+    let scale = places.to_f64() / (high - low)
+    if !scale.is_finite() {
+        // All in one spot, or as good as.
+        return
+    }
+    for id in mut ids {
+        let place = ((middle(boxes[id]) - low) * scale).to_u64()
+        id = id | (smaller(place, places) << id_bits)
+    }
+    ids.sort_u64()
+    let id_mask = (1u64 << id_bits) - 1u64
+    for id in mut ids {
+        id = id & id_mask
+    }
+}
+
+priv fn box_is_valid(b: Box2) -> bool {
+    b.min_x.is_finite()
+        && b.min_y.is_finite()
+        && b.max_x.is_finite()
+        && b.max_y.is_finite()
+        && b.min_x <= b.max_x
+        && b.min_y <= b.max_y
+}
+
+priv fn boxes_touch(a: Box2, b: Box2) -> bool {
+    a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y
+}
+
+// The box around a single point.
+priv fn box_at(p: Point2) -> Box2 {
+    Box2 { min_x: p.x, min_y: p.y, max_x: p.x, max_y: p.y }
+}
+
+// The box around at least one box.
+priv fn box_around(boxes: [Box2]) -> Box2 {
+    let around = boxes[0u64]
+    for b in boxes {
+        around = Box2 {
+            min_x: lesser(around.min_x, b.min_x),
+            min_y: lesser(around.min_y, b.min_y),
+            max_x: greater(around.max_x, b.max_x),
+            max_y: greater(around.max_y, b.max_y),
+        }
+    }
+    around
+}
+
+// Where the boxes of a level start.
+priv fn level_start(index: BoxIndex, level: u64) -> u64 {
+    if level == 0u64 { 0u64 } else { index.level_ends[level - 1u64] }
+}
+
+// Looks at the boxes of `level` from its `first` on, up to `NODE` of them, and at all that is
+// inside those. Adds the number of each box that touches `area`, in any order.
+priv fn collect(index: BoxIndex, level: u64, first: u64, area: Box2, mut found: Vec<u64>) {
+    let start = level_start(index, level)
+    for i in (start + first)..smaller(start + first + NODE, index.level_ends[level]) {
+        if !boxes_touch(index.boxes[i], area) {
+            continue
+        }
+        if level == 0u64 {
+            found.push(index.lowest[i])
+        } else {
+            collect(index, level - 1u64, (i - start) * NODE, area, mut found)
+        }
+    }
+}
+
+/// Makes an index over areas, each an outline with any number of holes, or several of those.
+///
+/// - `ring_ends`: for each ring, the position in `points` just after its last corner. A ring
+///   closes by itself.
+/// - `area_ends`: for each area, the position in `ring_ends` just after its last ring.
+pub fn AreaIndex.build(points: [Point2], ring_ends: [u64], area_ends: [u64]) -> AreaIndex fails { IndexError } {
+    if !ends_fit(ring_ends, 3u64, points.len()) || !ends_fit(area_ends, 1u64, ring_ends.len()) {
+        fail IndexError.InvalidRings
+    }
+    for p in points {
+        if !(p.x.abs() <= MAX_CORNER && p.y.abs() <= MAX_CORNER) {
+            fail IndexError.InvalidCoordinate
+        }
+    }
+    let boxes: Vec<Box2> = Vec.with_capacity(area_ends.len())
+    let edges: Vec<Edge> = Vec.with_capacity(points.len())
+    let runs: Vec<Run> = Vec.with_capacity(points.len() / RUN + area_ends.len())
+    let ends: Vec<AreaEnd> = Vec.with_capacity(area_ends.len())
+    let ring = 0u64
+    let from = 0u64
+    for area_end in area_ends {
+        let first = edges.len()
+        let around = box_at(points[from])
+        while ring < area_end {
+            let last = points[ring_ends[ring] - 1u64]
+            for p in points[from..ring_ends[ring]] {
+                around = box_around([around, box_at(p)])
+                if last.y < p.y {
+                    edges.push(Edge { a: last, b: p })
+                } else if p.y < last.y {
+                    edges.push(Edge { a: p, b: last })
+                }
+                last = p
+            }
+            from = ring_ends[ring]
+            ring += 1u64
+        }
+        while first < edges.len() {
+            let last = smaller(first + RUN, edges.len())
+            let run = run_around(edges[first..last], mut around)
+            runs.push(run)
+            first = last
+        }
+        boxes.push(around)
+        ends.push(AreaEnd { edge: edges.len(), run: runs.len() })
+    }
+    AreaIndex { boxes: BoxIndex.build(boxes)?, edges, runs, ends }
+}
+
+// Around at least one edge. Makes `around` large enough for all of their crossings.
+priv fn run_around(edges: [Edge], mut around: Box2) -> Run {
+    let run = Run { low: edges[0u64].a.y, high: edges[0u64].b.y, right: edges[0u64].a.x }
+    for edge in edges {
+        // Rounding can put a crossing a little outside of the two corners. But each step of
+        // `crossing_at` keeps the order of its inputs, so all crossings lie between the ones at both
+        // ends, and at the lower end that is exactly `a.x`.
+        let end = crossing_at(edge, edge.b.y)
+        run.low = lesser(run.low, edge.a.y)
+        run.high = greater(run.high, edge.b.y)
+        run.right = greater(run.right, greater(edge.a.x, end))
+        around.min_x = lesser(around.min_x, end)
+    }
+    around.max_x = greater(around.max_x, run.right)
+    run
+}
+
+// Where the edge is at height `y`, as SPEC.md of the comparison says.
+priv fn crossing_at(edge: Edge, y: f64) -> f64 {
+    (edge.b.x - edge.a.x) * (y - edge.a.y) / (edge.b.y - edge.a.y) + edge.a.x
+}
+
+// The smaller and the larger of two numbers that aren't NaN.
+priv fn lesser(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
+}
+
+priv fn greater(a: f64, b: f64) -> f64 {
+    if b > a { b } else { a }
+}
+
+// Whether `ends` rises by at least `least` each time and ends at `total`.
+priv fn ends_fit(ends: [u64], least: u64, total: u64) -> bool {
+    let start = 0u64
+    for end in ends {
+        if end < start || end - start < least {
+            return false
+        }
+        start = end
+    }
+    start == total
+}
+
+/// The number of the area that holds each point, the lowest one if there are several.
+///
+/// Uses at most `workers` threads, and gives the same answer for any number. Areas that share an
+/// edge agree on it, so on a map without gaps or overlaps exactly one area holds each point.
+pub fn AreaIndex.locate(index: AreaIndex, points: [Point2], workers: u64) -> Vec<Option<u64>>
+    needs { std.tasks.Tasks }
+    fails { IndexError }
+{
+    if workers == 0u64 || workers > MAX_WORKERS {
+        fail IndexError.InvalidWorkers
+    }
+    let chunks = div_up(points.len(), CHUNK)
+    let found = std.tasks.for_n_bounded(chunks, workers, |i: u64| -> Vec<Option<u64>> {
+        let from = i * CHUNK
+        let answers: Vec<Option<u64>> = Vec.with_capacity(CHUNK)
+        for p in points[from..smaller(from + CHUNK, points.len())] {
+            answers.push(locate_one(index, p))
+        }
+        answers
+    })
+    let all: Vec<Option<u64>> = Vec.with_capacity(points.len())
+    for part in found {
+        all.append_copy(part)
+    }
+    all
+}
+
+priv fn locate_one(index: AreaIndex, p: Point2) -> Option<u64> {
+    let best = u64.MAX
+    look_inside(index, index.boxes.level_ends.len() - 1u64, 0u64, p, mut best)
+    if best == u64.MAX { .None } else { .Some(best) }
+}
+
+// The same as `collect`, but only looks for an area below `best` that holds the point.
+priv fn look_inside(index: AreaIndex, level: u64, first: u64, p: Point2, mut best: u64) {
+    let boxes = index.boxes
+    let start = level_start(boxes, level)
+    for i in (start + first)..smaller(start + first + NODE, boxes.level_ends[level]) {
+        let b = boxes.boxes[i]
+        if !(b.min_x <= p.x && p.x <= b.max_x && b.min_y <= p.y && p.y <= b.max_y) || boxes.lowest[i] >= best {
+            continue
+        }
+        if level > 0u64 {
+            look_inside(index, level - 1u64, (i - start) * NODE, p, mut best)
+        } else if holds(index, boxes.lowest[i], p) {
+            best = boxes.lowest[i]
+        }
+    }
+}
+
+priv fn holds(index: AreaIndex, area: u64, p: Point2) -> bool {
+    let first = if area == 0u64 { AreaEnd { edge: 0u64, run: 0u64 } } else { index.ends[area - 1u64] }
+    let end = index.ends[area]
+    let from = first.edge
+    let inside = false
+    for run in index.runs[first.run..end.run] {
+        let to = smaller(from + RUN, end.edge)
+        if p.y >= run.low && p.y < run.high && p.x < run.right {
+            for edge in index.edges[from..to] {
+                // Of the two ends, only `b` is above `p`.
+                if edge.a.y <= p.y && p.y < edge.b.y {
+                    inside = inside != (p.x < crossing_at(edge, p.y))
+                }
+            }
+        }
+        from = to
+    }
+    inside
+}
