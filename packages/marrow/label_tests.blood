@@ -73,6 +73,26 @@ test "label point keeps to max_cells" {
     assert long.gap < short.gap && long.gap > 0.000001
 }
 
+test "points on a line have no label point, whatever the rounding" (seed: u64) {
+    let r = LabelRandom { state: seed }
+    for _ in 0u64..50u64 {
+        let base = Point2 { x: 500000.0 * r.next(), y: 4000000.0 * r.next() }
+        let dx = r.next() - 0.5
+        let dy = r.next() - 0.5
+        let line: Vec<Point2> = []
+        for _ in 0u64..5u64 {
+            let along = 100.0 * r.next()
+            line.push(Point2 { x: base.x + along * dx, y: base.y + along * dy })
+        }
+        let found = try label_point(line.view_of(), [5u64], tolerance: 0.01)
+        let refused = match found {
+            .Ok(_) => false,
+            .Err(e) => e == .NoInterior,
+        }
+        assert refused
+    }
+}
+
 /// Label point of a 200-vertex outline with a hole, at a tolerance of 1 in 10,000.
 pub fn bench_label_point(mut b: std.perf.Bencher) -> u64 {
     let r = LabelRandom { state: 1u64 }

@@ -16,7 +16,7 @@ pub enum LabelError {
     /// No rings, ring ends that do not rise to the number of points, or a ring with
     /// fewer than 3 vertices.
     BadRings,
-    /// A coordinate is NaN, infinite, or beyond ±1e150.
+    /// A coordinate is NaN, infinite, or beyond ±1e100.
     InvalidCoordinate,
     /// The search finished without finding a point clear of the edges.
     NoInterior,

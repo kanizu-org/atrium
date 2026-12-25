@@ -69,8 +69,12 @@ CASES = [
     ok("square with a square courtyard", [rect(0, 0, 10, 10), rect(4, 4, 6, 6)], None, 0.001),
     ok("courtyard off to one side", [rect(0, 0, 20, 10), rect(1, 2, 7, 8)], None, 0.001),
     ok("hall with six columns", [rect(0, 0, 24, 16)] + COLUMNS, None, 0.001),
+    ok("frame with one thick wall, almost square", [rect(0, 0, 10.1, 10), rect(0.1, 0.1, 10, 9)], 0.5, 0.05),
+    ok("ring corridor wider on one side", [rect(0, 0, 25, 10), rect(1, 3, 24, 9)], 1.5, 0.05),
+    ok("corridor with a room at the end", [[(0, 0), (20, 0), (20, 5), (15, 5), (15, 2), (0, 2)]], 2.5, 0.001),
     ok("long corridor", [rect(0, 0, 100, 2)], 1.0, 0.01),
     ok("corridor longer than 64 squares, up the y axis", [rect(0, 0, 2, 1000)], 1.0, 0.1),
+    ok("triangle at the largest coordinates, found from its centroid", [[(-1e100, -1e100), (1e100, -1e100), (-1e100, 1e100)]], (2 - math.sqrt(2)) * 1e100, 1e102),
     ok("tiny square", [rect(0, 0, 1e-6, 1e-6)], 0.5e-6, 1e-9),
     ok("circle of 100 sides", [ngon(100, 50.0)], 50.0 * math.cos(math.pi / 100), 0.001),
     ok("rough coastline of 200 points", [star(7, 200, 60, 100)], None, 0.01),
@@ -301,11 +305,13 @@ def main():
             if case["error"]:
                 continue
             found = geos_best(case["rings"])
-            off = abs(found - best_of(case))
-            worst = max(worst, off / slack_of(case))
             print("%-50s expected %.9g GEOS %.9g" % (case["name"], best_of(case), found))
-            assert off <= slack_of(case), case["name"]
-        print("largest difference: %.2f of the allowed rounding" % worst)
+            # GEOS stops after a set number of steps. Where many points are equally good, as in a
+            # corridor, it can stop a little short of the exact answer, but never beyond it.
+            short = 1e-4 if case["best"] is not None else slack_of(case)
+            assert -short <= found - best_of(case) <= slack_of(case), case["name"]
+            worst = max(worst, abs(found - best_of(case)))
+        print("largest difference: %.2g" % worst)
     BLOOD_TESTS.write_text(blood_file())
     RUST_TESTS.write_text(rust_file())
     good = sum(1 for c in CASES if not c["error"])

@@ -179,6 +179,39 @@ fn accept_hall_with_six_columns() {
 }
 
 #[test]
+fn accept_frame_with_one_thick_wall_almost_square() {
+    let points = points_of(&[
+        (0.0, 0.0), (10.1, 0.0), (10.1, 10.0), (0.0, 10.0),
+        (0.1, 0.1), (10.0, 0.1), (10.0, 9.0), (0.1, 9.0),
+    ]);
+    let ends: Vec<usize> = vec![4, 8];
+    let options = LabelOptions { tolerance: 0.05, max_cells: 100000 };
+    assert!(accept_point(&points, &ends, options, 0.5, 1.0100001010000001e-07, true));
+}
+
+#[test]
+fn accept_ring_corridor_wider_on_one_side() {
+    let points = points_of(&[
+        (0.0, 0.0), (25.0, 0.0), (25.0, 10.0), (0.0, 10.0),
+        (1.0, 3.0), (24.0, 3.0), (24.0, 9.0), (1.0, 9.0),
+    ]);
+    let ends: Vec<usize> = vec![4, 8];
+    let options = LabelOptions { tolerance: 0.05, max_cells: 100000 };
+    assert!(accept_point(&points, &ends, options, 1.5, 2.5000002499999997e-07, true));
+}
+
+#[test]
+fn accept_corridor_with_a_room_at_the_end() {
+    let points = points_of(&[
+        (0.0, 0.0), (20.0, 0.0), (20.0, 5.0), (15.0, 5.0),
+        (15.0, 2.0), (0.0, 2.0),
+    ]);
+    let ends: Vec<usize> = vec![6];
+    let options = LabelOptions { tolerance: 0.001, max_cells: 100000 };
+    assert!(accept_point(&points, &ends, options, 2.5, 2.0000001999999998e-07, true));
+}
+
+#[test]
 fn accept_long_corridor() {
     let points = points_of(&[
         (0.0, 0.0), (100.0, 0.0), (100.0, 2.0), (0.0, 2.0),
@@ -196,6 +229,16 @@ fn accept_corridor_longer_than_64_squares_up_the_y_axis() {
     let ends: Vec<usize> = vec![4];
     let options = LabelOptions { tolerance: 0.1, max_cells: 100000 };
     assert!(accept_point(&points, &ends, options, 1.0, 1.0000001e-05, true));
+}
+
+#[test]
+fn accept_triangle_at_the_largest_coordinates_found_from_its_centroid() {
+    let points = points_of(&[
+        (-1.0e+100, -1.0e+100), (1.0e+100, -1.0e+100), (-1.0e+100, 1.0e+100),
+    ]);
+    let ends: Vec<usize> = vec![3];
+    let options = LabelOptions { tolerance: 1.0e+102, max_cells: 100000 };
+    assert!(accept_point(&points, &ends, options, 5.857864376269049e+99, 2.0000001e+92, true));
 }
 
 #[test]

@@ -4,8 +4,11 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::f64::consts::SQRT_2;
 
-/// Squares of coordinates up to this size still fit in an `f64`.
-const MAX_COORDINATE: f64 = 1.0e150;
+/// Products of three coordinates up to this size still fit in an `f64`.
+const MAX_COORDINATE: f64 = 1.0e100;
+
+/// A distance this small beside the coordinates is only rounding: the points lie on a line.
+const ROUNDING: f64 = 1.0e-15;
 
 /// Long, thin outlines start from at most this many cells along their longer side.
 const MAX_START_CELLS: f64 = 64.0;
@@ -28,7 +31,7 @@ pub enum LabelError {
     /// No rings, ring ends that do not rise to the number of points, or a ring with
     /// fewer than 3 vertices.
     BadRings,
-    /// A coordinate is NaN, infinite, or beyond ±1e150.
+    /// A coordinate is NaN, infinite, or beyond ±1e100.
     InvalidCoordinate,
     /// The search finished without finding a point clear of the edges.
     NoInterior,
@@ -127,8 +130,9 @@ pub fn label_point(
         }
     }
 
-    // One row of squares along the longer side covers the whole bounding box.
-    let count = if shorter > 0.0 { (longer / shorter).ceil().min(MAX_START_CELLS) } else { MAX_START_CELLS };
+    // One row of squares along the longer side covers the whole bounding box: rounding the
+    // count down makes each square at least as wide as the box.
+    let count = if shorter > 0.0 { (longer / shorter).floor().min(MAX_START_CELLS) } else { MAX_START_CELLS };
     let half = longer / count * 0.5;
     let mut open = BinaryHeap::new();
     for i in 0..count as u64 {
@@ -173,7 +177,8 @@ pub fn label_point(
         }
     }
 
-    if best.distance <= 0.0 {
+    let largest = min.x.abs().max(min.y.abs()).max(max.x.abs()).max(max.y.abs());
+    if best.distance <= largest * ROUNDING {
         return Err(if stopped { LabelError::SearchLimit } else { LabelError::NoInterior });
     }
     Ok(LabelPoint {

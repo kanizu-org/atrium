@@ -60,6 +60,13 @@ MUTANTS = [
         "0.0",
     ),
     (
+        "the first cells leave strips of the box uncovered",
+        "(longer / shorter).floor()",
+        "(longer / shorter).ceil()",
+        "(longer / shorter).floor()",
+        "(longer / shorter).ceil()",
+    ),
+    (
         "the first cells run along the shorter side",
         "if width >= height",
         "if width < height",

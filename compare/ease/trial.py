@@ -77,7 +77,7 @@ def new(name, task, language, folder):
     tool = "blood" if language == "blood" else "cargo"
     script = folder / tool
     script.write_text(
-        f'#!/bin/sh\ncd "$(dirname "$0")" && exec python3 -I "{EASE}/logged.py" "{folder}/runs.jsonl" {tool} "$@"\n'
+        f'#!/bin/sh\ncd "$(dirname "$0")" && exec python3 -I "{EASE}/logged.py" "{folder}/runs.jsonl" {shutil.which(tool)} "$@"\n'
     )
     script.chmod(0o755)
     print(folder / "TASK.md")
@@ -120,11 +120,11 @@ def stage(language, part, source, tests):
     return folder
 
 
-def missed_bugs(language, part, good, mutants, tests):
-    """The planted bugs that leave every one of `tests` green."""
+def missed_bugs(language, part, good, mutants, tests, already_red=0):
+    """The planted bugs that turn no more of `tests` red than the good code does."""
 
     def red(index):
-        return run_tests(language, stage(language, part, mutants.plant(good, language, index), tests))[1] > 0
+        return run_tests(language, stage(language, part, mutants.plant(good, language, index), tests))[1] > already_red
 
     with ThreadPoolExecutor(4) as pool:
         found = list(pool.map(red, range(len(mutants.MUTANTS))))
@@ -134,6 +134,30 @@ def missed_bugs(language, part, good, mutants, tests):
 def code_lines(path):
     lines = [line.strip() for line in Path(path).read_text().splitlines()]
     return sum(1 for line in lines if line and not line.startswith("//"))
+
+
+def until_tests_passed(rows):
+    """Outcome of each round of work up to the first one whose tests passed.
+
+    Agents often run check, lint and test in one go. Runs less than a second apart are one round,
+    so one mistake that stops all three counts once.
+    """
+    rounds, end = [], None
+    for row in rows:
+        if row["outcome"] == "docs":
+            continue
+        if end is None or row["at"] - end > 1.0:
+            rounds.append([])
+        rounds[-1].append(row)
+        end = row["at"] + row["seconds"]
+    outcomes = []
+    for group in rounds:
+        seen = {row["outcome"] for row in group}
+        worst = next((kind for kind in ("compile_error", "test_failed", "other") if kind in seen), "ok")
+        outcomes.append(worst)
+        if worst == "ok" and any("test" in row["args"] for row in group) and len(outcomes) > 1:
+            break
+    return outcomes
 
 
 def score(folder):
@@ -146,15 +170,18 @@ def score(folder):
     own = folder / part["tests"]
     rows = [json.loads(line) for line in (folder / "runs.jsonl").read_text().splitlines()] if (folder / "runs.jsonl").exists() else []
     kinds = Counter(row["outcome"] for row in rows)
+    early = until_tests_passed(rows)
     out = {
         **info,
         "folder": folder.name,
         "code_lines": code_lines(folder / part["source"]),
         "test_lines": code_lines(own),
+        # Until the tests first pass, a stop is a mistake. Later on, agents often break their own
+        # code on purpose to try their tests, so the totals are not a measure of trouble.
+        "rounds_until_tests_passed": len(early),
+        "compiler_stops_until_tests_passed": early.count("compile_error"),
+        "test_failures_until_tests_passed": early.count("test_failed"),
         "toolchain_runs": len(rows) - kinds["docs"],
-        "runs_stopped_by_compiler": kinds["compile_error"],
-        "runs_with_failing_tests": kinds["test_failed"],
-        "runs_failed_otherwise": kinds["other"],
         "documentation_lookups": kinds["docs"],
         "documentation_chars": sum(row["output_chars"] for row in rows if row["outcome"] == "docs"),
     }
@@ -170,8 +197,8 @@ def score(folder):
         out["own_tests"] = passed + failed
         out["own_tests_wrong_on_good_code"] = failed
         out["own_tests_note"] = note
-        if failed == 0:
-            missed = missed_bugs(language, part, good, mutants, [own])
+        if passed > 0:
+            missed = missed_bugs(language, part, good, mutants, [own], failed)
             out["planted_bugs"] = len(mutants.MUTANTS)
             out["planted_bugs_caught"] = len(mutants.MUTANTS) - len(missed)
             out["planted_bugs_missed"] = missed

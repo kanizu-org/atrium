@@ -8,6 +8,7 @@ build and test an agent runs is counted the same way in both languages, without 
 reporting anything itself. Output and exit status pass through unchanged.
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -38,9 +39,10 @@ def outcome(tool, args, code, text):
 
 
 def main():
-    log, tool, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+    log, path, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+    tool = os.path.basename(path)
     start = time.time()
-    run = subprocess.run([tool, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    run = subprocess.run([path, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     took = time.time() - start
     sys.stdout.buffer.write(run.stdout)
     sys.stdout.flush()

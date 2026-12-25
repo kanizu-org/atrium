@@ -172,6 +172,39 @@ test "accept hall with six columns" {
     assert accept_point(points.view_of(), ends.view_of(), options, 3.6769552463649795, 2.40000024e-07, true)
 }
 
+test "accept frame with one thick wall, almost square" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (10.1, 0.0), (10.1, 10.0), (0.0, 10.0),
+        (0.1, 0.1), (10.0, 0.1), (10.0, 9.0), (0.1, 9.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64, 8u64]
+    let options = LabelOptions { tolerance: 0.05, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 0.5, 1.0100001010000001e-07, true)
+}
+
+test "accept ring corridor wider on one side" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (25.0, 0.0), (25.0, 10.0), (0.0, 10.0),
+        (1.0, 3.0), (24.0, 3.0), (24.0, 9.0), (1.0, 9.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [4u64, 8u64]
+    let options = LabelOptions { tolerance: 0.05, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 1.5, 2.5000002499999997e-07, true)
+}
+
+test "accept corridor with a room at the end" {
+    let xy: Vec<(f64, f64)> = [
+        (0.0, 0.0), (20.0, 0.0), (20.0, 5.0), (15.0, 5.0),
+        (15.0, 2.0), (0.0, 2.0),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [6u64]
+    let options = LabelOptions { tolerance: 0.001, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 2.5, 2.0000001999999998e-07, true)
+}
+
 test "accept long corridor" {
     let xy: Vec<(f64, f64)> = [
         (0.0, 0.0), (100.0, 0.0), (100.0, 2.0), (0.0, 2.0),
@@ -190,6 +223,16 @@ test "accept corridor longer than 64 squares, up the y axis" {
     let ends: Vec<u64> = [4u64]
     let options = LabelOptions { tolerance: 0.1, max_cells: 100000u64 }
     assert accept_point(points.view_of(), ends.view_of(), options, 1.0, 1.0000001e-05, true)
+}
+
+test "accept triangle at the largest coordinates, found from its centroid" {
+    let xy: Vec<(f64, f64)> = [
+        (-1.0e+100, -1.0e+100), (1.0e+100, -1.0e+100), (-1.0e+100, 1.0e+100),
+    ]
+    let points: Vec<Point2> = [Point2 { x: p.0, y: p.1 } for p in xy]
+    let ends: Vec<u64> = [3u64]
+    let options = LabelOptions { tolerance: 1.0e+102, max_cells: 100000u64 }
+    assert accept_point(points.view_of(), ends.view_of(), options, 5.857864376269049e+99, 2.0000001e+92, true)
 }
 
 test "accept tiny square" {

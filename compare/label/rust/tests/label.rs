@@ -1,6 +1,6 @@
-//! The same three properties as `packages/marrow/label_tests.blood`, with the same shapes.
+//! The same properties as `packages/marrow/label_tests.blood`, with the same shapes.
 
-use marrow_label::{LabelOptions, LabelPoint, Point2, label_point};
+use marrow_label::{LabelError, LabelOptions, LabelPoint, Point2, label_point};
 
 /// SplitMix64, as a number from 0 up to 1.
 struct Random(u64);
@@ -89,4 +89,21 @@ fn label_point_keeps_to_max_cells() {
     let long = find(&strip, &[4], 1e-6, 20_000);
     assert!(short.distance == 0.5 && long.distance == 0.5);
     assert!(long.gap < short.gap && long.gap > 1e-6);
+}
+
+#[test]
+fn points_on_a_line_have_no_label_point_whatever_the_rounding() {
+    for seed in 0..8 {
+        let mut r = Random(seed);
+        for _ in 0..50 {
+            let base = Point2 { x: 500_000.0 * r.next(), y: 4_000_000.0 * r.next() };
+            let (dx, dy) = (r.next() - 0.5, r.next() - 0.5);
+            let line: Vec<Point2> = (0..5)
+                .map(|_| 100.0 * r.next())
+                .map(|along| Point2 { x: base.x + along * dx, y: base.y + along * dy })
+                .collect();
+            let options = LabelOptions { tolerance: 0.01, max_cells: 100_000 };
+            assert_eq!(label_point(&line, &[5], options), Err(LabelError::NoInterior));
+        }
+    }
 }
