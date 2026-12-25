@@ -6,12 +6,12 @@ The label point of a polygon is the inside spot farthest from any edge, where a 
 - **Plain Rust:** [`rust/src/lib.rs`](rust/src/lib.rs)
 - **Kanizu:** [`polylabel.rs`](https://github.com/kanizu-org/kanizu/blob/a84712724212526fa7f49f9ff353ae4b9a2b6fdc/crates/kanizu-core/src/editing/polylabel.rs) at `a847127`, fetched by `run.sh` and never checked in
 
-Measured on 2026-12-25 with Blood 0.0.23 and Rust 1.100.1, on a shared 4-core cloud machine (Intel Xeon at 2.10 GHz, Linux). Differences under about 10% are noise.
+Measured on 2026-12-25 with Blood 0.0.23 and Rust 1.100.1, on a shared 4-core cloud machine (Intel Xeon at 2.10 GHz, Linux). Neighbours on that machine come and go. A fourth run was 10% to 50% slower for all three versions, so trust the ratios more than the times.
 
 ## In short
 
 - **Results:** Blood and Rust give the same distances to the last bit on all 1,202 benchmark shapes.
-- **Speed:** Blood takes 1.0 to 1.9 times as long as plain Rust, after one round of tuning. Both are faster than Kanizu's version at the same tolerance.
+- **Speed:** Blood takes 1.0 to 2.0 times as long as plain Rust, after one round of tuning. Both are faster than Kanizu's version at the same tolerance.
 - **Agents:** every agent got it right in both languages. Writing from nothing took 1.7 times the tokens in Blood, nearly all of it learning the language. Changing existing code took 1.1 times.
 - **Not shown:** anything about a large codebase, or about Windows.
 
@@ -25,14 +25,14 @@ python3 compare/label/cases.py --check    # needs shapely
 
 ## Speed
 
-Microseconds per polygon, one thread, fastest of 15. Three whole runs, with the lowest and highest.
+Microseconds per polygon, one thread, fastest of 15. The times are the lowest and highest of three whole runs, and the ratios include the slow fourth.
 
 | Shapes | Vertices | Tolerance | Blood | Plain Rust | Kanizu | Blood ÷ Rust |
 |---|---:|---:|---:|---:|---:|---:|
 | 1,000 rooms | 6 | 1 cm | 33–35 | 29–31 | 100–104 | 1.1 |
-| 100 floors with columns | 86 | 1 cm | 167–171 | 144–146 | 647–662 | 1.2 |
-| 50 parcels and lakes | 540 | 10 cm | 423–438 | 229–239 | 1,561–1,605 | 1.8–1.9 |
-| 2 coastlines | 20,000 | 10 m | 9,010–9,247 | 4,761–5,063 | 32,155–33,338 | 1.8–1.9 |
+| 100 floors with columns | 86 | 1 cm | 167–171 | 144–146 | 647–662 | 1.2–1.3 |
+| 50 parcels and lakes | 540 | 10 cm | 423–438 | 229–239 | 1,561–1,605 | 1.8–2.0 |
+| 2 coastlines | 20,000 | 10 m | 9,010–9,247 | 4,761–5,063 | 32,155–33,338 | 1.8–2.0 |
 | 50 long corridors | 4 | 5 cm | 107–115 | 103–110 | 370–393 | 1.0–1.1 |
 
 Library, stripped: Blood 115,992 bytes, plain Rust 320,344 bytes.
