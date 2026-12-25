@@ -1,7 +1,7 @@
 ---
 id: A-8
 title: marrow finds label points, with a repeatable way to score Blood against Rust and Kanizu
-status: claimed
+status: done
 waits_on:
 agent: Claude Code, 2026-12-25T13:55:00Z
 ---

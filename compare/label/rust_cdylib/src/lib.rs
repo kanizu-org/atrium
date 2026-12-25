@@ -14,9 +14,20 @@ pub unsafe extern "C" fn rust_label_point(
     max_cells: u64,
     out: *mut LabelPoint,
 ) -> i32 {
-    let (points, ring_ends) =
-        unsafe { (std::slice::from_raw_parts(points, points_len), std::slice::from_raw_parts(ring_ends, ring_ends_len)) };
-    match label_point(points, ring_ends, LabelOptions { tolerance, max_cells }) {
+    let (points, ring_ends) = unsafe {
+        (
+            std::slice::from_raw_parts(points, points_len),
+            std::slice::from_raw_parts(ring_ends, ring_ends_len),
+        )
+    };
+    match label_point(
+        points,
+        ring_ends,
+        LabelOptions {
+            tolerance,
+            max_cells,
+        },
+    ) {
         Ok(found) => {
             unsafe { *out = found };
             0

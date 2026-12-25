@@ -16,16 +16,33 @@ impl Random {
 }
 
 /// Appends a ring around `(cx, cy)` whose distance from there wanders between `low` and `high`.
-fn push_blob(points: &mut Vec<Point2>, r: &mut Random, (cx, cy): (f64, f64), (low, high): (f64, f64), count: usize) {
+fn push_blob(
+    points: &mut Vec<Point2>,
+    r: &mut Random,
+    (cx, cy): (f64, f64),
+    (low, high): (f64, f64),
+    count: usize,
+) {
     for i in 0..count {
         let angle = std::f64::consts::TAU * i as f64 / count as f64;
         let radius = low + (high - low) * r.next();
-        points.push(Point2 { x: cx + radius * angle.cos(), y: cy + radius * angle.sin() });
+        points.push(Point2 {
+            x: cx + radius * angle.cos(),
+            y: cy + radius * angle.sin(),
+        });
     }
 }
 
 fn find(points: &[Point2], ring_ends: &[usize], tolerance: f64, max_cells: u64) -> LabelPoint {
-    label_point(points, ring_ends, LabelOptions { tolerance, max_cells }).unwrap()
+    label_point(
+        points,
+        ring_ends,
+        LabelOptions {
+            tolerance,
+            max_cells,
+        },
+    )
+    .unwrap()
 }
 
 /// Distance to the nearest edge, positive inside and negative outside.
@@ -54,7 +71,11 @@ fn label_point_beats_every_sampled_point_less_the_gap() {
             push_blob(&mut points, &mut r, (1000.0, -500.0), (2.0, 15.0), 9);
             let got = find(&points, &[40, 49], 0.01, 100_000);
             assert!((0.0..=0.01).contains(&got.gap));
-            assert!((signed_distance(&points, &[40, 49], got.point.x, got.point.y) - got.distance).abs() < 1e-9);
+            assert!(
+                (signed_distance(&points, &[40, 49], got.point.x, got.point.y) - got.distance)
+                    .abs()
+                    < 1e-9
+            );
             for _ in 0..200 {
                 let x = 940.0 + 120.0 * r.next();
                 let y = -560.0 + 120.0 * r.next();
@@ -68,15 +89,33 @@ fn label_point_beats_every_sampled_point_less_the_gap() {
 fn label_point_follows_a_drawing_moved_to_map_coordinates_and_into_feet() {
     for seed in 0..8 {
         let mut points = Vec::new();
-        push_blob(&mut points, &mut Random(seed ^ 0x5eed), (0.0, 0.0), (5.0, 30.0), 25);
+        push_blob(
+            &mut points,
+            &mut Random(seed ^ 0x5eed),
+            (0.0, 0.0),
+            (5.0, 30.0),
+            25,
+        );
         let here = find(&points, &[25], 0.001, 100_000);
 
-        let moved: Vec<Point2> = points.iter().map(|p| Point2 { x: p.x + 334_000.0, y: p.y + 6_250_000.0 }).collect();
+        let moved: Vec<Point2> = points
+            .iter()
+            .map(|p| Point2 {
+                x: p.x + 334_000.0,
+                y: p.y + 6_250_000.0,
+            })
+            .collect();
         let there = find(&moved, &[25], 0.001, 100_000);
         assert!((there.distance - here.distance).abs() <= 0.001 + 1e-6);
 
         let feet = 3937.0 / 1200.0;
-        let scaled: Vec<Point2> = points.iter().map(|p| Point2 { x: p.x * feet, y: p.y * feet }).collect();
+        let scaled: Vec<Point2> = points
+            .iter()
+            .map(|p| Point2 {
+                x: p.x * feet,
+                y: p.y * feet,
+            })
+            .collect();
         let in_feet = find(&scaled, &[25], 0.001 * feet, 100_000);
         assert!((in_feet.distance / feet - here.distance).abs() <= 0.001 + 1e-9);
     }
@@ -96,14 +135,26 @@ fn points_on_a_line_have_no_label_point_whatever_the_rounding() {
     for seed in 0..8 {
         let mut r = Random(seed);
         for _ in 0..50 {
-            let base = Point2 { x: 500_000.0 * r.next(), y: 4_000_000.0 * r.next() };
+            let base = Point2 {
+                x: 500_000.0 * r.next(),
+                y: 4_000_000.0 * r.next(),
+            };
             let (dx, dy) = (r.next() - 0.5, r.next() - 0.5);
             let line: Vec<Point2> = (0..5)
                 .map(|_| 100.0 * r.next())
-                .map(|along| Point2 { x: base.x + along * dx, y: base.y + along * dy })
+                .map(|along| Point2 {
+                    x: base.x + along * dx,
+                    y: base.y + along * dy,
+                })
                 .collect();
-            let options = LabelOptions { tolerance: 0.01, max_cells: 100_000 };
-            assert_eq!(label_point(&line, &[5], options), Err(LabelError::NoInterior));
+            let options = LabelOptions {
+                tolerance: 0.01,
+                max_cells: 100_000,
+            };
+            assert_eq!(
+                label_point(&line, &[5], options),
+                Err(LabelError::NoInterior)
+            );
         }
     }
 }

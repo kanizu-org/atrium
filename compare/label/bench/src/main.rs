@@ -62,14 +62,25 @@ impl Polygon {
         let (mut points, mut ring_ends, mut kanizu) = (Vec::new(), Vec::new(), Vec::new());
         for ring in rings {
             let start = points.len();
-            points.extend(ring.iter().map(|&(x, y)| Point2 { x: x * c - y * s + at.0, y: x * s + y * c + at.1 }));
+            points.extend(ring.iter().map(|&(x, y)| Point2 {
+                x: x * c - y * s + at.0,
+                y: x * s + y * c + at.1,
+            }));
             ring_ends.push(points.len());
-            let mut closed: Vec<Mercator> = points[start..].iter().map(|p| Mercator { x: p.x, y: p.y }).collect();
+            let mut closed: Vec<Mercator> = points[start..]
+                .iter()
+                .map(|p| Mercator { x: p.x, y: p.y })
+                .collect();
             closed.push(closed[0]);
             kanizu.push(closed);
         }
         let ring_ends_u64 = ring_ends.iter().map(|&e| e as u64).collect();
-        Polygon { points, ring_ends, ring_ends_u64, kanizu }
+        Polygon {
+            points,
+            ring_ends,
+            ring_ends_u64,
+            kanizu,
+        }
     }
 
     /// Signed distance from `p` to the nearest edge, worked out apart from all three versions.
@@ -94,13 +105,24 @@ fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<(f64, f64)> {
 
 fn rough_circle(r: &mut Random, vertices: usize, low: f64, high: f64) -> Vec<(f64, f64)> {
     // A slow wander between `low` and `high`, with a little noise on top.
-    let waves: Vec<(f64, f64, f64)> =
-        (1..=6).map(|k| (k as f64, r.between(0.0, 6.28), r.between(0.2, 1.0) / k as f64)).collect();
+    let waves: Vec<(f64, f64, f64)> = (1..=6)
+        .map(|k| {
+            (
+                k as f64,
+                r.between(0.0, 6.28),
+                r.between(0.2, 1.0) / k as f64,
+            )
+        })
+        .collect();
     let most: f64 = waves.iter().map(|w| w.2).sum();
     (0..vertices)
         .map(|i| {
             let a = std::f64::consts::TAU * i as f64 / vertices as f64;
-            let wander: f64 = waves.iter().map(|&(k, phase, size)| size * (k * a + phase).sin()).sum::<f64>() / most;
+            let wander: f64 = waves
+                .iter()
+                .map(|&(k, phase, size)| size * (k * a + phase).sin())
+                .sum::<f64>()
+                / most;
             let radius = low + (high - low) * (0.5 + 0.45 * wander + 0.05 * r.unit());
             (radius * a.cos(), radius * a.sin())
         })
@@ -113,10 +135,28 @@ fn room(r: &mut Random) -> Vec<Vec<(f64, f64)>> {
     let outline = match (r.unit() * 4.0) as u32 {
         0 => rect(0.0, 0.0, w, h),
         1 => vec![(0.0, 0.0), (w, 0.0), (w, b), (a, b), (a, h), (0.0, h)],
-        2 => vec![(0.0, 0.0), (w, 0.0), (w, h), (a + w * 0.15, h), (a + w * 0.15, b), (a, b), (a, h), (0.0, h)],
+        2 => vec![
+            (0.0, 0.0),
+            (w, 0.0),
+            (w, h),
+            (a + w * 0.15, h),
+            (a + w * 0.15, b),
+            (a, b),
+            (a, h),
+            (0.0, h),
+        ],
         _ => {
             let c = a + w * 0.2;
-            vec![(0.0, b), (a, b), (a, 0.0), (c, 0.0), (c, b), (w, b), (w, h), (0.0, h)]
+            vec![
+                (0.0, b),
+                (a, b),
+                (a, 0.0),
+                (c, 0.0),
+                (c, b),
+                (w, b),
+                (w, h),
+                (0.0, h),
+            ]
         }
     };
     vec![outline]
@@ -124,10 +164,22 @@ fn room(r: &mut Random) -> Vec<Vec<(f64, f64)>> {
 
 fn floor(r: &mut Random) -> Vec<Vec<(f64, f64)>> {
     let mut rings = vec![rect(0.0, 0.0, 60.0, 36.0)];
-    rings[0].splice(2..2, (0..18).map(|i| (60.0 - 0.5 - 3.0 * i as f64, if i % 2 == 0 { 36.0 } else { 34.0 })));
+    rings[0].splice(
+        2..2,
+        (0..18).map(|i| {
+            (
+                60.0 - 0.5 - 3.0 * i as f64,
+                if i % 2 == 0 { 36.0 } else { 34.0 },
+            )
+        }),
+    );
     for i in 0..5 {
         for j in 0..3 {
-            let (x, y, s) = (8.0 + 11.0 * i as f64, 7.0 + 10.0 * j as f64, r.between(0.3, 0.6));
+            let (x, y, s) = (
+                8.0 + 11.0 * i as f64,
+                7.0 + 10.0 * j as f64,
+                r.between(0.3, 0.6),
+            );
             rings.push(rect(x - s, y - s, x + s, y + s));
         }
     }
@@ -144,13 +196,23 @@ struct Group {
 
 fn groups() -> Vec<Group> {
     let mut r = Random(SEED);
-    let mut make = |name, count: usize, tolerance, shape: &dyn Fn(&mut Random) -> Vec<Vec<(f64, f64)>>| Group {
+    let mut make = |name,
+                    count: usize,
+                    tolerance,
+                    shape: &dyn Fn(&mut Random) -> Vec<Vec<(f64, f64)>>| Group {
         name,
         tolerance,
         polygons: (0..count)
             .map(|_| {
                 let rings = shape(&mut r);
-                Polygon::new(rings, r.between(0.0, 6.28), (r.between(-400_000.0, 400_000.0), r.between(0.0, 5_000_000.0)))
+                Polygon::new(
+                    rings,
+                    r.between(0.0, 6.28),
+                    (
+                        r.between(-400_000.0, 400_000.0),
+                        r.between(0.0, 5_000_000.0),
+                    ),
+                )
             })
             .collect(),
     };
@@ -162,13 +224,21 @@ fn groups() -> Vec<Group> {
             rings.push(rough_circle(r, 40, 10.0, 60.0));
             rings
         }),
-        make("coastlines", 2, 10.0, &|r| vec![rough_circle(r, 20_000, 8_000.0, 20_000.0)]),
-        make("corridors", 50, 0.05, &|r| vec![rect(0.0, 0.0, r.between(30.0, 80.0), r.between(1.5, 3.0))]),
+        make("coastlines", 2, 10.0, &|r| {
+            vec![rough_circle(r, 20_000, 8_000.0, 20_000.0)]
+        }),
+        make("corridors", 50, 0.05, &|r| {
+            vec![rect(0.0, 0.0, r.between(30.0, 80.0), r.between(1.5, 3.0))]
+        }),
     ]
 }
 
 fn blood(p: &Polygon, tolerance: f64) -> LabelPoint {
-    let mut out = LabelPoint { point: Point2 { x: 0.0, y: 0.0 }, distance: 0.0, gap: 0.0 };
+    let mut out = LabelPoint {
+        point: Point2 { x: 0.0, y: 0.0 },
+        distance: 0.0,
+        gap: 0.0,
+    };
     let code = unsafe {
         atrium_label_point(
             p.points.as_ptr(),
@@ -185,7 +255,15 @@ fn blood(p: &Polygon, tolerance: f64) -> LabelPoint {
 }
 
 fn rust(p: &Polygon, tolerance: f64) -> LabelPoint {
-    label_point(&p.points, &p.ring_ends, LabelOptions { tolerance, max_cells: MAX_CELLS }).unwrap()
+    label_point(
+        &p.points,
+        &p.ring_ends,
+        LabelOptions {
+            tolerance,
+            max_cells: MAX_CELLS,
+        },
+    )
+    .unwrap()
 }
 
 /// Kanizu with the same tolerance and a cap as good as ours: each probe examines four cells.
@@ -196,23 +274,46 @@ fn kanizu(p: &Polygon, tolerance: f64) -> Point2 {
 
 fn main() {
     assert_eq!(unsafe { blood_thread_enter() }, 0);
-    println!("seed {SEED:#x}, fastest of {RUNS} timed runs after {WARMUPS} warm-ups, one thread, versions take turns");
+    println!(
+        "seed {SEED:#x}, fastest of {RUNS} timed runs after {WARMUPS} warm-ups, one thread, versions take turns"
+    );
     println!(
         "{:<20} {:>5} {:>8} {:>10} {:>10} {:>10} {:>11} {:>12} {:>10} {:>12} {:>12}",
-        "shapes", "count", "vertices", "Blood us", "Rust us", "Kanizu us", "Blood/Rust", "Kanizu/Rust", "tolerance", "Blood-Rust", "Kanizu short"
+        "shapes",
+        "count",
+        "vertices",
+        "Blood us",
+        "Rust us",
+        "Kanizu us",
+        "Blood/Rust",
+        "Kanizu/Rust",
+        "tolerance",
+        "Blood-Rust",
+        "Kanizu short"
     );
     for group in groups() {
         // Accuracy first. `apart` is the largest difference in distance between Blood and Rust,
         // and `short` the most that Kanizu's answer falls behind the best one found.
         let (mut apart, mut short) = (0.0f64, 0.0f64);
         for p in &group.polygons {
-            let (b, r, k) = (blood(p, group.tolerance), rust(p, group.tolerance), kanizu(p, group.tolerance));
+            let (b, r, k) = (
+                blood(p, group.tolerance),
+                rust(p, group.tolerance),
+                kanizu(p, group.tolerance),
+            );
             for found in [b, r] {
                 assert!((p.distance(found.point) - found.distance).abs() < 1e-6);
             }
-            assert!(b.gap <= group.tolerance && r.gap <= group.tolerance, "{} hit the cell limit", group.name);
+            assert!(
+                b.gap <= group.tolerance && r.gap <= group.tolerance,
+                "{} hit the cell limit",
+                group.name
+            );
             let kanizu_distance = p.distance(k);
-            assert!(kanizu_distance <= r.distance + r.gap + 1e-6 && r.distance <= kanizu_distance + group.tolerance + 1e-6);
+            assert!(
+                kanizu_distance <= r.distance + r.gap + 1e-6
+                    && r.distance <= kanizu_distance + group.tolerance + 1e-6
+            );
             apart = apart.max((b.distance - r.distance).abs());
             short = short.max(b.distance.max(r.distance) - kanizu_distance);
         }
@@ -231,7 +332,8 @@ fn main() {
                     }
                 }
                 if run >= WARMUPS {
-                    times[which].push(start.elapsed().as_secs_f64() * 1e6 / group.polygons.len() as f64);
+                    times[which]
+                        .push(start.elapsed().as_secs_f64() * 1e6 / group.polygons.len() as f64);
                 }
             }
         }
@@ -239,7 +341,8 @@ fn main() {
             t.sort_by(f64::total_cmp);
             t[0]
         });
-        let vertices = group.polygons.iter().map(|p| p.points.len()).sum::<usize>() / group.polygons.len();
+        let vertices =
+            group.polygons.iter().map(|p| p.points.len()).sum::<usize>() / group.polygons.len();
         println!(
             "{:<20} {:>5} {:>8} {:>10.2} {:>10.2} {:>10.2} {:>11.2} {:>12.2} {:>10} {:>12.1e} {:>12.1e}",
             group.name,

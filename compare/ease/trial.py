@@ -183,7 +183,6 @@ def score(folder):
         "test_failures_until_tests_passed": early.count("test_failed"),
         "toolchain_runs": len(rows) - kinds["docs"],
         "documentation_lookups": kinds["docs"],
-        "documentation_chars": sum(row["output_chars"] for row in rows if row["outcome"] == "docs"),
     }
     key = "acceptance" if info["task"] == "write" else "change_acceptance"
     passed, failed, note = run_tests(language, stage(language, part, source, [ROOT / part[key]]))

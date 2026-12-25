@@ -103,7 +103,10 @@ pub fn label_point(
     ring_ends: &[usize],
     options: LabelOptions,
 ) -> Result<LabelPoint, LabelError> {
-    if !options.tolerance.is_finite() || options.tolerance <= 0.0 || options.max_cells < MIN_CELL_LIMIT {
+    if !options.tolerance.is_finite()
+        || options.tolerance <= 0.0
+        || options.max_cells < MIN_CELL_LIMIT
+    {
         return Err(LabelError::InvalidOptions);
     }
     check_rings(points, ring_ends)?;
@@ -132,7 +135,11 @@ pub fn label_point(
 
     // One row of squares along the longer side covers the whole bounding box: rounding the
     // count down makes each square at least as wide as the box.
-    let count = if shorter > 0.0 { (longer / shorter).floor().min(MAX_START_CELLS) } else { MAX_START_CELLS };
+    let count = if shorter > 0.0 {
+        (longer / shorter).floor().min(MAX_START_CELLS)
+    } else {
+        MAX_START_CELLS
+    };
     let half = longer / count * 0.5;
     let mut open = BinaryHeap::new();
     for i in 0..count as u64 {
@@ -177,12 +184,24 @@ pub fn label_point(
         }
     }
 
-    let largest = min.x.abs().max(min.y.abs()).max(max.x.abs()).max(max.y.abs());
+    let largest = min
+        .x
+        .abs()
+        .max(min.y.abs())
+        .max(max.x.abs())
+        .max(max.y.abs());
     if best.distance <= largest * ROUNDING {
-        return Err(if stopped { LabelError::SearchLimit } else { LabelError::NoInterior });
+        return Err(if stopped {
+            LabelError::SearchLimit
+        } else {
+            LabelError::NoInterior
+        });
     }
     Ok(LabelPoint {
-        point: Point2 { x: best.x, y: best.y },
+        point: Point2 {
+            x: best.x,
+            y: best.y,
+        },
         distance: best.distance,
         gap: (left_out - best.distance).max(0.0),
     })
@@ -256,7 +275,13 @@ fn centroid(ring: &[Point2]) -> Option<Point2> {
 
 fn make_cell(points: &[Point2], ring_ends: &[usize], x: f64, y: f64, half: f64) -> Cell {
     let distance = signed_distance(points, ring_ends, x, y);
-    Cell { x, y, half, distance, potential: distance + half * SQRT_2 }
+    Cell {
+        x,
+        y,
+        half,
+        distance,
+        potential: distance + half * SQRT_2,
+    }
 }
 
 /// Distance to the nearest edge of any ring: positive inside, negative outside.
@@ -276,7 +301,11 @@ fn signed_distance(points: &[Point2], ring_ends: &[usize], x: f64, y: f64) -> f6
                 inside = !inside;
             }
             let len2 = ex * ex + ey * ey;
-            let t = if len2 > 0.0 { ((px * ex + py * ey) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            let t = if len2 > 0.0 {
+                ((px * ex + py * ey) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let dx = px - t * ex;
             let dy = py - t * ey;
             nearest = nearest.min(dx * dx + dy * dy);
@@ -284,5 +313,9 @@ fn signed_distance(points: &[Point2], ring_ends: &[usize], x: f64, y: f64) -> f6
         }
         start = end;
     }
-    if inside { nearest.sqrt() } else { -nearest.sqrt() }
+    if inside {
+        nearest.sqrt()
+    } else {
+        -nearest.sqrt()
+    }
 }

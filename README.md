@@ -9,14 +9,16 @@ It is meant for GIS and BIM users in general, in any country. Each part starts f
 | Package | Role | Status |
 | :--- | :--- | :--- |
 | **`transfuse`** | CRS & geodesy: transverse Mercator projections for any ellipsoid and origin, with UTM and national grids such as the Japan Plane Rectangular CS (JGD2011, Zones I–XIX) as presets, meridian convergence & grid scale, geoid height interpolation, grid-square codes such as Japan Standard Mesh (JIS X 0410), and 2D Helmert / Umeyama + RANSAC alignment | Scaffolding |
-| **`marrow`** | Core 2D geometry kernel: robust predicates, polygons with holes, clearance/corridor width, polylabel, snapping/repair, R-tree spatial index, and polygon booleans | Planned |
+| **`marrow`** | Core 2D geometry kernel: robust predicates, polygons with holes, clearance/corridor width, polylabel, snapping/repair, R-tree spatial index, and polygon booleans | Scaffolding |
 | **`capillary`** | Multi-floor indoor & spatial network routing (Dijkstra/A*, live overlays), navmesh / Polyanya / funnel pathfinding, medial-axis walking networks, and map-matching topology | Planned |
 | **`fibrin`** | Constrained Delaunay triangulation (CDT), mesh cleanup/optimization, 3D extrusion/massing, and glTF/GLB & 3D Tiles geometry | Planned |
 | **`plasma`** | GIS, BIM & indoor interchange formats and policy-driven validation: reading IFC files (usable without the `atrium` package), GeoJSON, IMDF, WKB/WKT, DBF/Shapefile in any code page (CP932 included), CityGML with national profiles such as PLATEAU, and floor-name normalization with per-language rules | Planned |
 | **`atrium`** | High-level indoor BIM domain layer: canonical level models, vertical circulation topology (stairs, escalators, elevators), room/wall/opening graphs, and IFC/Revit handover on top of `plasma`'s IFC reading | Planned |
 | **`graft`** | Two-way C-ABI layer: outbound C11 headers (`cdylib` / `staticlib`) for Rust and .NET hosts, plus inbound wrappers over GEOS/GDAL/PROJ for legacy formats and differential oracles | Planned |
 
-So far `transfuse` converts only Japan's plane zones and fits drawings to map points. Job [A-6](.agents/jobs/A-6-any-transverse-mercator.md) opens the conversion to other countries.
+So far `transfuse` converts only Japan's plane zones and fits drawings to map points. Job [A-6](.agents/jobs/A-6-any-transverse-mercator.md) opens the conversion to other countries. `marrow` finds label points in polygons with holes.
+
+Parts are scored against plain Rust and [Kanizu](https://github.com/kanizu-org/kanizu), on speed and on how easily agents work with them. See [`compare/`](compare/README.md).
 
 ## Design Principles
 
