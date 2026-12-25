@@ -1,6 +1,6 @@
 # Task: write it
 
-Implement `label_point` as `SPEC.md` describes, in {language}. The public types and the function's signature are already in `{source}`. Keep them as they are.
+Implement {target} as `SPEC.md` describes, in {language}. The public types and function signatures are already in `{source}`. Keep them as they are.
 
 - Put the code in `{source}` and your tests in `{tests}`. The tests may use only public names, so that they could run against anyone's version of this function.
 - Use the {language} standard library only.

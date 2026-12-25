@@ -18,6 +18,7 @@ Kanizu is compared on results, speed and size only. Its code is older, does more
 |---|---|---|
 | `transfuse` plane zones | Latitude and longitude to map metres and back | [`plane/`](plane/README.md), from before this page: no counted ease-of-use scores |
 | `marrow` label points | Where a label, room tag or pin fits in a polygon | [`label/`](label/README.md) |
+| `capillary` shortest paths | Shortest paths, nearest targets and closed links in a weighted network | [`route/`](route/README.md) |
 
 ## What gets scored
 

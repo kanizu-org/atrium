@@ -1,0 +1,551 @@
+namespace capillary
+
+const UNREACHED: u32 = 0xFFFFFFFFu32
+const MAX_COUNT: u64 = 0xFFFFFFFFu64
+
+/// One link in a weighted network, joining node `from` to node `to`.
+///
+/// `cost` is a plain non-negative finite number in whatever unit or rule set the caller uses
+/// (metres, seconds, impedance). When `one_way` is `false`, the link may be traversed in both
+/// directions with the same `cost` and link index.
+@derive(Copy, Show)
+pub struct Link {
+    pub from: u32
+    pub to: u32
+    pub cost: f64
+    pub one_way: bool
+}
+
+/// Errors returned when building a `Network` or running a shortest-path query.
+@derive(Copy, Eq, Show)
+pub enum RouteError {
+    /// Link `link` had a negative, `NaN`, or infinite cost.
+    InvalidCost { link: u32 }
+    /// Node index `node` was `>= node_count`.
+    NodeOutOfRange { node: u32 }
+    /// Closed link index `link` was `>= link_count`.
+    LinkOutOfRange { link: u32 }
+    /// Node count, link count, or directed half-edge count exceeded `u32` limits.
+    TooLarge
+}
+
+/// A canonical shortest path from `start` to `target`.
+///
+/// `cost` is the total accumulated cost in the caller's unit (`0.0` when `start == target`).
+/// `nodes` starts with `start`, ends with `target`, and has length `links.len() + 1`.
+@derive(Eq, Show)
+pub struct Path {
+    pub start: u32
+    pub target: u32
+    pub cost: f64
+    pub nodes: Vec<u32>
+    pub links: Vec<u32>
+}
+
+@derive(Copy)
+priv struct HalfEdge {
+    to: u32
+    link: u32
+    cost: f64
+}
+
+@derive(Copy)
+priv struct HeapEntry {
+    cost: f64
+    hops: u32
+    start: u32
+    node: u32
+}
+
+@derive(Copy)
+priv struct NodeState {
+    dist: f64
+    hops: u32
+    start: u32
+    parent_node: u32
+    parent_link: u32
+}
+
+/// An immutable weighted directed/undirected network stored in compressed sparse row (CSR) form.
+///
+/// Nodes are numbered `0..node_count` and links are numbered `0..link_count`.
+pub struct Network {
+    nodes: u32
+    links: u32
+    offsets: Vec<u32>
+    edges: Vec<HalfEdge>
+}
+
+/// All-nodes shortest-path tree produced by `Network.shortest_from`.
+pub struct ShortestTree {
+    nodes: u32
+    states: Vec<NodeState>
+}
+
+priv fn unreached_state() -> NodeState {
+    NodeState {
+        dist: std.f64.INFINITY,
+        hops: UNREACHED,
+        start: UNREACHED,
+        parent_node: UNREACHED,
+        parent_link: UNREACHED,
+    }
+}
+
+priv fn entry_less(a: HeapEntry, b: HeapEntry) -> bool {
+    if a.cost != b.cost {
+        return a.cost < b.cost
+    }
+    if a.hops != b.hops {
+        return a.hops < b.hops
+    }
+    if a.start != b.start {
+        return a.start < b.start
+    }
+    a.node < b.node
+}
+
+priv fn heap_push(mut heap: Vec<HeapEntry>, item: HeapEntry) {
+    let idx = heap.len()
+    heap.push(item)
+    while idx > 0u64 {
+        let parent = (idx - 1u64) >> 1u64
+        let p = heap[parent]
+        if entry_less(item, p) {
+            heap[idx] = p
+            idx = parent
+        } else {
+            break
+        }
+    }
+    heap[idx] = item
+}
+
+priv fn heap_pop(mut heap: Vec<HeapEntry>) -> HeapEntry {
+    let top = heap[0u64]
+    let last = heap.pop() ?? top
+    let len = heap.len()
+    if len > 0u64 {
+        let idx = 0u64
+        while true {
+            let left = (idx << 1u64) + 1u64
+            if left >= len {
+                break
+            }
+            let right = left + 1u64
+            let best = if right < len && entry_less(heap[right], heap[left]) {
+                right
+            } else {
+                left
+            }
+            let child = heap[best]
+            if entry_less(child, last) {
+                heap[idx] = child
+                idx = best
+            } else {
+                break
+            }
+        }
+        heap[idx] = last
+    }
+    top
+}
+
+priv fn validate_nodes(ids: [u32], node_count: u32) -> () fails { RouteError } {
+    for id in ids {
+        if id >= node_count {
+            fail RouteError.NodeOutOfRange { node: id }
+        }
+    }
+}
+
+priv fn build_closed_bitset(closed: [u32], link_count: u32) -> Vec<u64> fails { RouteError } {
+    for c in closed {
+        if c >= link_count {
+            fail RouteError.LinkOutOfRange { link: c }
+        }
+    }
+    if closed.is_empty() {
+        return Vec.new<u64>()
+    }
+    let words = (link_count.to_u64() + 63u64) >> 6u64
+    let bits = Vec.filled<u64>(words, 0u64)
+    for c in closed {
+        let idx = c.to_u64() >> 6u64
+        let mask = 1u64 << (c.to_u64() & 63u64)
+        bits[idx] = bits[idx] | mask
+    }
+    bits
+}
+
+priv fn is_closed(bits: [u64], link: u32) -> bool {
+    if bits.is_empty() {
+        return false
+    }
+    let idx = link.to_u64() >> 6u64
+    let mask = 1u64 << (link.to_u64() & 63u64)
+    (bits[idx] & mask) != 0u64
+}
+
+priv fn reconstruct_path(target: u32, states: [NodeState]) -> Option<Path> {
+    let t = target.to_u64()
+    let st = states[t]
+    if st.hops == UNREACHED {
+        return .None
+    }
+    let hop_count = st.hops.to_u64()
+    let rev_nodes: Vec<u32> = Vec.with_capacity<u32>(hop_count + 1u64)
+    let rev_links: Vec<u32> = Vec.with_capacity<u32>(hop_count)
+    let cur = target
+    rev_nodes.push(cur)
+    for _ in 0u64..hop_count {
+        let s = states[cur.to_u64()]
+        rev_links.push(s.parent_link)
+        rev_nodes.push(s.parent_node)
+        cur = s.parent_node
+    }
+    let nodes: Vec<u32> = Vec.with_capacity<u32>(rev_nodes.len())
+    let n_len = rev_nodes.len()
+    for i in 0u64..n_len {
+        nodes.push(rev_nodes[n_len - 1u64 - i])
+    }
+    let links: Vec<u32> = Vec.with_capacity<u32>(rev_links.len())
+    let l_len = rev_links.len()
+    for i in 0u64..l_len {
+        links.push(rev_links[l_len - 1u64 - i])
+    }
+    .Some(Path {
+        start: st.start,
+        target,
+        cost: st.dist,
+        nodes: move nodes,
+        links: move links,
+    })
+}
+
+priv fn run_dijkstra(
+    net: Network,
+    starts: [u32],
+    closed_bits: [u64],
+    single_target: u32,
+    target_bits: [u64],
+) -> (ShortestTree, u32) {
+    let n = net.nodes.to_u64()
+    let states = Vec.filled<NodeState>(n, unreached_state())
+    let heap: Vec<HeapEntry> = Vec.with_capacity<HeapEntry>(starts.len())
+
+    for s in starts {
+        let si = s.to_u64()
+        if states[si].hops == UNREACHED {
+            states[si] = NodeState {
+                dist: 0.0,
+                hops: 0u32,
+                start: s,
+                parent_node: UNREACHED,
+                parent_link: UNREACHED,
+            }
+            heap_push(mut heap, HeapEntry { cost: 0.0, hops: 0u32, start: s, node: s })
+        }
+    }
+
+    let has_closed = !closed_bits.is_empty()
+    let has_target_set = !target_bits.is_empty()
+    let found = UNREACHED
+
+    while !heap.is_empty() {
+        let top = heap_pop(mut heap)
+        let u = top.node
+        let ui = u.to_u64()
+        let us = states[ui]
+        if top.cost != us.dist || top.hops != us.hops || top.start != us.start {
+            continue
+        }
+        if single_target != UNREACHED && u == single_target {
+            found = u
+            break
+        }
+        if has_target_set {
+            let tidx = ui >> 6u64
+            let tmask = 1u64 << (ui & 63u64)
+            if (target_bits[tidx] & tmask) != 0u64 {
+                found = u
+                break
+            }
+        }
+        let edge_start = net.offsets[ui].to_u64()
+        let edge_end = net.offsets[ui + 1u64].to_u64()
+        let next_hops = top.hops + 1u32
+        for ei in edge_start..edge_end {
+            let e = net.edges[ei]
+            if has_closed && is_closed(closed_bits, e.link) {
+                continue
+            }
+            let reach = top.cost + e.cost
+            let vi = e.to.to_u64()
+            let cur = states[vi]
+            if cur.hops == UNREACHED {
+                states[vi] = NodeState {
+                    dist: reach,
+                    hops: next_hops,
+                    start: top.start,
+                    parent_node: u,
+                    parent_link: e.link,
+                }
+                heap_push(mut heap, HeapEntry { cost: reach, hops: next_hops, start: top.start, node: e.to })
+            } else {
+                let key_better = if reach < cur.dist {
+                    true
+                } else if reach > cur.dist {
+                    false
+                } else if next_hops < cur.hops {
+                    true
+                } else if next_hops > cur.hops {
+                    false
+                } else {
+                    top.start < cur.start
+                }
+                if key_better {
+                    states[vi] = NodeState {
+                        dist: reach,
+                        hops: next_hops,
+                        start: top.start,
+                        parent_node: u,
+                        parent_link: e.link,
+                    }
+                    heap_push(mut heap, HeapEntry { cost: reach, hops: next_hops, start: top.start, node: e.to })
+                } else if reach == cur.dist && next_hops == cur.hops && top.start == cur.start {
+                    if u < cur.parent_node || (u == cur.parent_node && e.link < cur.parent_link) {
+                        states[vi] = NodeState {
+                            dist: cur.dist,
+                            hops: cur.hops,
+                            start: cur.start,
+                            parent_node: u,
+                            parent_link: e.link,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let tree = ShortestTree {
+        nodes: net.nodes,
+        states: move states,
+    }
+    (move tree, found)
+}
+
+/// Builds an immutable CSR `Network` with nodes `0..node_count` and links `0..links.len()`.
+///
+/// Link costs must be finite and `>= 0.0` (in the caller's units); `-0.0` is normalized to `+0.0`.
+/// Fails with `InvalidCost`, `NodeOutOfRange`, or `TooLarge` on invalid inputs.
+pub fn Network.build(node_count: u32, links: [Link]) -> Network fails { RouteError } {
+    if node_count == UNREACHED || links.len() >= MAX_COUNT {
+        fail RouteError.TooLarge
+    }
+    let n = node_count.to_u64()
+    let counts = Vec.filled<u32>(n, 0u32)
+    let total_half: u64 = 0u64
+
+    for i in 0u64..links.len() {
+        let l = links[i]
+        if !l.cost.is_finite() || l.cost < 0.0 {
+            fail RouteError.InvalidCost { link: i.to_u32() }
+        }
+        if l.from >= node_count {
+            fail RouteError.NodeOutOfRange { node: l.from }
+        }
+        if l.to >= node_count {
+            fail RouteError.NodeOutOfRange { node: l.to }
+        }
+        let fi = l.from.to_u64()
+        counts[fi] = counts[fi] + 1u32
+        total_half = total_half + 1u64
+        if !l.one_way && l.from != l.to {
+            let ti = l.to.to_u64()
+            counts[ti] = counts[ti] + 1u32
+            total_half = total_half + 1u64
+        }
+        if total_half > MAX_COUNT {
+            fail RouteError.TooLarge
+        }
+    }
+
+    let offsets = Vec.filled<u32>(n + 1u64, 0u32)
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        offsets[i] = acc.to_u32()
+        acc = acc + counts[i].to_u64()
+    }
+    offsets[n] = acc.to_u32()
+
+    let dummy = HalfEdge { to: 0u32, link: 0u32, cost: 0.0 }
+    let edges = Vec.filled<HalfEdge>(total_half, dummy)
+    let cursor = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        cursor.push(offsets[i])
+    }
+
+    for i in 0u64..links.len() {
+        let l = links[i]
+        let c = if l.cost == 0.0 { 0.0 } else { l.cost }
+        let lid = i.to_u32()
+        let fi = l.from.to_u64()
+        let pos_f = cursor[fi].to_u64()
+        edges[pos_f] = HalfEdge { to: l.to, link: lid, cost: c }
+        cursor[fi] = cursor[fi] + 1u32
+        if !l.one_way && l.from != l.to {
+            let ti = l.to.to_u64()
+            let pos_t = cursor[ti].to_u64()
+            edges[pos_t] = HalfEdge { to: l.from, link: lid, cost: c }
+            cursor[ti] = cursor[ti] + 1u32
+        }
+    }
+
+    Network {
+        nodes: node_count,
+        links: links.len().to_u32(),
+        offsets: move offsets,
+        edges: move edges,
+    }
+}
+
+/// Returns the number of nodes (`0..node_count`) in `net`.
+pub fn Network.node_count(net: Network) -> u32 {
+    net.nodes
+}
+
+/// Returns the number of links (`0..link_count`) in `net`.
+pub fn Network.link_count(net: Network) -> u32 {
+    net.links
+}
+
+/// Finds the canonical shortest path from any node in `starts` to `target`, skipping links in `closed`.
+///
+/// Costs are in the caller's unit. Ties break lexicographically by `(cost, hops, start, parent_node, parent_link)`.
+/// Returns `.None` if `starts` is empty or `target` is unreachable.
+pub fn Network.shortest_path(
+    net: Network,
+    starts: [u32],
+    target: u32,
+    closed: [u32],
+) -> Option<Path> fails { RouteError } {
+    validate_nodes(starts, net.nodes)?
+    if target >= net.nodes {
+        fail RouteError.NodeOutOfRange { node: target }
+    }
+    let closed_bits = build_closed_bitset(closed, net.links)?
+    if starts.is_empty() {
+        return .None
+    }
+    let empty_targets: Vec<u64> = Vec.new<u64>()
+    let (tree, found) = run_dijkstra(net, starts, closed_bits.view_of(), target, empty_targets.view_of())
+    if found == UNREACHED {
+        return .None
+    }
+    reconstruct_path(found, tree.states.view_of())
+}
+
+/// Finds the canonical shortest path from any node in `starts` to the nearest reachable node in `targets`,
+/// skipping links in `closed`.
+///
+/// Among reachable targets, minimizes `(cost, hops, start, target)` lexicographically.
+/// Returns `.None` if `starts` or `targets` is empty or no target is reachable.
+pub fn Network.nearest_target(
+    net: Network,
+    starts: [u32],
+    targets: [u32],
+    closed: [u32],
+) -> Option<Path> fails { RouteError } {
+    validate_nodes(starts, net.nodes)?
+    validate_nodes(targets, net.nodes)?
+    let closed_bits = build_closed_bitset(closed, net.links)?
+    if starts.is_empty() || targets.is_empty() {
+        return .None
+    }
+    let words = (net.nodes.to_u64() + 63u64) >> 6u64
+    let target_bits = Vec.filled<u64>(words, 0u64)
+    for t in targets {
+        let idx = t.to_u64() >> 6u64
+        let mask = 1u64 << (t.to_u64() & 63u64)
+        target_bits[idx] = target_bits[idx] | mask
+    }
+    let (tree, found) = run_dijkstra(net, starts, closed_bits.view_of(), UNREACHED, target_bits.view_of())
+    if found == UNREACHED {
+        return .None
+    }
+    reconstruct_path(found, tree.states.view_of())
+}
+
+/// Computes the canonical shortest-path tree from `starts` to every reachable node in `net`,
+/// skipping links in `closed` without rebuilding `net`.
+pub fn Network.shortest_from(
+    net: Network,
+    starts: [u32],
+    closed: [u32],
+) -> ShortestTree fails { RouteError } {
+    validate_nodes(starts, net.nodes)?
+    let closed_bits = build_closed_bitset(closed, net.links)?
+    let empty_targets: Vec<u64> = Vec.new<u64>()
+    let (tree, _) = run_dijkstra(net, starts, closed_bits.view_of(), UNREACHED, empty_targets.view_of())
+    tree
+}
+
+/// Returns the number of nodes in the network that produced `tree`.
+pub fn ShortestTree.node_count(tree: ShortestTree) -> u32 {
+    tree.nodes
+}
+
+/// Returns the shortest cost from `starts` to `target` in the caller's unit, or `.None` if unreachable.
+pub fn ShortestTree.cost_to(tree: ShortestTree, target: u32) -> Option<f64> fails { RouteError } {
+    if target >= tree.nodes {
+        fail RouteError.NodeOutOfRange { node: target }
+    }
+    let st = tree.states[target.to_u64()]
+    if st.hops == UNREACHED {
+        .None
+    } else {
+        .Some(st.dist)
+    }
+}
+
+/// Reconstructs the canonical shortest path from `starts` to `target`, or `.None` if unreachable.
+pub fn ShortestTree.path_to(tree: ShortestTree, target: u32) -> Option<Path> fails { RouteError } {
+    if target >= tree.nodes {
+        fail RouteError.NodeOutOfRange { node: target }
+    }
+    reconstruct_path(target, tree.states.view_of())
+}
+
+/// Returns the canonical shortest path to the nearest reachable node in `targets`, or `.None` if none is reachable.
+pub fn ShortestTree.nearest_of(tree: ShortestTree, targets: [u32]) -> Option<Path> fails { RouteError } {
+    validate_nodes(targets, tree.nodes)?
+    let best = UNREACHED
+    for t in targets {
+        let st = tree.states[t.to_u64()]
+        if st.hops == UNREACHED {
+            continue
+        }
+        if best == UNREACHED {
+            best = t
+        } else {
+            let bs = tree.states[best.to_u64()]
+            let better = if st.dist != bs.dist {
+                st.dist < bs.dist
+            } else if st.hops != bs.hops {
+                st.hops < bs.hops
+            } else if st.start != bs.start {
+                st.start < bs.start
+            } else {
+                t < best
+            }
+            if better {
+                best = t
+            }
+        }
+    }
+    if best == UNREACHED {
+        return .None
+    }
+    reconstruct_path(best, tree.states.view_of())
+}

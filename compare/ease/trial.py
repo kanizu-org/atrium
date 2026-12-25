@@ -47,8 +47,25 @@ def part_of(name):
     return json.loads((ROOT / "compare" / name / "part.json").read_text())
 
 
-def fill(text, language, part):
-    for key, value in {**WORDS[language], "source": part["source"], "tests": part["tests"]}.items():
+def fill(text, language, part, meta=None):
+    meta = meta or {}
+    lang_extra = {
+        "int_type": "u64" if language == "blood" else "usize",
+        "none_lit": ".None" if language == "blood" else "None",
+        "some_prefix": ".Some" if language == "blood" else "Some",
+        "slice_type": "[u8]" if language == "blood" else "&[u8]",
+        "u32_slice": "[u32]" if language == "blood" else "&[u32]",
+        "inf_lit": "std.f64.INFINITY" if language == "blood" else "f64::INFINITY",
+    }
+    values = {
+        **WORDS[language],
+        **lang_extra,
+        "source": part["source"],
+        "tests": part["tests"],
+        "target": meta.get("target", "`label_point`"),
+        "summary": meta.get("summary", "finds label points for polygons"),
+    }
+    for key, value in values.items():
         text = text.replace("{%s}" % key, value)
     return text.replace("{{", "{").replace("}}", "}")
 
@@ -60,7 +77,8 @@ def copy_package(part, to):
 
 
 def new(name, task, language, folder):
-    part = part_of(name)[language]
+    meta = part_of(name)
+    part = meta[language]
     here = ROOT / "compare" / name
     folder = Path(folder).resolve()
     if folder.is_relative_to(ROOT):
@@ -71,8 +89,8 @@ def new(name, task, language, folder):
     else:
         copy_package(part, folder)
         for page in ("QUESTIONS.md", "CHANGE.md"):
-            (folder / page).write_text(fill((here / "change" / page).read_text(), language, part))
-    (folder / "TASK.md").write_text(fill((EASE / f"{task}.md").read_text(), language, part))
+            (folder / page).write_text(fill((here / "change" / page).read_text(), language, part, meta))
+    (folder / "TASK.md").write_text(fill((EASE / f"{task}.md").read_text(), language, part, meta))
     (folder / "trial.json").write_text(json.dumps({"part": name, "task": task, "language": language}) + "\n")
     tool = "blood" if language == "blood" else "cargo"
     script = folder / tool

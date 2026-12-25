@@ -1,7 +1,7 @@
 ---
 id: A-10
 title: capillary finds shortest paths in a network, scored against Rust and Kanizu
-status: claimed
+status: done
 waits_on: A-8
 agent: Antigravity, 2026-12-25T15:32:24Z
 ---

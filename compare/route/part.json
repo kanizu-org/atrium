@@ -1,0 +1,26 @@
+{
+  "target": "`Network` and `ShortestTree`",
+  "summary": "finds shortest paths in a weighted network",
+  "blood": {
+    "package": "packages/capillary",
+    "source": "route.blood",
+    "tests": "route_tests.blood",
+    "acceptance": "packages/capillary/route_acceptance_tests.blood",
+    "change_acceptance": "compare/route/change/max_cost_tests.blood",
+    "edit": [
+      "let heap: Vec<HeapEntry> = Vec.with_capacity<HeapEntry>(starts.len())\n",
+      "let heap: Vec<HeapEntry> = Vec.with_capacity<HeapEntry>(starts.len() + 1u64)\n"
+    ]
+  },
+  "rust": {
+    "package": "compare/route/rust",
+    "source": "src/lib.rs",
+    "tests": "tests/route.rs",
+    "acceptance": "compare/route/rust/tests/acceptance.rs",
+    "change_acceptance": "compare/route/change/max_cost.rs",
+    "edit": [
+      "        let mut heap = BinaryHeap::with_capacity(starts.len());\n",
+      "        let mut heap = BinaryHeap::with_capacity(starts.len() + 1);\n"
+    ]
+  }
+}
