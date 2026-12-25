@@ -1,7 +1,7 @@
 ---
 id: A-11
 title: plasma reads STEP files, the text format of IFC, scored against Rust
-status: claimed
+status: done
 waits_on:
 agent: Claude Code, 2026-12-25T21:35:00Z
 ---

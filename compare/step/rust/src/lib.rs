@@ -44,8 +44,8 @@ pub struct StepEntity {
     pub records: Vec<StepRecord>,
 }
 
-/// A whole STEP file.
-#[derive(Debug, Clone, PartialEq)]
+/// A whole STEP file. Two are equal when they hold the same, wherever it stands in the text.
+#[derive(Debug, Clone)]
 pub struct StepFile {
     pub header: Vec<StepRecord>,
     /// The numbered records of all data sections, in file order.
@@ -110,6 +110,12 @@ pub fn read_step(bytes: &[u8]) -> Result<StepFile, StepError> {
         return Err(StepError { kind: StepErrorKind::DuplicateId, at });
     }
     result.map(|()| file)
+}
+
+impl PartialEq for StepFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.header == other.header && self.entities == other.entities
+    }
 }
 
 impl StepFile {
@@ -437,17 +443,41 @@ impl Reader<'_> {
         }
         self.at += 1;
         self.more_digits()?;
+        let mut exponent = None;
         if self.byte()? == b'E' {
             self.at += 1;
+            exponent = Some(self.at);
             if matches!(self.byte()?, b'-' | b'+') {
                 self.at += 1;
             }
             self.digits()?;
         }
-        match self.parse::<f64>(start) {
-            Some(x) if x.is_finite() => Ok(StepValue::Real(x)),
-            _ => Err(too_large),
-        }
+        let x = match exponent {
+            // Rust's own parser cuts off exponents this long, which only matters when as many
+            // zeros make up for them.
+            Some(from) if self.at - from > 5 && from - start > 1000 => self.long_real(start, from),
+            _ => self.parse(start),
+        };
+        x.filter(|x: &f64| x.is_finite()).map(StepValue::Real).ok_or(too_large)
+    }
+
+    /// The real from `start` to here, whose exponent starts at `exponent`, with the point moved to
+    /// behind its first digit that isn't 0.
+    fn long_real(&self, start: usize, exponent: usize) -> Option<f64> {
+        let text = str::from_utf8(&self.bytes[start..exponent - 1]).ok()?;
+        let digits = text.trim_start_matches(['+', '-']);
+        let sign = if text.starts_with('-') { "-" } else { "" };
+        let Some(first) = digits.find(|c| matches!(c, '1'..='9')) else {
+            return format!("{sign}0").parse().ok();
+        };
+        let point = digits.find('.')?;
+        let moved = if first < point { (point - first - 1) as i128 } else { point as i128 - first as i128 };
+        // An exponent too long for this can't be made up for by any file.
+        let whole = self.parse::<i128>(exponent);
+        let negative = self.bytes[exponent] == b'-';
+        let exponent = whole.unwrap_or(if negative { i128::MIN / 2 } else { i128::MAX / 2 }) + moved;
+        let rest = digits[first + 1..].replace('.', "");
+        format!("{sign}{}.{rest}E{}", &digits[first..=first], exponent.clamp(-9999, 9999)).parse().ok()
     }
 
     fn binary(&mut self) -> Result<String, StepError> {

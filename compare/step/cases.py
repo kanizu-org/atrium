@@ -9,6 +9,8 @@ its values against IfcOpenShell on two whole IFC files: one that IfcOpenShell wr
 with every kind of value and text. IfcOpenShell doesn't say where an error is, so the error cases
 rest on SPEC.md alone.
 """
+import decimal
+import math
 import re
 import struct
 import sys
@@ -213,7 +215,7 @@ class Read:
             if self.byte() in b"+-":
                 self.at += 1
             self.match(re.compile(rb"[0-9]+"))
-        number = float(self.data[start : self.at])
+        number = nearest(self.data[start : self.at].decode())
         if number in (float("inf"), float("-inf")):
             raise Wrong("InvalidNumber", start)
         return ("real", number)
@@ -283,6 +285,19 @@ class Read:
             return bytes.fromhex(found[1].decode()).decode(codec)
         except UnicodeDecodeError:
             raise invalid
+
+
+def nearest(text):
+    """The closest float. Through Decimal, whose exponent isn't cut short."""
+    digits, _, exponent = text.partition("E")
+    if not digits.strip("+-.0"):
+        return float(digits)
+    if abs(int(exponent or 0)) > 10**7:
+        return math.copysign(math.inf if int(exponent) > 0 else 0.0, float(digits[0] + "1") if digits[0] in "+-" else 1.0)
+    return float(decimal.Decimal(digits).scaleb(int(exponent or 0), CONTEXT))
+
+
+CONTEXT = decimal.Context(prec=2000000, Emin=-(10**9), Emax=10**9)
 
 
 def missing_refs(file):
@@ -393,6 +408,14 @@ READS = {
         record(b"1.,-0.5,+2.25,1.5E-3,1.E3,1.E+3,0.1,0.30000000000000004,00012.50,-0."),
         record(b"3.14159265358979323846264338327950288,9007199254740993.,9007199254740992.99999999,123456789012345678901234567890."),
         record(b"1.7976931348623157E308,4.9E-324,2.4703282292062327E-324,2.4703282292062328E-324,1.E-400,2.2250738585072011E-308,-1.E-9999999999,0.E99999999999"),
+    ],
+    "reals with a million digits": [
+        record(b"0." + b"0" * 1000000 + b"25E1000001"),
+        record(b"-25" + b"0" * 1000000 + b".E-1000001"),
+        record(b"0." + b"0" * 100000 + b"1"),
+        record(b"-0." + b"0" * 2000 + b"E99999999999999999999999999999999999999999"),
+        record(b"0." + b"0" * 2000 + b"1E-99999999999999999999999999999999999999999"),
+        record(b"9007199254740993." + b"0" * 5000 + b"1"),
     ],
     "record numbers up to the limit": [
         data(b"#18446744073709551615=A(#18446744073709551615,#0,#007);#0=B();#007=C();"),
@@ -536,6 +559,8 @@ ERRORS = {
         record(b"1.7976931348623159E308"),
         record(b"1.E99999999999999999999"),
         record(b"9" * 400 + b"."),
+        record(b"1" + b"0" * 2000 + b".E1000000"),
+        record(b"1" + b"0" * 2000 + b".E99999999999999999999999999999999999999999"),
         record(b"#18446744073709551616"),
         record(b"#99999999999999999999999"),
         data(b"#18446744073709551616=A();"),
@@ -676,7 +701,7 @@ def swaps_digest():
 
 def literal(data, language):
     """`data` as an expression of type bytes. Long runs of one piece are written as a repeat."""
-    if run := re.search(rb"(\(|A\()\1{999,}", data):
+    if run := re.search(rb"(\(|A\(|0)\1{999,}", data):
         piece, count = run[1], len(run[0]) // len(run[1])
         close = b")" if b")" * count in data else b""
         after = data[run.end() :].removeprefix(close * count)

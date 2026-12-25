@@ -31,7 +31,7 @@ The whole file as bytes.
 
 **Blanks** are spaces, tabs, carriage returns, line feeds and comments (`/*` up to the next `*/`). They may stand between any two tokens, and before the first and after the last. They may not stand inside a token. The tokens are: each of the fixed words above without its `;`, record numbers with their `#`, names, values that aren't lists, and the characters `;` `=` `(` `)` `,`.
 
-**A header record** is a name and a parameter list. **A numbered record** is `#`, a number, `=`, and then either one name and parameter list, or several of them side by side inside one pair of brackets, as in `#5=(NAMED_UNIT(*)SI_UNIT($,.METRE.));`.
+**A header record** is a name and a parameter list. **A numbered record** is `#`, a number, `=`, and then either one name and parameter list, or one or more of them side by side inside one pair of brackets, as in `#5=(NAMED_UNIT(*)SI_UNIT($,.METRE.));`.
 
 **A name** is an optional `!`, then `A` to `Z` or `_`, then any number of `A` to `Z`, `0` to `9` or `_`.
 
@@ -47,7 +47,7 @@ The whole file as bytes.
 | `*` | `Derived` |
 | `#12` | `Ref`: a record number |
 | `-12`, `+3`, `0` | `Integer`: an optional sign and digits, from -9223372036854775808 to 9223372036854775807 |
-| `1.`, `-0.5`, `1.5E-3` | `Real`: an optional sign, one or more digits, `.`, any number of digits, and maybe `E`, an optional sign and one or more digits. The value is the closest 64-bit float. One too large for that is an error |
+| `1.`, `-0.5`, `1.5E-3` | `Real`: an optional sign, one or more digits, `.`, any number of digits, and maybe `E`, an optional sign and one or more digits. The value is the closest 64-bit float, however many digits there are. One too large for that is an error |
 | `'text'` | `Text`, decoded as below |
 | `.STANDARD.` | `Enum`: a `.`, a name without `!`, and a `.`. The dots are not part of the value |
 | `"0AF"` | `Binary`: a `"`, a digit from `0` to `3`, any number of `0` to `9` and `A` to `F`, and a `"`. The quotes are not part of the value |
