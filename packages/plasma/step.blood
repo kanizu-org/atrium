@@ -1,0 +1,668 @@
+namespace plasma
+
+/// How deep lists and typed values may be nested in a STEP file. The parameter list of a
+/// record is the first level.
+pub const STEP_MAX_DEPTH: u64 = 64u64
+
+/// One value in a STEP record.
+@derive(Eq, Show)
+pub enum StepValue {
+    /// `$`: left out.
+    Null
+    /// `*`: worked out from other values.
+    Derived
+    /// `#12`: the number of another record.
+    Ref(u64)
+    /// `42`
+    Integer(i64)
+    /// `4.2E1`
+    Real(f64)
+    /// `'text'`, decoded.
+    Text(str)
+    /// `.STANDARD.`, without the dots.
+    Enum(str)
+    /// `"0AF"`, without the quotes.
+    Binary(str)
+    /// `(1.,2.)`
+    List(Vec<StepValue>)
+    /// `IFCLABEL('x')`
+    Typed { name: str, value: Box<StepValue> }
+}
+
+/// A name and its values, such as `IFCDIRECTION((0.,0.,1.))`.
+@derive(Eq, Show)
+pub struct StepRecord {
+    pub name: str
+    pub values: Vec<StepValue>
+}
+
+/// A numbered record. It has several `records` only when the file gives several side by side
+/// inside one pair of brackets.
+@derive(Eq, Show)
+pub struct StepEntity {
+    pub id: u64
+    pub records: Vec<StepRecord>
+}
+
+/// A whole STEP file.
+pub struct StepFile {
+    pub header: Vec<StepRecord>
+    /// The numbered records of all data sections, in file order.
+    pub entities: Vec<StepEntity>
+    priv index: Vec<StepIndex>
+}
+
+// Where to find a record number. The list is sorted by number instead of hashed, because a file
+// from a stranger could hold numbers chosen to fall together in a `Map`.
+@derive(Copy)
+priv struct StepIndex {
+    id: u64
+    // Position in `entities`.
+    entity: u64
+    // Position of its `#` in the file.
+    at: u64
+}
+
+/// What is wrong with a STEP file.
+@derive(Copy, Eq, Show)
+pub enum StepErrorKind {
+    /// The input ends too soon.
+    UnexpectedEnd
+    /// A byte that can't come next.
+    UnexpectedCharacter
+    /// An integer, real or record number that is too large.
+    InvalidNumber
+    /// A bad escape, a character that doesn't exist, or bytes that aren't UTF-8 inside text.
+    InvalidText
+    /// A record number that was already used.
+    DuplicateId
+    /// Lists and typed values nested more than `STEP_MAX_DEPTH` deep.
+    TooDeep
+}
+
+/// What is wrong with a STEP file, and where.
+@derive(Copy, Eq, Show)
+pub struct StepError {
+    pub kind: StepErrorKind
+    /// Position of the byte, counted from 0.
+    pub at: u64
+}
+
+/// Reads a STEP file (ISO 10303-21, clear text encoding), the text format of IFC.
+///
+/// It reads records and values and knows nothing of what they mean. The input is not trusted:
+/// anything that isn't a STEP file is an error that says where.
+pub fn read_step(bytes: [u8]) -> StepFile fails { StepError } {
+    let file = StepFile { header: [], entities: [], index: [] }
+    let wrong: Option<StepError> = .None
+    try {
+        read_sections(bytes, mut file)?
+    } catch {
+        error => wrong = .Some(error),
+    }
+    // Only now can a number that was used twice show up. It stands before whatever else is wrong.
+    if sort_index(mut file.index) is .Some(at) {
+        fail StepError { kind: .DuplicateId, at }
+    }
+    if wrong is .Some(error) {
+        fail error
+    }
+    file
+}
+
+// Sorts by number and answers where the first repeated number of the file stands.
+priv fn sort_index(mut index: Vec<StepIndex>) -> Option<u64> {
+    index.sort_by({ a, b => if a.id == b.id { a.at.cmp(b.at) } else { a.id.cmp(b.id) } })
+    let first: Option<u64> = .None
+    for i in 1u64..index.len() {
+        if index[i].id == index[i - 1u64].id && index[i].at < (first ?? u64.MAX) {
+            first = .Some(index[i].at)
+        }
+    }
+    first
+}
+
+priv fn read_sections(bytes: [u8], mut file: StepFile) fails { StepError } {
+    let at: u64 = 0u64
+    expect_word(bytes, mut at, "ISO-10303-21")?
+    expect_byte(bytes, mut at, ';')?
+    expect_word(bytes, mut at, "HEADER")?
+    expect_byte(bytes, mut at, ';')?
+    loop () {
+        let name = read_name(bytes, mut at)?
+        if name == "ENDSEC" {
+            break
+        }
+        let values = read_list(bytes, mut at, 1u64)?
+        file.header.push(StepRecord { name, values })
+        expect_byte(bytes, mut at, ';')?
+        continue()
+    }
+    expect_byte(bytes, mut at, ';')?
+
+    expect_word(bytes, mut at, "DATA")?
+    expect_byte(bytes, mut at, ';')?
+    loop () {
+        // Inside a data section: another record, or its end.
+        if peek(bytes, mut at)? == '#' {
+            let start = at
+            let id = read_id(bytes, mut at)?
+            file.index.push(StepIndex { id, entity: file.entities.len(), at: start })
+            let records = read_records(bytes, mut at)?
+            file.entities.push(StepEntity { id, records })
+            continue()
+        }
+        expect_word(bytes, mut at, "ENDSEC")?
+        expect_byte(bytes, mut at, ';')?
+        // After it: another data section, or the end of the file.
+        if peek(bytes, mut at)? == 'D' {
+            expect_word(bytes, mut at, "DATA")?
+            expect_byte(bytes, mut at, ';')?
+            continue()
+        }
+        break
+    }
+    expect_word(bytes, mut at, "END-ISO-10303-21")?
+    expect_byte(bytes, mut at, ';')?
+    skip_blanks(bytes, mut at)?
+    if at < bytes.len() {
+        fail unexpected(at)
+    }
+}
+
+/// The entity with this number, or `.None`.
+pub fn StepFile.find(file: StepFile, id: u64) -> Option<view StepEntity> {
+    let place = find_place(file.index.view_of(), id) ?? { return .None }
+    file.entities.get_view(file.index[place].entity)
+}
+
+priv fn find_place(index: [StepIndex], id: u64) -> Option<u64> {
+    let place = index.partition_point({ entry => entry.id < id })
+    if place < index.len() && index[place].id == id { .Some(place) } else { .None }
+}
+
+/// Numbers of the entities where any record has exactly this name, in file order.
+pub fn StepFile.ids_of_type(file: StepFile, name: str) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for entity in file.entities {
+        for record in entity.records {
+            if record.name == name {
+                ids.push(entity.id)
+                break
+            }
+        }
+    }
+    ids
+}
+
+/// Every number that a value of an entity refers to but no entity has. Rising, each once.
+pub fn StepFile.missing_refs(file: StepFile) -> Vec<u64> {
+    let missing: Vec<u64> = []
+    for entity in file.entities {
+        for record in entity.records {
+            collect_missing(file.index.view_of(), record.values.view_of(), mut missing)
+        }
+    }
+    missing.sort()
+    let kept: Vec<u64> = []
+    for id in missing {
+        if kept.len() == 0u64 || kept[kept.len() - 1u64] != id {
+            kept.push(id)
+        }
+    }
+    kept
+}
+
+priv fn collect_missing(index: [StepIndex], values: [StepValue], mut missing: Vec<u64>) {
+    for value in values {
+        match value {
+            .Ref(id) => {
+                if find_place(index, id) is .None {
+                    missing.push(id)
+                }
+            }
+            .List(items) => collect_missing(index, items.view_of(), mut missing),
+            .Typed { value, .. } => collect_missing(index, value.view_of(), mut missing),
+            _ => {}
+        }
+    }
+}
+
+priv fn unexpected(at: u64) -> StepError {
+    StepError { kind: .UnexpectedCharacter, at }
+}
+
+// Moves past spaces, tabs, line ends and comments.
+priv fn skip_blanks(bytes: [u8], mut at: u64) fails { StepError } {
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+            at += 1u64
+            continue
+        }
+        if b != '/' {
+            return
+        }
+        if at + 1u64 == bytes.len() {
+            fail ended(bytes)
+        }
+        if bytes[at + 1u64] != '*' {
+            fail unexpected(at)
+        }
+        let close = std.bytes.find(bytes, at + 2u64, bytes.len(), b"*/")
+        if close == bytes.len() {
+            fail ended(bytes)
+        }
+        at = close + 2u64
+    }
+}
+
+priv fn ended(bytes: [u8]) -> StepError {
+    StepError { kind: .UnexpectedEnd, at: bytes.len() }
+}
+
+// The byte at `at`, inside a token.
+priv fn byte_at(bytes: [u8], at: u64) -> u8 fails { StepError } {
+    if at >= bytes.len() {
+        fail ended(bytes)
+    }
+    bytes[at]
+}
+
+// The next byte that isn't blank, without taking it.
+priv fn peek(bytes: [u8], mut at: u64) -> u8 fails { StepError } {
+    skip_blanks(bytes, mut at)?
+    byte_at(bytes, at)?
+}
+
+priv fn expect_byte(bytes: [u8], mut at: u64, wanted: u8) fails { StepError } {
+    if peek(bytes, mut at)? != wanted {
+        fail unexpected(at)
+    }
+    at += 1u64
+}
+
+priv fn expect_word(bytes: [u8], mut at: u64, word: str) fails { StepError } {
+    skip_blanks(bytes, mut at)?
+    for wanted in std.bytes.of_str(word) {
+        if byte_at(bytes, at)? != wanted {
+            fail unexpected(at)
+        }
+        at += 1u64
+    }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_name_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn read_name(bytes: [u8], mut at: u64) -> str fails { StepError } {
+    let start = at
+    if peek(bytes, mut at)? == '!' {
+        start = at
+        at += 1u64
+    } else {
+        start = at
+    }
+    end_of_name(bytes, mut at)?
+    text_of(bytes, start, at)
+}
+
+// Moves past a name without `!`. The byte after it must exist.
+priv fn end_of_name(bytes: [u8], mut at: u64) fails { StepError } {
+    if !is_name_start(byte_at(bytes, at)?) {
+        fail unexpected(at)
+    }
+    loop () {
+        at += 1u64
+        let b = byte_at(bytes, at)?
+        if is_name_start(b) || is_digit(b) {
+            continue()
+        }
+        break
+    }
+}
+
+// Bytes that are known to be ASCII, as text.
+priv fn text_of(bytes: [u8], from: u64, to: u64) -> str {
+    std.text.from_utf8_lossy(bytes[from..to])
+}
+
+priv fn end_of_digits(bytes: [u8], mut at: u64) fails { StepError } {
+    while is_digit(byte_at(bytes, at)?) {
+        at += 1u64
+    }
+}
+
+// `#` and a number. The caller has seen the `#`.
+priv fn read_id(bytes: [u8], mut at: u64) -> u64 fails { StepError } {
+    let start = at
+    at += 1u64
+    if !is_digit(byte_at(bytes, at)?) {
+        fail unexpected(at)
+    }
+    let id = 0u64
+    let fits = true
+    loop () {
+        let digit = byte_at(bytes, at)?
+        if !is_digit(digit) {
+            break
+        }
+        let ones = (digit - '0').to_u64()
+        fits = fits && id <= (u64.MAX - ones) / 10u64
+        if fits {
+            id = id * 10u64 + ones
+        }
+        at += 1u64
+        continue()
+    }
+    if !fits {
+        fail StepError { kind: .InvalidNumber, at: start }
+    }
+    id
+}
+
+// The rest of an entity after its number, from `=` to `;`.
+priv fn read_records(bytes: [u8], mut at: u64) -> Vec<StepRecord> fails { StepError } {
+    expect_byte(bytes, mut at, '=')?
+    let records: Vec<StepRecord> = []
+    if peek(bytes, mut at)? == '(' {
+        at += 1u64
+        loop () {
+            records.push(read_record(bytes, mut at)?)
+            if peek(bytes, mut at)? != ')' {
+                continue()
+            }
+            at += 1u64
+            break
+        }
+    } else {
+        records.push(read_record(bytes, mut at)?)
+    }
+    expect_byte(bytes, mut at, ';')?
+    records
+}
+
+priv fn read_record(bytes: [u8], mut at: u64) -> StepRecord fails { StepError } {
+    let name = read_name(bytes, mut at)?
+    let values = read_list(bytes, mut at, 1u64)?
+    StepRecord { name, values }
+}
+
+// Takes the `(` of a list or typed value that is at level `depth`.
+priv fn open_bracket(bytes: [u8], mut at: u64, depth: u64) fails { StepError } {
+    if peek(bytes, mut at)? != '(' {
+        fail unexpected(at)
+    }
+    if depth > STEP_MAX_DEPTH {
+        fail StepError { kind: .TooDeep, at }
+    }
+    at += 1u64
+}
+
+priv fn read_list(bytes: [u8], mut at: u64, depth: u64) -> Vec<StepValue> fails { StepError } {
+    open_bracket(bytes, mut at, depth)?
+    let values: Vec<StepValue> = []
+    if peek(bytes, mut at)? == ')' {
+        at += 1u64
+        return values
+    }
+    loop () {
+        values.push(read_value(bytes, mut at, depth)?)
+        let b = peek(bytes, mut at)?
+        if b == ',' {
+            at += 1u64
+            continue()
+        }
+        if b != ')' {
+            fail unexpected(at)
+        }
+        at += 1u64
+        break
+    }
+    values
+}
+
+// Reads one value inside a list at level `depth`.
+priv fn read_value(bytes: [u8], mut at: u64, depth: u64) -> StepValue fails { StepError } {
+    let b = peek(bytes, mut at)?
+    if b == '#' {
+        return .Ref(read_id(bytes, mut at)?)
+    }
+    if is_digit(b) || b == '-' || b == '+' {
+        return read_number(bytes, mut at)?
+    }
+    if b == '\'' {
+        return .Text(read_text(bytes, mut at)?)
+    }
+    if b == '$' {
+        at += 1u64
+        return .Null
+    }
+    if b == '*' {
+        at += 1u64
+        return .Derived
+    }
+    if b == '(' {
+        return .List(read_list(bytes, mut at, depth + 1u64)?)
+    }
+    if b == '.' {
+        let from = at + 1u64
+        at = from
+        end_of_name(bytes, mut at)?
+        if bytes[at] != '.' {
+            fail unexpected(at)
+        }
+        at += 1u64
+        return .Enum(text_of(bytes, from, at - 1u64))
+    }
+    if b == '"' {
+        return .Binary(read_binary(bytes, mut at)?)
+    }
+    let name = read_name(bytes, mut at)?
+    open_bracket(bytes, mut at, depth + 1u64)?
+    let value = read_value(bytes, mut at, depth + 1u64)?
+    expect_byte(bytes, mut at, ')')?
+    .Typed { name, value: Box.new(move value) }
+}
+
+priv fn read_number(bytes: [u8], mut at: u64) -> StepValue fails { StepError } {
+    let start = at
+    if bytes[at] == '-' || bytes[at] == '+' {
+        at += 1u64
+    }
+    if !is_digit(byte_at(bytes, at)?) {
+        fail unexpected(at)
+    }
+    end_of_digits(bytes, mut at)?
+    // Neither parser takes a `+`.
+    let from = if bytes[start] == '+' { start + 1u64 } else { start }
+    if bytes[at] != '.' {
+        let n = std.num.parse_i64_bytes(bytes[from..at])
+            ?? { fail StepError { kind: .InvalidNumber, at: start } }
+        return .Integer(n)
+    }
+    at += 1u64
+    end_of_digits(bytes, mut at)?
+    if bytes[at] == 'E' {
+        at += 1u64
+        let sign = byte_at(bytes, at)?
+        if sign == '-' || sign == '+' {
+            at += 1u64
+        }
+        if !is_digit(byte_at(bytes, at)?) {
+            fail unexpected(at)
+        }
+        end_of_digits(bytes, mut at)?
+    }
+    let x = std.num.parse_f64_bytes(bytes[from..at])
+        ?? { fail StepError { kind: .InvalidNumber, at: start } }
+    if !x.is_finite() {
+        fail StepError { kind: .InvalidNumber, at: start }
+    }
+    .Real(x)
+}
+
+priv fn read_binary(bytes: [u8], mut at: u64) -> str fails { StepError } {
+    at += 1u64
+    let from = at
+    let first = byte_at(bytes, at)?
+    if first < '0' || first > '3' {
+        fail unexpected(at)
+    }
+    at += 1u64
+    loop () {
+        let b = byte_at(bytes, at)?
+        if hex_digit(b) is .Some(_) {
+            at += 1u64
+            continue()
+        }
+        if b != '"' {
+            fail unexpected(at)
+        }
+        break
+    }
+    at += 1u64
+    text_of(bytes, from, at - 1u64)
+}
+
+priv fn hex_digit(b: u8) -> Option<u32> {
+    if is_digit(b) {
+        return .Some((b - '0').to_u32())
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some((b - 'A').to_u32() + 10u32)
+    }
+    .None
+}
+
+// Text from its opening `'`, which the caller has seen, past its closing one.
+priv fn read_text(bytes: [u8], mut at: u64) -> str fails { StepError } {
+    at += 1u64
+    let out = std.text.Builder.new()
+    loop () {
+        // Everything up to the next special byte stands for itself.
+        let from = at
+        while at < bytes.len() && bytes[at] >= ' ' && bytes[at] != '\'' && bytes[at] != '\\' {
+            at += 1u64
+        }
+        let special = byte_at(bytes, at)?
+        try {
+            out.push_utf8(bytes[from..at])?
+        } catch {
+            std.Malformed { .. } => fail StepError { kind: .InvalidText, at: bad_character(bytes, from) },
+        }
+        if special == '\\' {
+            read_escape(bytes, mut at, mut out)?
+        } else if special == '\'' {
+            at += 1u64
+            // The byte after the text must exist: at least a `)` is still to come.
+            if byte_at(bytes, at)? != '\'' {
+                break
+            }
+            out.push_byte('\'')
+            at += 1u64
+        } else if special == '\r' || special == '\n' {
+            at += 1u64
+        } else {
+            fail StepError { kind: .InvalidText, at }
+        }
+        continue()
+    }
+    out.finish()
+}
+
+// One of the forms that start with `\`.
+priv fn read_escape(bytes: [u8], mut at: u64, mut out: std.text.Builder) fails { StepError } {
+    let invalid = StepError { kind: .InvalidText, at }
+    let form = byte_at(bytes, at + 1u64)?
+    if form == '\\' {
+        out.push_byte('\\')
+        at += 2u64
+        return
+    }
+    at += 2u64
+    if form == 'S' {
+        take(bytes, mut at, b"\\", invalid)?
+        let b = byte_at(bytes, at)?
+        if b < ' ' || b > '~' {
+            fail invalid
+        }
+        push_scalar(mut out, b.to_u32() + 128u32, invalid)?
+        at += 1u64
+        return
+    }
+    if form == 'P' {
+        return take(bytes, mut at, b"A\\", invalid)?
+    }
+    if form != 'X' {
+        fail invalid
+    }
+    let kind = byte_at(bytes, at)?
+    at += 1u64
+    if kind == '\\' {
+        let code = read_hex(bytes, mut at, 2u64, invalid)?
+        return push_scalar(mut out, code, invalid)?
+    }
+    if kind != '2' && kind != '4' {
+        fail invalid
+    }
+    take(bytes, mut at, b"\\", invalid)?
+    let digits = if kind == '2' { 4u64 } else { 8u64 }
+    loop () {
+        let code = read_hex(bytes, mut at, digits, invalid)?
+        if kind == '2' && code >= 0xD800u32 && code <= 0xDBFFu32 {
+            let low = read_hex(bytes, mut at, digits, invalid)?
+            if low < 0xDC00u32 || low > 0xDFFFu32 {
+                fail invalid
+            }
+            code = 0x10000u32 + (code - 0xD800u32) * 0x400u32 + (low - 0xDC00u32)
+        }
+        push_scalar(mut out, code, invalid)?
+        if byte_at(bytes, at)? != '\\' {
+            continue()
+        }
+        break
+    }
+    take(bytes, mut at, b"\\X0\\", invalid)?
+}
+
+// Moves past exactly these bytes.
+priv fn take(bytes: [u8], mut at: u64, wanted: [u8], invalid: StepError) fails { StepError } {
+    for w in wanted {
+        if byte_at(bytes, at)? != w {
+            fail invalid
+        }
+        at += 1u64
+    }
+}
+
+priv fn read_hex(bytes: [u8], mut at: u64, digits: u64, invalid: StepError) -> u32 fails { StepError } {
+    let code = 0u32
+    for _ in 0u64..digits {
+        let digit = hex_digit(byte_at(bytes, at)?) ?? { fail invalid }
+        code = code * 16u32 + digit
+        at += 1u64
+    }
+    code
+}
+
+priv fn push_scalar(mut out: std.text.Builder, code: u32, invalid: StepError) fails { StepError } {
+    if code > 0x10FFFFu32 || (code >= 0xD800u32 && code <= 0xDFFFu32) {
+        fail invalid
+    }
+    let _ = out.push_scalar(code)
+}
+
+// The first byte of the first character from `at` that isn't UTF-8. There must be one.
+priv fn bad_character(bytes: [u8], at: u64) -> u64 {
+    let start = at
+    loop () {
+        start += std.bytes.utf8_step(bytes, start) ?? { return start }
+        continue()
+    }
+}

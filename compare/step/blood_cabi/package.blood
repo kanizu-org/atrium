@@ -1,0 +1,10 @@
+Package {
+    name: "atrium_step_cabi"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "plasma", source: .Path { path: "../../../packages/plasma" } }
+    ]
+    ffi: Ffi {
+        symbols: ["atrium_step_read"]
+    }
+}

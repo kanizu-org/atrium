@@ -1,0 +1,60 @@
+namespace plasma
+
+const HOUSE: str = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,2.5,-1.E-3));
+#7=IFCWALL('2O2Fr$t4X7Zf8NOew3FNr2',#2,'Au\X2\00DF\X0\enwand',$,*,.STANDARD.,IFCINTEGER(-3));
+#5=(NAMED_UNIT(*)SI_UNIT($,.METRE.));
+ENDSEC;
+END-ISO-10303-21;
+"#
+
+test "step reads a small house" {
+    let file = read_step(HOUSE)?
+    assert file.header == [StepRecord { name: "FILE_SCHEMA", values: [.List([.Text("IFC4")])] }]
+    assert file.entities.len() == 3u64
+    assert file.find(1u64) is .Some(point)
+        && point.records[0u64].values == [.List([.Real(0.0), .Real(2.5), .Real(-0.001)])]
+    assert file.find(7u64) is .Some(wall) && wall.records[0u64].values == [
+        .Text("2O2Fr$$t4X7Zf8NOew3FNr2"),
+        .Ref(2u64),
+        .Text("Außenwand"),
+        .Null,
+        .Derived,
+        .Enum("STANDARD"),
+        .Typed { name: "IFCINTEGER", value: Box.new(.Integer(-3i64)) },
+    ]
+    assert file.ids_of_type("SI_UNIT") == [5u64]
+    assert file.missing_refs() == [2u64]
+}
+
+test "step errors say where" {
+    let error: Option<StepError> = .None
+    try {
+        let _ = read_step("ISO-10303-21;HEADER;ENDSEC;DATA;#1=A(1,,2);")?
+    } catch {
+        found => error = .Some(found),
+    }
+    assert error == .Some(StepError { kind: .UnexpectedCharacter, at: 39u64 })
+}
+
+// Whatever is changed in a good file, the answer is a file or an error inside the input.
+test "step never traps on damaged input" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let good = std.bytes.of_str(HOUSE)
+    for _ in 0u64..200u64 {
+        let bytes = std.slice.to_vec(good)
+        for _ in 0u64..(1u64 + rng.below(4u64)) {
+            let from = good[rng.below(good.len())]
+            bytes[rng.below(good.len())] = if rng.below(4u64) == 0u64 { rng.below(256u64).to_u8() } else { from }
+        }
+        try {
+            let _ = read_step(bytes)?
+        } catch {
+            StepError { at, .. } => assert at <= bytes.len(),
+        }
+    }
+}

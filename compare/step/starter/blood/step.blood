@@ -1,0 +1,98 @@
+namespace plasma
+
+/// How deep lists and typed values may be nested in a STEP file. The parameter list of a
+/// record is the first level.
+pub const STEP_MAX_DEPTH: u64 = 64u64
+
+/// One value in a STEP record.
+@derive(Eq, Show)
+pub enum StepValue {
+    /// `$`: left out.
+    Null
+    /// `*`: worked out from other values.
+    Derived
+    /// `#12`: the number of another record.
+    Ref(u64)
+    /// `42`
+    Integer(i64)
+    /// `4.2E1`
+    Real(f64)
+    /// `'text'`, decoded.
+    Text(str)
+    /// `.STANDARD.`, without the dots.
+    Enum(str)
+    /// `"0AF"`, without the quotes.
+    Binary(str)
+    /// `(1.,2.)`
+    List(Vec<StepValue>)
+    /// `IFCLABEL('x')`
+    Typed { name: str, value: Box<StepValue> }
+}
+
+/// A name and its values, such as `IFCDIRECTION((0.,0.,1.))`.
+@derive(Eq, Show)
+pub struct StepRecord {
+    pub name: str
+    pub values: Vec<StepValue>
+}
+
+/// A numbered record. It has several `records` only when the file gives several side by side
+/// inside one pair of brackets.
+@derive(Eq, Show)
+pub struct StepEntity {
+    pub id: u64
+    pub records: Vec<StepRecord>
+}
+
+/// A whole STEP file.
+pub struct StepFile {
+    pub header: Vec<StepRecord>
+    /// The numbered records of all data sections, in file order.
+    pub entities: Vec<StepEntity>
+}
+
+/// What is wrong with a STEP file.
+@derive(Copy, Eq, Show)
+pub enum StepErrorKind {
+    /// The input ends too soon.
+    UnexpectedEnd
+    /// A byte that can't come next.
+    UnexpectedCharacter
+    /// An integer, real or record number that is too large.
+    InvalidNumber
+    /// A bad escape, a character that doesn't exist, or bytes that aren't UTF-8 inside text.
+    InvalidText
+    /// A record number that was already used.
+    DuplicateId
+    /// Lists and typed values nested more than `STEP_MAX_DEPTH` deep.
+    TooDeep
+}
+
+/// What is wrong with a STEP file, and where.
+@derive(Copy, Eq, Show)
+pub struct StepError {
+    pub kind: StepErrorKind
+    /// Position of the byte, counted from 0.
+    pub at: u64
+}
+
+/// Reads a STEP file (ISO 10303-21, clear text encoding), the text format of IFC. See SPEC.md.
+pub fn read_step(bytes: [u8]) -> StepFile fails { StepError } {
+    // Not written yet. `StepFile` may get private fields.
+    fail StepError { kind: .UnexpectedEnd, at: 0u64 }
+}
+
+/// The entity with this number, or `.None`.
+pub fn StepFile.find(file: StepFile, id: u64) -> Option<view StepEntity> {
+    .None
+}
+
+/// Numbers of the entities where any record has exactly this name, in file order.
+pub fn StepFile.ids_of_type(file: StepFile, name: str) -> Vec<u64> {
+    []
+}
+
+/// Every number that a value of an entity refers to but no entity has. Rising, each once.
+pub fn StepFile.missing_refs(file: StepFile) -> Vec<u64> {
+    []
+}
