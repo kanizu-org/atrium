@@ -52,7 +52,7 @@ MUTANTS = [
     ),
     (
         "edges of rings are flipped like any other",
-        "if other == NONE || here.ring[next.side] != NONE {",
+        "if other == NONE || mesh.cells[cell].ring[side] != NONE {",
         "if other == NONE {",
         "if other == NONE || here.ring[side] != NONE {",
         "if other == NONE {",

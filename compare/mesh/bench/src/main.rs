@@ -119,7 +119,7 @@ fn slabs(r: &mut Random, count: usize) -> Shapes {
         }
         outline.extend([(x, 0), (x, 12_000), (0, 12_000)]);
         shapes.ring(outline);
-        for shaft in 0..r.between(1, 4) {
+        for shaft in 0..r.between(1, 3) {
             let (left, low) = (1000 + 4000 * shaft + r.between(0, 1000), 2000 + r.between(0, 5000));
             let (wide, high) = (r.between(300, 2500), r.between(300, 2500));
             shapes.ring([(left, low), (left + wide, low), (left + wide, low + high), (left, low + high)]);

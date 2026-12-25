@@ -146,13 +146,19 @@ struct Mesh {
     cells: Vec<Cell>,
     /// One triangle at each corner.
     at: Vec<u32>,
-    /// Sides that may have to be flipped, as triangle and side.
-    open: Vec<(u32, usize)>,
+    /// Sides that may have to be flipped, each as 4 times its triangle plus the side.
+    open: Vec<u64>,
     last: u32,
 }
 
 const AFTER: [usize; 3] = [1, 2, 0];
 const BEFORE: [usize; 3] = [2, 0, 1];
+
+/// Where `wanted` is among three numbers that hold it once. Nobody could guess which one it is,
+/// and the processor can't either, so this has no branches.
+fn place_of(numbers: [u32; 3], wanted: u32) -> usize {
+    usize::from(numbers[1] == wanted) + 2 * usize::from(numbers[2] == wanted)
+}
 
 impl Mesh {
     fn new(points: &[GridPoint]) -> Mesh {
@@ -174,7 +180,7 @@ impl Mesh {
 
     /// The side of `cell` that borders on `other`.
     fn side_to(&self, cell: u32, other: u32) -> usize {
-        self.cells[cell as usize].beyond.iter().position(|&b| b == other).unwrap()
+        place_of(self.cells[cell as usize].beyond, other)
     }
 
     /// The triangle that holds a point, or one that has it on its border.
@@ -213,14 +219,15 @@ impl Mesh {
         for (corner, cell) in [(p, first), (a, second), (b, first), (c, first)] {
             self.at[corner as usize] = cell;
         }
-        self.open.extend([(first, 0), (second, 0), (third, 0)]);
+        self.open.extend([first, second, third].map(|c| 4 * u64::from(c)));
         self.flip_open();
         self.last = self.at[p as usize];
     }
 
     /// Flips sides until none that is open has a corner inside the circle beyond it.
     fn flip_open(&mut self) {
-        while let Some((cell, side)) = self.open.pop() {
+        while let Some(next) = self.open.pop() {
+            let (cell, side) = ((next / 4) as u32, (next % 4) as usize);
             let here = self.cells[cell as usize];
             let other = here.beyond[side];
             if other == NONE || here.ring[side] != NONE {
@@ -230,7 +237,8 @@ impl Mesh {
             let [a, b, c] = here.corners.map(|k| self.points[k as usize]);
             if in_circle(a, b, c, self.points[far as usize]) {
                 self.flip(cell, side);
-                self.open.extend([(cell, 0), (cell, 1), (other, 0), (other, 1)]);
+                let (c, o) = (4 * u64::from(cell), 4 * u64::from(other));
+                self.open.extend([c, c + 1, o, o + 1]);
             }
         }
     }
@@ -323,7 +331,7 @@ impl Mesh {
         let mut cell = start;
         loop {
             let here = &self.cells[cell as usize];
-            let i = here.corners.iter().position(|&k| k == a).unwrap();
+            let i = place_of(here.corners, a);
             let (right, left) = (here.corners[AFTER[i]], here.corners[BEFORE[i]]);
             if right == b || left == b {
                 return Ok(None);
@@ -348,7 +356,7 @@ impl Mesh {
         let mut cell = self.at[a as usize];
         loop {
             let here = &self.cells[cell as usize];
-            let i = here.corners.iter().position(|&k| k == a).unwrap();
+            let i = place_of(here.corners, a);
             if here.corners[AFTER[i]] == b {
                 return (cell, BEFORE[i]);
             }
@@ -358,7 +366,7 @@ impl Mesh {
 
     /// Flips every side that isn't kept until each is Delaunay.
     fn make_delaunay(&mut self) {
-        self.open.extend((0..self.cells.len() as u32).flat_map(|cell| (0..3).map(move |side| (cell, side))));
+        self.open.extend((0..self.cells.len() as u64).flat_map(|cell| (0..3).map(move |side| 4 * cell + side)));
         self.flip_open();
     }
 

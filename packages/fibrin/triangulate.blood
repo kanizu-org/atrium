@@ -67,8 +67,9 @@ priv struct Mesh {
     cells: Vec<Cell>
     // One triangle at each corner.
     at: Vec<u32>
-    // Sides that may have to be flipped.
-    open: Vec<Side>
+    // Sides that may have to be flipped, each as 4 times its triangle plus the side. One whole
+    // number goes in and out of a list much faster than a struct of two.
+    open: Vec<u64>
     last: u32
 }
 
@@ -173,18 +174,11 @@ priv struct Wide {
 }
 
 @overflow(wrap)
-priv fn wide_product(a: i64, b: i64) -> Wide {
-    let x = a.to_u64()
-    let y = b.to_u64()
-    // Each negative factor counts as 2^64 more than it is, which adds the other one to `high`.
-    let high = x.mul_hi(y)
-    if a < 0i64 {
-        high -= y
-    }
-    if b < 0i64 {
-        high -= x
-    }
-    Wide { high, low: x * y }
+priv fn wide_product(size: u64, area: i64) -> Wide {
+    let factor = area.to_u64()
+    // Below 0, `factor` counts as 2^64 more than `area`, which adds `size` to `high`.
+    let below = (area >> 63).to_u64()
+    Wide { high: size.mul_hi(factor) - (size & below), low: size * factor }
 }
 
 @overflow(wrap)
@@ -202,9 +196,9 @@ priv fn in_circle(a: GridPoint, b: GridPoint, c: GridPoint, d: GridPoint) -> boo
     let by = b.y.to_i64() - d.y.to_i64()
     let cx = c.x.to_i64() - d.x.to_i64()
     let cy = c.y.to_i64() - d.y.to_i64()
-    let sum = wide_product(ax * ax + ay * ay, bx * cy - by * cx)
-    sum = wide_sum(sum, wide_product(bx * bx + by * by, cx * ay - cy * ax))
-    sum = wide_sum(sum, wide_product(cx * cx + cy * cy, ax * by - ay * bx))
+    let sum = wide_product((ax * ax + ay * ay).to_u64(), bx * cy - by * cx)
+    sum = wide_sum(sum, wide_product((bx * bx + by * by).to_u64(), cx * ay - cy * ax))
+    sum = wide_sum(sum, wide_product((cx * cx + cy * cy).to_u64(), ax * by - ay * bx))
     let high = sum.high.to_i64()
     high > 0i64 || (high == 0i64 && sum.low > 0u64)
 }
@@ -237,16 +231,12 @@ priv fn turn_at(mesh: Mesh, a: u32, b: u32, c: u32) -> i64 {
     turn(mesh.points[a.to_u64()], mesh.points[b.to_u64()], mesh.points[c.to_u64()])
 }
 
-// Where `wanted` is among three numbers that hold it.
+// Where `wanted` is among three numbers that hold it once. Nobody could guess which one it is,
+// and the processor can't either, so this has no branches.
 priv fn place_of(numbers: [u32; 3], wanted: u32) -> u64 {
-    if numbers[0u64] == wanted {
-        0u64
-    } else if numbers[1u64] == wanted {
-        1u64
-    } else {
-        assert numbers[2u64] == wanted
-        2u64
-    }
+    let second = if numbers[1u64] == wanted { 1u64 } else { 0u64 }
+    let third = if numbers[2u64] == wanted { 2u64 } else { 0u64 }
+    second | third
 }
 
 // The side of `cell` that borders on `other`.
@@ -297,7 +287,7 @@ priv fn add_corner(mut mesh: Mesh, p: u32) {
     mesh.at[b.to_u64()] = first
     mesh.at[c.to_u64()] = first
     for cell in [first, second, third] {
-        mesh.open.push(Side { cell, side: 0u64 })
+        mesh.open.push(4u64 * cell.to_u64())
     }
     flip_open(mut mesh)
     mesh.last = mesh.at[p.to_u64()]
@@ -314,20 +304,21 @@ priv fn replace_beyond(mut mesh: Mesh, cell: u32, old: u32, new: u32) {
 // Flips sides until none that is open has a corner inside the circle beyond it.
 priv fn flip_open(mut mesh: Mesh) {
     while mesh.open.try_pop() is .Some(next) {
-        let here = mesh.cells[next.cell.to_u64()]
-        let other = here.beyond[next.side]
-        if other == NONE || here.ring[next.side] != NONE {
+        let cell = next / 4u64
+        let side = next % 4u64
+        let other = mesh.cells[cell].beyond[side]
+        if other == NONE || mesh.cells[cell].ring[side] != NONE {
             continue
         }
-        let far = mesh.cells[other.to_u64()].corners[side_to(mesh, other, next.cell)]
-        let a = mesh.points[here.corners[0u64].to_u64()]
-        let b = mesh.points[here.corners[1u64].to_u64()]
-        let c = mesh.points[here.corners[2u64].to_u64()]
+        let far = mesh.cells[other.to_u64()].corners[side_to(mesh, other, cell.to_u32())]
+        let a = mesh.points[mesh.cells[cell].corners[0u64].to_u64()]
+        let b = mesh.points[mesh.cells[cell].corners[1u64].to_u64()]
+        let c = mesh.points[mesh.cells[cell].corners[2u64].to_u64()]
         if in_circle(a, b, c, mesh.points[far.to_u64()]) {
-            flip(mut mesh, next)
-            for cell in [next.cell, other] {
-                mesh.open.push(Side { cell, side: 0u64 })
-                mesh.open.push(Side { cell, side: 1u64 })
+            flip(mut mesh, Side { cell: cell.to_u32(), side })
+            for first in [4u64 * cell, 4u64 * other.to_u64()] {
+                mesh.open.push(first)
+                mesh.open.push(first + 1u64)
             }
         }
     }
@@ -486,7 +477,7 @@ priv fn side_between(mesh: Mesh, one: u32, two: u32) -> Side {
 priv fn make_delaunay(mut mesh: Mesh) {
     for cell in 0u64..mesh.cells.len() {
         for side in 0u64..3u64 {
-            mesh.open.push(Side { cell: cell.to_u32(), side })
+            mesh.open.push(4u64 * cell + side)
         }
     }
     flip_open(mut mesh)
