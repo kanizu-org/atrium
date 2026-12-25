@@ -66,6 +66,7 @@ Validity of geometry topology (self-intersections, unclosed rings, winding order
    - Each member of `MultiPoint`, `MultiLineString`, or `MultiPolygon` has its own WKB header (which may use a different byte order than the parent).
    - Its base type must be `1` (`Point`), `2` (`LineString`), or `3` (`Polygon`) respectively; otherwise fail `UnexpectedMemberType { expected, found }`.
    - Its dimensions must match the parent's `dims`; otherwise fail `MixedDimensions`.
+   - It may repeat the parent's SRID, as some writers do. If it carries an SRID and the parent has another one or none, fail `MixedSrids`: the result has one SRID for the whole shape, so reading on would drop it in silence.
    - Each member of `GeometryCollection` is read recursively as a full `WkbGeometry` (any base type `1..=7`, any `Dimensions`, and any byte order).
 5. **Nesting depth:**
    - `WKB_MAX_DEPTH = 32`. Top-level geometry is at depth `0`.
@@ -93,6 +94,7 @@ Validity of geometry topology (self-intersections, unclosed rings, winding order
 - `UnknownGeometryType { code: u32 }` — unsupported type code, reserved flag bit, or mixed EWKB/ISO dimension coding.
 - `UnexpectedMemberType { expected: u32, found: u32 }` — wrong member geometry type inside `MultiPoint`, `MultiLineString`, or `MultiPolygon`.
 - `MixedDimensions` — a `MultiPoint`, `MultiLineString`, or `MultiPolygon` member has different `Dimensions` than its parent.
+- `MixedSrids` — a `MultiPoint`, `MultiLineString`, or `MultiPolygon` member carries an SRID that is not its parent's.
 - `MaxDepthExceeded` — `GeometryCollection` nesting depth exceeded `WKB_MAX_DEPTH` (`32`).
 - `TrailingBytes { count: u64 }` — extra bytes remained after the top-level geometry.
 - `SridNotSupportedInIso` — attempted to write a geometry carrying an SRID with `WkbFlavor::Iso`.

@@ -95,6 +95,8 @@ pub enum WkbError {
     UnknownGeometryType { code: u32 },
     UnexpectedMemberType { expected: u32, found: u32 },
     MixedDimensions,
+    /// A `Multi*` member carries an SRID that its parent does not have.
+    MixedSrids,
     MaxDepthExceeded,
     TrailingBytes { count: u64 },
     SridNotSupportedInIso,
@@ -387,7 +389,7 @@ impl<'a> Reader<'a> {
     fn read_member_header(
         &mut self,
         expected_base: u32,
-        expected_dims: Dimensions,
+        parent: &WkbHeader,
     ) -> Result<WkbHeader, WkbError> {
         let h = self.read_header()?;
         if h.base != expected_base {
@@ -396,8 +398,11 @@ impl<'a> Reader<'a> {
                 found: h.base,
             });
         }
-        if h.dims != expected_dims {
+        if h.dims != parent.dims {
             return Err(WkbError::MixedDimensions);
+        }
+        if h.srid.is_some() && h.srid != parent.srid {
+            return Err(WkbError::MixedSrids);
         }
         Ok(h)
     }
@@ -416,7 +421,7 @@ impl<'a> Reader<'a> {
                 let n = self.check_count(raw_count, 5 + h.dims.coord_bytes())?;
                 let mut pts = Vec::with_capacity(n);
                 for _ in 0..n {
-                    let mh = self.read_member_header(WKB_POINT, h.dims)?;
+                    let mh = self.read_member_header(WKB_POINT, &h)?;
                     pts.push(self.read_point_opt(mh.order, mh.dims)?);
                 }
                 WkbShape::MultiPoint(pts)
@@ -426,7 +431,7 @@ impl<'a> Reader<'a> {
                 let n = self.check_count(raw_count, 9)?;
                 let mut lines = Vec::with_capacity(n);
                 for _ in 0..n {
-                    let mh = self.read_member_header(WKB_LINE_STRING, h.dims)?;
+                    let mh = self.read_member_header(WKB_LINE_STRING, &h)?;
                     lines.push(self.read_coords(mh.order, mh.dims)?);
                 }
                 WkbShape::MultiLineString(lines)
@@ -436,7 +441,7 @@ impl<'a> Reader<'a> {
                 let n = self.check_count(raw_count, 9)?;
                 let mut polys = Vec::with_capacity(n);
                 for _ in 0..n {
-                    let mh = self.read_member_header(WKB_POLYGON, h.dims)?;
+                    let mh = self.read_member_header(WKB_POLYGON, &h)?;
                     polys.push(self.read_rings(mh.order, mh.dims)?);
                 }
                 WkbShape::MultiPolygon(polys)

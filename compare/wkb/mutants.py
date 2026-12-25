@@ -73,9 +73,9 @@ MUTANTS = [
     ),
     (
         "a member with different dimensions inside a Multi* geometry is accepted",
-        "if h.dims != expected_dims {",
+        "if h.dims != parent.dims {",
         "if false {",
-        "if h.dims != expected_dims {",
+        "if h.dims != parent.dims {",
         "if false {",
     ),
     (
@@ -112,6 +112,13 @@ MUTANTS = [
         "write_f64_bits(mut w, order, 0u64)",
         "write_f64_bits(out, order, CANONICAL_NAN_BITS);",
         "write_f64_bits(out, order, 0);",
+    ),
+    (
+        "a member's own SRID is silently dropped when it differs from its parent's",
+        "if h.srid is .Some(_) && h.srid != parent.srid {",
+        "if false {",
+        "if h.srid.is_some() && h.srid != parent.srid {",
+        "if false {",
     ),
 ]
 

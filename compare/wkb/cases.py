@@ -292,6 +292,10 @@ def make_depth_bytes(depth):
     return out
 
 
+def make_member_srid(base, srid, member):
+    return enc_header(LE, base, "Xy", EXT, srid) + pack_u32(LE, 1) + enc_geom(member, LE, EXT)
+
+
 # Error cases: (name, raw_bytes, expected_error_kind, extra_arg_or_None)
 ERROR_CASES = [
     ("empty input", b"", "UnexpectedEnd", None),
@@ -343,6 +347,24 @@ ERROR_CASES = [
         "mixed dimensions in multipolygon",
         enc_header(LE, 6, "Xym", ISO) + pack_u32(LE, 1) + enc_geom(("Polygon", "Xyzm", None, []), LE, ISO),
         "MixedDimensions",
+        None,
+    ),
+    (
+        "member srid differs from its multipoint",
+        make_member_srid(4, 4326, ("Point", "Xy", 6677, (1.0, 2.0))),
+        "MixedSrids",
+        None,
+    ),
+    (
+        "member srid in a multilinestring without one",
+        make_member_srid(5, None, ("LineString", "Xy", 4326, [])),
+        "MixedSrids",
+        None,
+    ),
+    (
+        "member srid differs from its multipolygon",
+        make_member_srid(6, 4326, ("Polygon", "Xy", 3857, [])),
+        "MixedSrids",
         None,
     ),
     ("nesting depth 33 exceeds limit 32", make_depth_bytes(33), "MaxDepthExceeded", None),
@@ -478,6 +500,10 @@ def fmt_bytes_rust(b):
     return "&[" + ", ".join(f"0x{x:02x}" for x in b) + "]"
 
 
+REPEATED_SRID = make_member_srid(4, 4326, ("Point", "Xy", 4326, (1.0, 2.0)))
+REPEATED_SRID_ONCE = enc_geom(("MultiPoint", "Xy", 4326, [(1.0, 2.0)]), LE, EXT)
+
+
 def fmt_err_blood(kind, extra):
     if kind == "InvalidByteOrder":
         return f"WkbError.InvalidByteOrder {{ value: {extra}u8 }}"
@@ -579,6 +605,17 @@ def write_blood_tests():
     lines.append("    }")
     lines.append("    let out = write_wkb(gp, WkbWriteOptions { byte_order: ByteOrder.LittleEndian, flavor: WkbFlavor.Iso })?")
     lines.append("    assert out.view_of() == pnan.view_of()")
+    lines.append("}")
+    lines.append("")
+
+    # A member may repeat its parent's SRID. Writing it back names the SRID once.
+    lines.append('test "wkb acceptance valid: multipoint member repeats its srid" {')
+    lines.append(f"    let raw: Vec<u8> = {fmt_bytes_blood(REPEATED_SRID)}")
+    lines.append(f"    let want: Vec<u8> = {fmt_bytes_blood(REPEATED_SRID_ONCE)}")
+    lines.append("    let g = read_wkb(raw.view_of())?")
+    lines.append("    assert g.srid == .Some(4326u32)")
+    lines.append("    let out = write_wkb(g, WkbWriteOptions { byte_order: ByteOrder.LittleEndian, flavor: WkbFlavor.Extended })?")
+    lines.append("    assert out.view_of() == want.view_of()")
     lines.append("}")
     lines.append("")
 
@@ -688,6 +725,15 @@ def write_rust_tests():
     lines.append("}")
     lines.append("")
 
+    lines.append("#[test]")
+    lines.append("fn valid_multipoint_member_repeats_its_srid() {")
+    lines.append(f"    let g = read_wkb({fmt_bytes_rust(REPEATED_SRID)}).unwrap();")
+    lines.append("    assert_eq!(g.srid, Some(4326));")
+    lines.append("    let out = write_wkb(&g, WkbWriteOptions { byte_order: ByteOrder::LittleEndian, flavor: WkbFlavor::Extended }).unwrap();")
+    lines.append(f"    assert_eq!(out, {fmt_bytes_rust(REPEATED_SRID_ONCE)});")
+    lines.append("}")
+    lines.append("")
+
     srid_raw = enc_geom(("Point", "Xy", 4326, (1.0, 2.0)), LE, EXT)
     nested_srid_raw = enc_geom(
         ("GeometryCollection", "Xy", None, [("Point", "Xy", 4326, (1.0, 2.0))]),
@@ -731,7 +777,7 @@ def main():
         print(f"GEOS check OK ({version}): verified {checked} valid WKB cases bidirectionally")
     write_blood_tests()
     write_rust_tests()
-    total = len(VALID_CASES) + 3 + 1 + len(ERROR_CASES)
+    total = len(VALID_CASES) + 3 + 1 + 1 + len(ERROR_CASES)
     print(f"Wrote {total} acceptance cases to {BLOOD_TESTS.relative_to(HERE.parent.parent)} and {RUST_TESTS.relative_to(HERE.parent.parent)}")
 
 

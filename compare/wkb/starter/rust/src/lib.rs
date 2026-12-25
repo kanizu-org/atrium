@@ -82,6 +82,7 @@ pub enum WkbError {
     UnknownGeometryType { code: u32 },
     UnexpectedMemberType { expected: u32, found: u32 },
     MixedDimensions,
+    MixedSrids,
     MaxDepthExceeded,
     TrailingBytes { count: u64 },
     SridNotSupportedInIso,

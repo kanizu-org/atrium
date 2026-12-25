@@ -16,6 +16,7 @@ fn err_code(e: WkbError) -> i32 {
         WkbError::TrailingBytes { .. } => -7,
         WkbError::SridNotSupportedInIso => -8,
         WkbError::CountOverflow => -9,
+        WkbError::MixedSrids => -10,
     }
 }
 

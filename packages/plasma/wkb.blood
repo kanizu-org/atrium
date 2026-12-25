@@ -104,6 +104,8 @@ pub enum WkbError {
     UnexpectedMemberType { expected: u32, found: u32 }
     /// A `MultiPoint`, `MultiLineString`, or `MultiPolygon` member did not match its parent's dimensions.
     MixedDimensions
+    /// A `Multi*` member carries an SRID that its parent does not have.
+    MixedSrids
     /// `GeometryCollection` nesting exceeded `WKB_MAX_DEPTH` (`32`).
     MaxDepthExceeded
     /// Extra bytes remained after the top-level geometry.
@@ -402,14 +404,17 @@ priv fn read_rings(
 priv fn read_member_header(
     mut r: std.bytes.Reader,
     expected_base: u32,
-    expected_dims: Dimensions,
+    parent: WkbHeader,
 ) -> WkbHeader fails { WkbError } {
     let h = read_header(mut r)?
     if h.base != expected_base {
         fail WkbError.UnexpectedMemberType { expected: expected_base, found: h.base }
     }
-    if h.dims != expected_dims {
+    if h.dims != parent.dims {
         fail WkbError.MixedDimensions
+    }
+    if h.srid is .Some(_) && h.srid != parent.srid {
+        fail WkbError.MixedSrids
     }
     h
 }
@@ -429,7 +434,7 @@ priv fn read_geometry(mut r: std.bytes.Reader, depth: u64) -> WkbGeometry fails 
             let n = check_count(r, raw_count, min_member)?
             let pts: Vec<Option<Coord>> = Vec.with_capacity<Option<Coord>>(n)
             for _ in 0u64..n {
-                let mh = read_member_header(mut r, WKB_POINT, h.dims)?
+                let mh = read_member_header(mut r, WKB_POINT, h)?
                 pts.push(read_point_opt(mut r, mh.order, mh.dims)?)
             }
             WkbShape.MultiPoint(move pts)
@@ -439,7 +444,7 @@ priv fn read_geometry(mut r: std.bytes.Reader, depth: u64) -> WkbGeometry fails 
             let n = check_count(r, raw_count, 9u64)?
             let lines: Vec<Vec<Coord>> = Vec.with_capacity<Vec<Coord>>(n)
             for _ in 0u64..n {
-                let mh = read_member_header(mut r, WKB_LINE_STRING, h.dims)?
+                let mh = read_member_header(mut r, WKB_LINE_STRING, h)?
                 lines.push(read_coords(mut r, mh.order, mh.dims)?)
             }
             WkbShape.MultiLineString(move lines)
@@ -449,7 +454,7 @@ priv fn read_geometry(mut r: std.bytes.Reader, depth: u64) -> WkbGeometry fails 
             let n = check_count(r, raw_count, 9u64)?
             let polys: Vec<Vec<Vec<Coord>>> = Vec.with_capacity<Vec<Vec<Coord>>>(n)
             for _ in 0u64..n {
-                let mh = read_member_header(mut r, WKB_POLYGON, h.dims)?
+                let mh = read_member_header(mut r, WKB_POLYGON, h)?
                 polys.push(read_rings(mut r, mh.order, mh.dims)?)
             }
             WkbShape.MultiPolygon(move polys)
