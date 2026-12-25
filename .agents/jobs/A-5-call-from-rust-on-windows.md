@@ -12,7 +12,7 @@ This one needs Daniel's Windows PC.
 
 ## Why
 
-Kanizu is a Rust app and ships on Windows, so Atrium can only help it there if this works. Blood calls its Windows support [experimental](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md) and says its C interface tests passed on an earlier compiler and haven't been run again since. This is a trial, and "it doesn't work yet" is a useful answer.
+Much GIS and BIM software runs on Windows, and a program in another language can only use Atrium there if this works. Kanizu, a Rust app, is one example. Blood calls its Windows support [experimental](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md) and says its C interface tests passed on an earlier compiler and haven't been run again since. This is a trial, and "it doesn't work yet" is a useful answer.
 
 ## Do
 
