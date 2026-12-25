@@ -309,7 +309,7 @@ priv fn read_name(bytes: [u8], mut at: u64) -> str fails { StepError } {
         start = at
     }
     end_of_name(bytes, mut at)?
-    text_of(bytes, start, at)
+    ascii_text(bytes, start, at)
 }
 
 // Moves past a name without `!`. The byte after it must exist.
@@ -328,7 +328,7 @@ priv fn end_of_name(bytes: [u8], mut at: u64) fails { StepError } {
 }
 
 // Bytes that are known to be ASCII, as text.
-priv fn text_of(bytes: [u8], from: u64, to: u64) -> str {
+priv fn ascii_text(bytes: [u8], from: u64, to: u64) -> str {
     std.text.from_utf8_lossy(bytes[from..to])
 }
 
@@ -458,7 +458,7 @@ priv fn read_value(bytes: [u8], mut at: u64, depth: u64) -> StepValue fails { St
             fail unexpected(at)
         }
         at += 1u64
-        return .Enum(text_of(bytes, from, at - 1u64))
+        return .Enum(ascii_text(bytes, from, at - 1u64))
     }
     if b == '"' {
         return .Binary(read_binary(bytes, mut at)?)
@@ -527,7 +527,7 @@ priv fn read_binary(bytes: [u8], mut at: u64) -> str fails { StepError } {
         break
     }
     at += 1u64
-    text_of(bytes, from, at - 1u64)
+    ascii_text(bytes, from, at - 1u64)
 }
 
 priv fn hex_digit(b: u8) -> Option<u32> {

@@ -19,6 +19,7 @@ Kanizu is compared on results, speed and size only. Its code is older, does more
 | `transfuse` plane zones | Latitude and longitude to map metres and back | [`plane/`](plane/README.md), from before this page: no counted ease-of-use scores |
 | `marrow` label points | Where a label, room tag or pin fits in a polygon | [`label/`](label/README.md) |
 | `plasma` WKB geometry | Read and write OGC ISO WKB and PostGIS EWKB geometry | [`wkb/`](wkb/README.md) |
+| `plasma` STEP text | Read the text format of IFC into records, with any mistake located to the byte | [`step/`](step/README.md) |
 | `capillary` shortest paths | Shortest paths, nearest targets and closed links in a weighted network | [`route/`](route/README.md) |
 
 ## What gets scored
@@ -48,7 +49,7 @@ Counted scores come out of a script. Judged ones are someone's opinion and are m
 
 ## Score a new part
 
-1. Write `compare/PART/SPEC.md` and `part.json` ([`label/`](label/) is the pattern).
+1. Write `compare/PART/SPEC.md` and `part.json` ([`label/`](label/) is the pattern). In `part.json`, `leave_out` names files of the same package that have nothing to do with the part, and `words` fills `{name}` in the pages for the change.
 2. Write the acceptance cases and check them against an independent library.
 3. Write both versions. Plant 10 or more small bugs, the same in both, in `mutants.py`. The acceptance cases must catch all of them.
 4. Write `starter/`, and `change/` with a change, questions and their answers.

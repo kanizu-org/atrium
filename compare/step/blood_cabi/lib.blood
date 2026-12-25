@@ -38,6 +38,6 @@ pub fn atrium_step_read(bytes: [u8], mut out_count: u64, mut out_sum: u64) -> i3
         out_sum = sum
         0i32
     } catch {
-        _ => -1i32,
+        plasma.StepError { .. } => -1i32,
     }
 }

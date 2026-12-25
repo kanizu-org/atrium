@@ -61,8 +61,8 @@ MUTANTS = [
         "reals that are too large become infinite",
         "    if !x.is_finite() {\n",
         "    if x.is_nan() {\n",
-        "Some(x) if x.is_finite() =>",
-        "Some(x) if !x.is_nan() =>",
+        "x.filter(|x: &f64| x.is_finite())",
+        "x.filter(|x: &f64| !x.is_nan())",
     ),
     (
         "lists may be nested one deeper",
