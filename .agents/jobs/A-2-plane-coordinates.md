@@ -1,9 +1,9 @@
 ---
 id: A-2
 title: transfuse converts between latitude and longitude and Japan's plane zones
-status: waiting
+status: done
 waits_on: A-1
-agent:
+agent: Antigravity, 2026-12-25T12:15:04Z
 ---
 
 # A-2: Convert to Japan's plane coordinates and back

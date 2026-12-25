@@ -32,8 +32,8 @@ test "coord constructors" {
     assert g.lon_deg == 139.767125
     assert g.height_m == 0.0
 
-    let p = projected_2d(-6197.0, -35432.0)
-    assert p.x == -6197.0
-    assert p.y == -35432.0
+    let p = projected_2d(-5992.9196, -35363.2377)
+    assert p.x == -5992.9196
+    assert p.y == -35363.2377
     assert p.z == 0.0
 }
