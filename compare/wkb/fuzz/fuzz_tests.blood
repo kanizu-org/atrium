@@ -1,0 +1,154 @@
+namespace plasma
+
+
+priv fn push_u32_order(mut buf: Vec<u8>, v: u32, le: bool) {
+    if le {
+        buf.push((v & 0xFFu32).to_u8())
+        buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+        buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+        buf.push(((v >> 24u32) & 0xFFu32).to_u8())
+    } else {
+        buf.push(((v >> 24u32) & 0xFFu32).to_u8())
+        buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+        buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+        buf.push((v & 0xFFu32).to_u8())
+    }
+}
+
+priv fn sample_seed_wkb(which: u64) -> Vec<u8> {
+    let opts_le_ext = WkbWriteOptions { byte_order: ByteOrder.LittleEndian, flavor: WkbFlavor.Extended }
+    let opts_be_iso = WkbWriteOptions { byte_order: ByteOrder.BigEndian, flavor: WkbFlavor.Iso }
+    let geom = match which {
+        0u64 => WkbGeometry {
+            dims: Dimensions.Xyz,
+            srid: .Some(4326u32),
+            shape: WkbShape.Polygon([
+                [coord_xyz(0.0, 0.0, 1.0), coord_xyz(10.0, 0.0, 2.0), coord_xyz(0.0, 10.0, 3.0), coord_xyz(0.0, 0.0, 1.0)],
+                [coord_xyz(1.0, 1.0, 1.0), coord_xyz(2.0, 1.0, 1.0), coord_xyz(1.0, 2.0, 1.0), coord_xyz(1.0, 1.0, 1.0)],
+            ]),
+        },
+        1u64 => WkbGeometry {
+            dims: Dimensions.Xyzm,
+            srid: .None,
+            shape: WkbShape.MultiLineString([
+                [coord_xyzm(0.0, 0.0, 1.0, 10.0), coord_xyzm(1.0, 2.0, 3.0, 4.0)],
+                [],
+            ]),
+        },
+        2u64 => WkbGeometry {
+            dims: Dimensions.Xy,
+            srid: .Some(3857u32),
+            shape: WkbShape.GeometryCollection([
+                WkbGeometry { dims: Dimensions.Xy, srid: .None, shape: WkbShape.Point(.Some(coord_xy(1.0, 2.0))) },
+                WkbGeometry { dims: Dimensions.Xy, srid: .None, shape: WkbShape.Point(.None) },
+                WkbGeometry { dims: Dimensions.Xy, srid: .None, shape: WkbShape.MultiPoint([.Some(coord_xy(3.0, 4.0)), .None]) },
+            ]),
+        },
+        _ => WkbGeometry {
+            dims: Dimensions.Xy,
+            srid: .None,
+            shape: WkbShape.MultiPolygon([
+                [[coord_xy(0.0, 0.0), coord_xy(4.0, 0.0), coord_xy(4.0, 4.0), coord_xy(0.0, 0.0)]],
+            ]),
+        },
+    }
+    let opts = if (which & 1u64) == 0u64 { opts_le_ext } else { opts_be_iso }
+    match try write_wkb(geom, opts) {
+        .Ok(b) => b,
+        .Err(_) => [],
+    }
+}
+
+test "wkb fuzz random and damaged input" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let mode = t.pick(4u64)
+    let buf: Vec<u8> = match mode {
+        0u64 => t.bytes(256u64),
+        1u64 => {
+            // Structured random WKB header (both byte orders, ISO/EWKB, wild counts) + payload.
+            let out: Vec<u8> = Vec.new<u8>()
+            let order = t.pick(3u64).to_u8()
+            let le = order != 0u8
+            out.push(order)
+            let base = t.pick(10u64).to_u32()
+            let code = match t.pick(10u64) {
+                0u64 => base,
+                1u64 => base + 1000u32,
+                2u64 => base + 2000u32,
+                3u64 => base + 3000u32,
+                4u64 => base | 0x80000000u32,
+                5u64 => base | 0x40000000u32,
+                6u64 => base | 0xA0000000u32,
+                7u64 => base | 0xC0000000u32,
+                8u64 => base | 0xE0000000u32,
+                _ => t.uint_span(0u64, 0xFFFFFFFFu64).to_u32(),
+            }
+            push_u32_order(mut out, code, le)
+            if t.bool() {
+                let count = match t.pick(5u64) {
+                    0u64 => 0u32,
+                    1u64 => 1u32,
+                    2u64 => 2u32,
+                    3u64 => 0xFFFFFFFFu32,
+                    _ => t.uint_span(0u64, 0x10000000u64).to_u32(),
+                }
+                push_u32_order(mut out, count, le)
+            }
+            let tail = t.bytes(160u64)
+            for b in tail {
+                out.push(b)
+            }
+            out
+        }
+        2u64 => {
+            // Damaged valid WKB: truncate, flip bytes, or append trailing bytes.
+            let raw = sample_seed_wkb(t.pick(4u64))
+            let keep = t.pick(raw.len() + 1u64)
+            let out: Vec<u8> = Vec.new<u8>()
+            for i in 0u64..keep {
+                out.push(raw[i])
+            }
+            let flips = t.pick(6u64)
+            for _ in 0u64..flips {
+                if out.len() > 0u64 {
+                    let idx = t.pick(out.len())
+                    out[idx] = t.pick(256u64).to_u8()
+                }
+            }
+            if t.bool() {
+                let extra = t.bytes(16u64)
+                for b in extra {
+                    out.push(b)
+                }
+            }
+            out
+        }
+        _ => {
+            // Deeply nested GeometryCollection headers (up to 40 levels).
+            let depth = t.pick(41u64)
+            let out: Vec<u8> = Vec.new<u8>()
+            for _ in 0u64..depth {
+                let le = t.bool()
+                out.push(if le { 1u8 } else { 0u8 })
+                push_u32_order(mut out, 7u32, le)
+                push_u32_order(mut out, 1u32, le)
+            }
+            let leaf = t.bytes(48u64)
+            for b in leaf {
+                out.push(b)
+            }
+            out
+        }
+    }
+
+    let parsed = try read_wkb(buf.view_of())
+    if parsed is .Ok(geom) {
+        let opts = WkbWriteOptions { byte_order: ByteOrder.LittleEndian, flavor: WkbFlavor.Extended }
+        let re1 = write_wkb(geom, opts)?
+        let again = read_wkb(re1.view_of())?
+        let re2 = write_wkb(again, opts)?
+        assert re1.view_of() == re2.view_of()
+        assert geom.dims == again.dims
+        assert geom.srid == again.srid
+    }
+}

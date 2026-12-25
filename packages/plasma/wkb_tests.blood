@@ -1,0 +1,280 @@
+namespace plasma
+
+priv fn coord_bits_eq(a: Coord, b: Coord, dims: Dimensions) -> bool {
+    if a.x.to_bits() != b.x.to_bits() || a.y.to_bits() != b.y.to_bits() {
+        return false
+    }
+    match dims {
+        Dimensions.Xy => true,
+        Dimensions.Xyz => a.z.to_bits() == b.z.to_bits(),
+        Dimensions.Xym => a.m.to_bits() == b.m.to_bits(),
+        Dimensions.Xyzm => a.z.to_bits() == b.z.to_bits() && a.m.to_bits() == b.m.to_bits(),
+    }
+}
+
+priv fn point_opt_bits_eq(a: Option<Coord>, b: Option<Coord>, dims: Dimensions) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(ca), .Some(cb)) => coord_bits_eq(ca, cb, dims),
+        _ => false,
+    }
+}
+
+priv fn coords_bits_eq(a: [Coord], b: [Coord], dims: Dimensions) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if !coord_bits_eq(a[i], b[i], dims) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rings_bits_eq(a: [Vec<Coord>], b: [Vec<Coord>], dims: Dimensions) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if !coords_bits_eq(a[i].view_of(), b[i].view_of(), dims) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn geom_bits_eq(a: WkbGeometry, b: WkbGeometry) -> bool {
+    if a.dims != b.dims || a.srid != b.srid {
+        return false
+    }
+    match (a.shape, b.shape) {
+        (WkbShape.Point(pa), WkbShape.Point(pb)) => point_opt_bits_eq(pa, pb, a.dims),
+        (WkbShape.LineString(la), WkbShape.LineString(lb)) => coords_bits_eq(la.view_of(), lb.view_of(), a.dims),
+        (WkbShape.Polygon(ra), WkbShape.Polygon(rb)) => rings_bits_eq(ra.view_of(), rb.view_of(), a.dims),
+        (WkbShape.MultiPoint(pa), WkbShape.MultiPoint(pb)) => {
+            if pa.len() != pb.len() {
+                return false
+            }
+            for i in 0u64..pa.len() {
+                if !point_opt_bits_eq(pa[i], pb[i], a.dims) {
+                    return false
+                }
+            }
+            true
+        }
+        (WkbShape.MultiLineString(la), WkbShape.MultiLineString(lb)) => {
+            rings_bits_eq(la.view_of(), lb.view_of(), a.dims)
+        }
+        (WkbShape.MultiPolygon(pa), WkbShape.MultiPolygon(pb)) => {
+            if pa.len() != pb.len() {
+                return false
+            }
+            for i in 0u64..pa.len() {
+                if !rings_bits_eq(pa[i].view_of(), pb[i].view_of(), a.dims) {
+                    return false
+                }
+            }
+            true
+        }
+        (WkbShape.GeometryCollection(ma), WkbShape.GeometryCollection(mb)) => {
+            if ma.len() != mb.len() {
+                return false
+            }
+            for i in 0u64..ma.len() {
+                if !geom_bits_eq(ma[i], mb[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn check_all_truncations(bytes: [u8]) {
+    for cut in 0u64..bytes.len() {
+        let r = try read_wkb(bytes[0u64..cut])
+        assert r.err() == .Some(WkbError.UnexpectedEnd)
+    }
+}
+
+test "wkb roundtrip all flavors, byte orders, dimensions, and exact bits" {
+    let neg_zero = -0.0f64
+    let subnormal = std.f64.from_bits(1u64)
+    let sample_xyzm = WkbGeometry {
+        dims: Dimensions.Xyzm,
+        srid: .None,
+        shape: WkbShape.LineString([
+            coord_xyzm(neg_zero, 1.5, -2.25, subnormal),
+            coord_xyzm(139.767125, 35.681236, 42.125, 1000.0),
+        ]),
+    }
+
+    let opts_list: [WkbWriteOptions; 4] = [
+        WkbWriteOptions { byte_order: ByteOrder.LittleEndian, flavor: WkbFlavor.Iso },
+        WkbWriteOptions { byte_order: ByteOrder.BigEndian, flavor: WkbFlavor.Iso },
+        WkbWriteOptions { byte_order: ByteOrder.LittleEndian, flavor: WkbFlavor.Extended },
+        WkbWriteOptions { byte_order: ByteOrder.BigEndian, flavor: WkbFlavor.Extended },
+    ]
+
+    for opts in opts_list {
+        let bytes = write_wkb(sample_xyzm, opts)?
+        check_all_truncations(bytes.view_of())
+        let back = read_wkb(bytes.view_of())?
+        assert geom_bits_eq(sample_xyzm, back)
+    }
+
+    // With SRID: Extended keeps SRID; ISO rejects rather than dropping silently.
+    let with_srid = WkbGeometry {
+        dims: Dimensions.Xyz,
+        srid: .Some(6677u32),
+        shape: WkbShape.Point(.Some(coord_xyz(-5992.9196, -35363.2377, 12.5))),
+    }
+    assert (try write_wkb(
+        with_srid,
+        WkbWriteOptions { byte_order: ByteOrder.LittleEndian, flavor: WkbFlavor.Iso },
+    )).err() == .Some(WkbError.SridNotSupportedInIso)
+
+    for order in [ByteOrder.LittleEndian, ByteOrder.BigEndian] {
+        let bytes = write_wkb(with_srid, WkbWriteOptions { byte_order: order, flavor: WkbFlavor.Extended })?
+        check_all_truncations(bytes.view_of())
+        let back = read_wkb(bytes.view_of())?
+        assert geom_bits_eq(with_srid, back)
+    }
+}
+
+test "wkb untrusted huge counts fail quickly without large allocation" {
+    // 9-byte inputs claiming 0xFFFFFFFF items for LineString, Polygon, MultiPoint,
+    // MultiLineString, MultiPolygon, and GeometryCollection.
+    let types: [u8; 6] = [2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    for ty in types {
+        let bad: [u8; 9] = [1u8, ty, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+        assert (try read_wkb(bad)).err() == .Some(WkbError.UnexpectedEnd)
+    }
+
+    // Big-endian 9-byte LineString claiming 4 billion points.
+    let bad_be: [u8; 9] = [0u8, 0u8, 0u8, 0u8, 2u8, 0xEEu8, 0x6Bu8, 0x28u8, 0x00u8]
+    assert (try read_wkb(bad_be)).err() == .Some(WkbError.UnexpectedEnd)
+}
+
+test "wkb collection depth limit 32 succeeds and 33 fails" {
+    let opts = WkbWriteOptions { byte_order: ByteOrder.LittleEndian, flavor: WkbFlavor.Iso }
+
+    // Build nested GeometryCollection at exact depth WKB_MAX_DEPTH (32).
+    let g = WkbGeometry {
+        dims: Dimensions.Xy,
+        srid: .None,
+        shape: WkbShape.Point(.Some(coord_xy(1.0, 2.0))),
+    }
+    for _ in 0u64..WKB_MAX_DEPTH {
+        let members: Vec<WkbGeometry> = [move g]
+        g = WkbGeometry {
+            dims: Dimensions.Xy,
+            srid: .None,
+            shape: WkbShape.GeometryCollection(move members),
+        }
+    }
+    let bytes_32 = write_wkb(g, opts)?
+    let back_32 = read_wkb(bytes_32.view_of())?
+    assert geom_bits_eq(g, back_32)
+
+    // Wrapping one more level gives depth 33 -> MaxDepthExceeded on both write and read.
+    let too_deep_members: Vec<WkbGeometry> = [move g]
+    let too_deep = WkbGeometry {
+        dims: Dimensions.Xy,
+        srid: .None,
+        shape: WkbShape.GeometryCollection(move too_deep_members),
+    }
+    assert (try write_wkb(too_deep, opts)).err() == .Some(WkbError.MaxDepthExceeded)
+
+    // Hand-craft a raw depth-33 byte stream (33 nested 1-element collections + 1 Point).
+    let w = std.bytes.Writer.new()
+    for _ in 0u64..(WKB_MAX_DEPTH + 1u64) {
+        w.push_u8(1u8)
+        w.push_u32_le(7u32)
+        w.push_u32_le(1u32)
+    }
+    w.push_u8(1u8)
+    w.push_u32_le(1u32)
+    w.push_u64_le(0u64)
+    w.push_u64_le(0u64)
+    let raw_33 = w.into_vec()
+    assert (try read_wkb(raw_33.view_of())).err() == .Some(WkbError.MaxDepthExceeded)
+}
+
+test "wkb fuzz random and damaged input never traps" (seed: u64) {
+    let rng = std.rand.seeded(seed ^ 0xA9_2026_1225u64)
+    let base_geom = WkbGeometry {
+        dims: Dimensions.Xyz,
+        srid: .Some(4326u32),
+        shape: WkbShape.Polygon([
+            [coord_xyz(0.0, 0.0, 1.0), coord_xyz(10.0, 0.0, 2.0), coord_xyz(0.0, 10.0, 3.0), coord_xyz(0.0, 0.0, 1.0)],
+        ]),
+    }
+    let valid = write_wkb(
+        base_geom,
+        WkbWriteOptions { byte_order: ByteOrder.LittleEndian, flavor: WkbFlavor.Extended },
+    )?
+
+    for iter in 0u64..12u64 {
+        let mode = (rng.next() + iter) % 3u64
+        let buf: Vec<u8> = Vec.new<u8>()
+        if mode == 0u64 {
+            // Pure random bytes (0..=96 bytes).
+            let len = rng.below(97u64)
+            for _ in 0u64..len {
+                buf.push((rng.next() & 0xFFu64).to_u8())
+            }
+        } else if mode == 1u64 {
+            // Structured random header + payload bytes (exercises deep parser branches & huge counts).
+            buf.push(rng.below(3u64).to_u8())
+            let base = rng.below(10u64).to_u32()
+            let dim_choice = rng.below(8u64)
+            let code = match dim_choice {
+                0u64 => base,
+                1u64 => base + 1000u32,
+                2u64 => base + 2000u32,
+                3u64 => base + 3000u32,
+                4u64 => base | 0x80000000u32,
+                5u64 => base | 0x40000000u32,
+                6u64 => base | 0xA0000000u32,
+                _ => base | 0xE0000000u32,
+            }
+            buf.push((code & 0xFFu32).to_u8())
+            buf.push(((code >> 8u32) & 0xFFu32).to_u8())
+            buf.push(((code >> 16u32) & 0xFFu32).to_u8())
+            buf.push(((code >> 24u32) & 0xFFu32).to_u8())
+            let extra = rng.below(81u64)
+            for _ in 0u64..extra {
+                buf.push((rng.next() & 0xFFu64).to_u8())
+            }
+        } else {
+            // Mutated valid WKB (corrupt bytes, truncate, or append trailing bytes).
+            let keep = rng.below(valid.len() + 1u64)
+            for i in 0u64..keep {
+                buf.push(valid[i])
+            }
+            let flips = rng.below(5u64)
+            for _ in 0u64..flips {
+                if buf.len() > 0u64 {
+                    let idx = rng.below(buf.len())
+                    buf[idx] = (rng.next() & 0xFFu64).to_u8()
+                }
+            }
+            if (rng.next() & 1u64) == 1u64 {
+                buf.push((rng.next() & 0xFFu64).to_u8())
+            }
+        }
+
+        let parsed = try read_wkb(buf.view_of())
+        if parsed is .Ok(geom) {
+            let re = write_wkb(
+                geom,
+                WkbWriteOptions { byte_order: ByteOrder.LittleEndian, flavor: WkbFlavor.Extended },
+            )?
+            let again = read_wkb(re.view_of())?
+            assert geom_bits_eq(geom, again)
+        }
+    }
+}
