@@ -1,0 +1,51 @@
+namespace atrium_plane_cabi
+
+/// Converts a slice of geographic coordinates into Japan Plane Rectangular coordinates
+/// for `zone_num` (`1..=19`) without allocating.
+///
+/// Returns `0` on success, or a negative error code:
+/// `-1` invalid zone, `-2` non-finite input, `-3` invalid geographic coordinate,
+/// `-4` out of zone range, `-5` buffer length mismatch.
+@export("atrium_plane_forward_batch")
+pub fn atrium_plane_forward_batch(
+    zone_num: u8,
+    input: [transfuse.GeoCoord],
+    mut output: [transfuse.ProjectedCoord],
+) -> i32 {
+    let r = try {
+        let z = transfuse.PlaneZone.from_number(zone_num)?
+        z.forward_batch(input, mut output)?
+        0i32
+    } catch {
+        transfuse.PlaneError.InvalidZone { .. } | transfuse.PlaneError.InvalidEpsg { .. } => -1i32,
+        transfuse.PlaneError.NonFiniteInput => -2i32,
+        transfuse.PlaneError.InvalidGeographicCoord => -3i32,
+        transfuse.PlaneError.OutOfZoneRange => -4i32,
+        transfuse.PlaneError.BufferLengthMismatch { .. } => -5i32,
+    }
+    r
+}
+
+/// Converts a slice of Japan Plane Rectangular coordinates back to geographic coordinates
+/// for `zone_num` (`1..=19`) without allocating.
+///
+/// Returns `0` on success, or a negative error code matching `atrium_plane_forward_batch`.
+@export("atrium_plane_inverse_batch")
+pub fn atrium_plane_inverse_batch(
+    zone_num: u8,
+    input: [transfuse.ProjectedCoord],
+    mut output: [transfuse.GeoCoord],
+) -> i32 {
+    let r = try {
+        let z = transfuse.PlaneZone.from_number(zone_num)?
+        z.inverse_batch(input, mut output)?
+        0i32
+    } catch {
+        transfuse.PlaneError.InvalidZone { .. } | transfuse.PlaneError.InvalidEpsg { .. } => -1i32,
+        transfuse.PlaneError.NonFiniteInput => -2i32,
+        transfuse.PlaneError.InvalidGeographicCoord => -3i32,
+        transfuse.PlaneError.OutOfZoneRange => -4i32,
+        transfuse.PlaneError.BufferLengthMismatch { .. } => -5i32,
+    }
+    r
+}

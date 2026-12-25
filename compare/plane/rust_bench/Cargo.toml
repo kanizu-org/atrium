@@ -1,0 +1,12 @@
+[package]
+name = "plane-compare"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Matches Kanizu's Cargo.toml (`proj = "=0.31.0"`), with bundled PROJ built from source.
+proj = { version = "=0.31.0", default-features = false, features = ["bundled_proj"] }
+
+[profile.release]
+opt-level = 3
+overflow-checks = true

@@ -1,0 +1,10 @@
+Package {
+    name: "atrium_plane_cabi"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "transfuse", source: .Path { path: "../../../packages/transfuse" } }
+    ]
+    ffi: Ffi {
+        symbols: ["atrium_plane_forward_batch", "atrium_plane_inverse_batch"]
+    }
+}
