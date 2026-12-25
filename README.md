@@ -16,7 +16,7 @@ It is meant for GIS and BIM users in general, in any country. Each part starts f
 | **`atrium`** | High-level indoor BIM domain layer: canonical level models, vertical circulation topology (stairs, escalators, elevators), room/wall/opening graphs, and IFC/Revit handover on top of `plasma`'s IFC reading | Planned |
 | **`graft`** | Two-way C-ABI layer: outbound C11 headers (`cdylib` / `staticlib`) for Rust and .NET hosts, plus inbound wrappers over GEOS/GDAL/PROJ for legacy formats and differential oracles | Planned |
 
-So far `transfuse` converts only Japan's plane zones and fits drawings to map points. Job [A-6](.agents/jobs/A-6-any-transverse-mercator.md) opens the conversion to other countries. `marrow` finds label points in polygons with holes.
+So far `transfuse` converts any transverse Mercator grid, with UTM and Japan's plane zones as presets, and fits drawings in any length unit to map points. `marrow` finds label points in polygons with holes.
 
 Parts are scored against plain Rust and [Kanizu](https://github.com/kanizu-org/kanizu), on speed and on how easily agents work with them. See [`compare/`](compare/README.md).
 

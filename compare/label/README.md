@@ -83,9 +83,12 @@ Installed, the Blood toolchain takes 246 MB and the Rust one here 624 MB.
 |---|---:|---:|---:|---:|---:|---:|
 | Tests written | 27 | 27 | 27 | 32 | 29 | 32 |
 | Lines of tests | 434 | 381 | 482 | 533 | 683 | 617 |
+| Tests that fail on the finished code | 0 | 2 | 0 | 2 | 1 | 2 |
 | Planted bugs caught, of 13 | 12 | 12 | 12 | 12 | 12 | 12 |
 
 All six missed the same bug, and that was my doing: see the first point under [What went wrong](#what-went-wrong).
+
+A few of the agents' tests fail on the finished code itself, 2 of 81 in Blood and 5 of 93 in Rust. Those don't count as catching a bug.
 
 ## Understand: reading and changing code
 
