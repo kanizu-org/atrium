@@ -181,6 +181,20 @@ fn a_ring_that_repeats_its_first_corner_and_one_without_any_surface() {
 }
 
 #[test]
+fn rounding_can_put_a_crossing_to_the_right_of_both_corners_of_its_edge() {
+    expect(&[at(-3.0, -6.65), at(1.2, 2.35), at(-20.0, 0.0)], &[3], &[1],
+        &[at(1.2, 2.3499999999999996), at(1.2, 2.35), at(0.0, 0.0)],
+        &[Some(0), None, Some(0)]);
+}
+
+#[test]
+fn rounding_can_put_a_crossing_to_the_left_of_both_corners_of_its_edge() {
+    expect(&[at(8.58, -3.753), at(-2.2, 1.72), at(20.0, 0.0)], &[3], &[1],
+        &[at(-2.200000000000001, 1.7199999999999998), at(-2.2, 1.72), at(8.0, 0.0)],
+        &[Some(0), None, Some(0)]);
+}
+
+#[test]
 fn coordinates_up_to_the_limit() {
     expect(&[at(-1e100, -1e100), at(1e100, -1e100), at(1e100, 1e100), at(-1e100, 1e100)], &[4], &[1],
         &[at(0.0, 0.0), at(9e99, 9e99), at(1.1e100, 0.0), at(0.0, -1.1e100), at(1e300, 1e300)],

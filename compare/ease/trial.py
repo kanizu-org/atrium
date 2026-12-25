@@ -10,6 +10,7 @@ can't come across the finished code. `new` makes the folder and its TASK.md. Giv
 that file and nothing else. `score` prints one JSON object for each folder.
 """
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -23,6 +24,9 @@ sys.dont_write_bytecode = True
 EASE = Path(__file__).resolve().parent
 ROOT = EASE.parent.parent
 TIMEOUT = 300
+# Blood keeps tens of megabytes for every folder it has ever worked in, so throwaway packages get
+# a cache that goes away with this program.
+CACHE = tempfile.TemporaryDirectory(prefix="trial-cache-")
 
 WORDS = {
     "blood": {
@@ -108,7 +112,7 @@ def run_tests(language, folder):
     """(passed, failed, note). A build that fails or runs out of time counts as one failure."""
     tool = ["blood", "test"] if language == "blood" else ["cargo", "test", "--no-fail-fast"]
     try:
-        run = subprocess.run(tool, cwd=folder, capture_output=True, text=True, timeout=TIMEOUT)
+        run = subprocess.run(tool, cwd=folder, capture_output=True, text=True, timeout=TIMEOUT, env={**os.environ, "BLOOD_CACHE_DIR": CACHE.name})
     except subprocess.TimeoutExpired:
         return 0, 1, "timeout"
     text = run.stdout + run.stderr
@@ -141,11 +145,20 @@ def stage(language, part, source, tests):
     return folder
 
 
+def try_tests(language, part, source, tests):
+    """What `run_tests` says about `source` with the given test files."""
+    folder = stage(language, part, source, tests)
+    try:
+        return run_tests(language, folder)
+    finally:
+        shutil.rmtree(folder.parent, ignore_errors=True)
+
+
 def missed_bugs(language, part, good, mutants, tests, already_red=0):
     """The planted bugs that turn no more of `tests` red than the good code does."""
 
     def red(index):
-        return run_tests(language, stage(language, part, mutants.plant(good, language, index), tests))[1] > already_red
+        return try_tests(language, part, mutants.plant(good, language, index), tests)[1] > already_red
 
     with ThreadPoolExecutor(4) as pool:
         found = list(pool.map(red, range(len(mutants.MUTANTS))))
@@ -206,14 +219,14 @@ def score(folder):
         "documentation_lookups": kinds["docs"],
     }
     key = "acceptance" if info["task"] == "write" else "change_acceptance"
-    passed, failed, note = run_tests(language, stage(language, part, source, [ROOT / part[key]]))
+    passed, failed, note = try_tests(language, part, source, [ROOT / part[key]])
     out["acceptance_passed"], out["acceptance_failed"], out["acceptance_note"] = passed, failed, note
     if info["task"] == "write":
         sys.path.insert(0, str(here))
         import mutants
 
         good = (ROOT / part["package"] / part["source"]).read_text()
-        passed, failed, note = run_tests(language, stage(language, part, good, [own]))
+        passed, failed, note = try_tests(language, part, good, [own])
         out["own_tests"] = passed + failed
         out["own_tests_wrong_on_good_code"] = failed
         out["own_tests_note"] = note

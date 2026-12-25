@@ -64,6 +64,10 @@ impl Box2 {
             && other.min_y <= self.max_y
     }
 
+    fn around_point(p: Point2) -> Box2 {
+        Box2 { min_x: p.x, min_y: p.y, max_x: p.x, max_y: p.y }
+    }
+
     fn around(boxes: &[Box2]) -> Box2 {
         boxes[1..].iter().fold(boxes[0], |a, b| Box2 {
             min_x: a.min_x.min(b.min_x),
@@ -111,8 +115,8 @@ pub struct BoxIndex {
     boxes: Vec<Box2>,
     /// Where each level ends in `boxes`.
     level_ends: Vec<usize>,
-    /// The number of each box of the first level.
-    ids: Vec<usize>,
+    /// The number of each box of the first level, and the lowest number inside each other box.
+    lowest: Vec<usize>,
 }
 
 impl BoxIndex {
@@ -129,48 +133,84 @@ impl BoxIndex {
             sort_by_middle(part, boxes, |b| (b.min_y, b.max_y));
         }
 
-        let ids: Vec<usize> = order.iter().map(|&i| i as usize).collect();
-        let mut all: Vec<Box2> = ids.iter().map(|&i| boxes[i]).collect();
+        let mut lowest: Vec<usize> = order.iter().map(|&i| i as usize).collect();
+        let mut all: Vec<Box2> = lowest.iter().map(|&i| boxes[i]).collect();
         let mut level_ends = vec![all.len()];
         let mut start = 0;
         while all.len() - start > NODE {
             let parents: Vec<Box2> = all[start..].chunks(NODE).map(Box2::around).collect();
+            let least = |ids: &[usize]| ids.iter().copied().fold(usize::MAX, usize::min);
+            let lowest_inside: Vec<usize> = lowest[start..].chunks(NODE).map(least).collect();
+            lowest.extend(lowest_inside);
             start = all.len();
             all.extend(parents);
             level_ends.push(all.len());
         }
-        Ok(BoxIndex { boxes: all, level_ends, ids })
+        Ok(BoxIndex { boxes: all, level_ends, lowest })
     }
 
     /// Numbers of all boxes that share a point with `area`, rising.
     pub fn search(&self, area: Box2) -> Vec<usize> {
         let mut found = Vec::new();
         if area.is_valid() {
-            self.visit(&area, |id| found.push(id));
+            self.visit(self.level_ends.len() - 1, 0, &area, &mut found);
         }
         found.sort_unstable();
         found
     }
 
-    /// Calls `found` with the number of each box that touches `area`, in any order.
-    fn visit(&self, area: &Box2, mut found: impl FnMut(usize)) {
-        self.visit_node(self.level_ends.len() - 1, 0, area, &mut found);
-    }
-
-    /// Looks at the boxes of `level` from its `first` on, up to `NODE` of them.
-    fn visit_node(&self, level: usize, first: usize, area: &Box2, found: &mut impl FnMut(usize)) {
+    /// Looks at the boxes of `level` from its `first` on, up to `NODE` of them, and at all that is
+    /// inside those. Calls `found` with the number of each box that touches `area`, in any order.
+    /// Where `wanted` says no to the lowest number in a box, the whole box is passed over.
+    fn visit(&self, level: usize, first: usize, area: &Box2, visitor: &mut impl Visitor) {
         let start = if level == 0 { 0 } else { self.level_ends[level - 1] };
         let from = start + first;
         let to = (from + NODE).min(self.level_ends[level]);
         for (i, b) in (first..).zip(&self.boxes[from..to]) {
-            if !b.touches(area) {
+            if !b.touches(area) || !visitor.wants(self.lowest[start + i]) {
                 continue;
             }
             if level == 0 {
-                found(self.ids[i]);
+                visitor.found(self.lowest[i]);
             } else {
-                self.visit_node(level - 1, i * NODE, area, found);
+                self.visit(level - 1, i * NODE, area, visitor);
             }
+        }
+    }
+}
+
+/// What to do with the boxes that are found.
+trait Visitor {
+    /// Whether a box is of interest, going by the lowest number inside it.
+    fn wants(&self, lowest: usize) -> bool;
+    fn found(&mut self, id: usize);
+}
+
+impl Visitor for Vec<usize> {
+    fn wants(&self, _: usize) -> bool {
+        true
+    }
+
+    fn found(&mut self, id: usize) {
+        self.push(id);
+    }
+}
+
+/// Looks for the lowest area that holds a point.
+struct Holder<'a> {
+    index: &'a AreaIndex,
+    p: Point2,
+    best: Option<usize>,
+}
+
+impl Visitor for Holder<'_> {
+    fn wants(&self, lowest: usize) -> bool {
+        self.best.is_none_or(|best| lowest < best)
+    }
+
+    fn found(&mut self, id: usize) {
+        if self.index.holds(id, self.p) {
+            self.best = Some(id);
         }
     }
 }
@@ -182,13 +222,33 @@ struct Edge {
     b: Point2,
 }
 
+impl Edge {
+    /// Where the edge is at height `y`, as SPEC.md says.
+    fn x_at(&self, y: f64) -> f64 {
+        (self.b.x - self.a.x) * (y - self.a.y) / (self.b.y - self.a.y) + self.a.x
+    }
+}
+
+/// How many neighbouring edges are looked at together.
+const RUN: usize = 16;
+
+/// Around up to `RUN` edges, so that most points can pass over all of them at once.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    low: f64,
+    high: f64,
+    right: f64,
+}
+
 /// Finds the area that holds a point. It can't be changed once it is built.
 #[derive(Debug, Clone)]
 pub struct AreaIndex {
     boxes: BoxIndex,
+    /// The edges of all areas. Those of each area start with a new run.
     edges: Vec<Edge>,
-    /// Where the edges of each area end in `edges`.
-    edge_ends: Vec<usize>,
+    runs: Vec<Run>,
+    /// Where the edges and the runs of each area end.
+    ends: Vec<(usize, usize)>,
 }
 
 /// Whether `ends` rises by at least `least` each time and ends at `total`.
@@ -216,15 +276,18 @@ impl AreaIndex {
             return Err(IndexError::InvalidCoordinate);
         }
         let mut boxes = Vec::with_capacity(area_ends.len());
-        let mut edges = Vec::with_capacity(points.len());
-        let mut edge_ends = Vec::with_capacity(area_ends.len());
+        let mut edges: Vec<Edge> = Vec::with_capacity(points.len());
+        let mut runs = Vec::with_capacity(points.len() / RUN + area_ends.len());
+        let mut ends = Vec::with_capacity(area_ends.len());
         let (mut ring, mut from) = (0, 0);
         for &area_end in area_ends {
-            let first = from;
+            let first = edges.len();
+            let mut around = Box2::around_point(points[from]);
             for &to in &ring_ends[ring..area_end] {
                 let corners = &points[from..to];
                 let mut last = corners[corners.len() - 1];
                 for &p in corners {
+                    around = Box2::around(&[around, Box2::around_point(p)]);
                     if last.y < p.y {
                         edges.push(Edge { a: last, b: p });
                     } else if p.y < last.y {
@@ -235,21 +298,25 @@ impl AreaIndex {
                 from = to;
             }
             ring = area_end;
-            let corner = Box2 {
-                min_x: points[first].x,
-                min_y: points[first].y,
-                max_x: points[first].x,
-                max_y: points[first].y,
-            };
-            boxes.push(points[first..from].iter().fold(corner, |a, p| Box2 {
-                min_x: a.min_x.min(p.x),
-                min_y: a.min_y.min(p.y),
-                max_x: a.max_x.max(p.x),
-                max_y: a.max_y.max(p.y),
-            }));
-            edge_ends.push(edges.len());
+            for part in edges[first..].chunks(RUN) {
+                let mut run = Run { low: part[0].a.y, high: part[0].b.y, right: part[0].a.x };
+                for edge in part {
+                    // Rounding can put a crossing a little outside of the two corners. But each
+                    // step of `x_at` keeps the order of its inputs, so all crossings lie between
+                    // the ones at both ends, and at the lower end that is exactly `a.x`.
+                    let end = edge.x_at(edge.b.y);
+                    run.low = run.low.min(edge.a.y);
+                    run.high = run.high.max(edge.b.y);
+                    run.right = run.right.max(edge.a.x).max(end);
+                    around.min_x = around.min_x.min(end);
+                }
+                around.max_x = around.max_x.max(run.right);
+                runs.push(run);
+            }
+            boxes.push(around);
+            ends.push((edges.len(), runs.len()));
         }
-        Ok(AreaIndex { boxes: BoxIndex::build(&boxes)?, edges, edge_ends })
+        Ok(AreaIndex { boxes: BoxIndex::build(&boxes)?, edges, runs, ends })
     }
 
     /// The number of the area that holds each point, the lowest one if there are several.
@@ -282,22 +349,26 @@ impl AreaIndex {
     }
 
     fn locate_one(&self, p: Point2) -> Option<usize> {
-        let mut best = None;
-        self.boxes.visit(&Box2 { min_x: p.x, min_y: p.y, max_x: p.x, max_y: p.y }, |area| {
-            if best.is_none_or(|b| area < b) && self.holds(area, p) {
-                best = Some(area);
-            }
-        });
-        best
+        let spot = Box2::around_point(p);
+        let mut holder = Holder { index: self, p, best: None };
+        self.boxes.visit(self.boxes.level_ends.len() - 1, 0, &spot, &mut holder);
+        holder.best
     }
 
     fn holds(&self, area: usize, p: Point2) -> bool {
-        let start = if area == 0 { 0 } else { self.edge_ends[area - 1] };
+        let (first_edge, first_run) = if area == 0 { (0, 0) } else { self.ends[area - 1] };
+        let (last_edge, last_run) = self.ends[area];
         let mut inside = false;
-        for Edge { a, b } in &self.edges[start..self.edge_ends[area]] {
-            // Of the two ends, only `b` is above `p`.
-            if a.y <= p.y && p.y < b.y {
-                inside ^= p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x;
+        let parts = self.edges[first_edge..last_edge].chunks(RUN);
+        for (run, edges) in self.runs[first_run..last_run].iter().zip(parts) {
+            if p.y < run.low || p.y >= run.high || p.x >= run.right {
+                continue;
+            }
+            for edge in edges {
+                // Of the two ends, only `b` is above `p`.
+                if edge.a.y <= p.y && p.y < edge.b.y {
+                    inside ^= p.x < edge.x_at(p.y);
+                }
             }
         }
         inside

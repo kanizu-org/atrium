@@ -200,6 +200,22 @@ test "a ring that repeats its first corner, and one without any surface" {
     }
 }
 
+test "rounding can put a crossing to the right of both corners of its edge" {
+    provide { std.tasks.PoolTasks } {
+        expect([at(-3.0, -6.65), at(1.2, 2.35), at(-20.0, 0.0)], [3u64], [1u64],
+            [at(1.2, 2.3499999999999996), at(1.2, 2.35), at(0.0, 0.0)],
+            [.Some(0u64), .None, .Some(0u64)])?
+    }
+}
+
+test "rounding can put a crossing to the left of both corners of its edge" {
+    provide { std.tasks.PoolTasks } {
+        expect([at(8.58, -3.753), at(-2.2, 1.72), at(20.0, 0.0)], [3u64], [1u64],
+            [at(-2.200000000000001, 1.7199999999999998), at(-2.2, 1.72), at(8.0, 0.0)],
+            [.Some(0u64), .None, .Some(0u64)])?
+    }
+}
+
 test "coordinates up to the limit" {
     provide { std.tasks.PoolTasks } {
         expect([at(-1e100, -1e100), at(1e100, -1e100), at(1e100, 1e100), at(-1e100, 1e100)], [4u64], [1u64],
