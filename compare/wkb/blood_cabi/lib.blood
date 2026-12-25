@@ -1,0 +1,123 @@
+namespace atrium_wkb_cabi
+
+priv fn err_code(e: plasma.WkbError) -> i32 {
+    match e {
+        plasma.WkbError.UnexpectedEnd => -1i32,
+        plasma.WkbError.InvalidByteOrder { .. } => -2i32,
+        plasma.WkbError.UnknownGeometryType { .. } => -3i32,
+        plasma.WkbError.UnexpectedMemberType { .. } => -4i32,
+        plasma.WkbError.MixedDimensions => -5i32,
+        plasma.WkbError.MaxDepthExceeded => -6i32,
+        plasma.WkbError.TrailingBytes { .. } => -7i32,
+        plasma.WkbError.SridNotSupportedInIso => -8i32,
+        plasma.WkbError.CountOverflow => -9i32,
+    }
+}
+
+priv fn sum_coords(coords: [plasma.Coord], mut count: u64, mut hash: u64) {
+    for c in coords {
+        count = count + 1u64
+        hash = hash.wrapping_add(c.x.to_bits() ^ c.y.to_bits())
+    }
+}
+
+priv fn tally_geom(g: plasma.WkbGeometry, mut count: u64, mut hash: u64) {
+    match g.shape {
+        plasma.WkbShape.Point(pt) => {
+            if pt is .Some(c) {
+                count = count + 1u64
+                hash = hash.wrapping_add(c.x.to_bits() ^ c.y.to_bits())
+            }
+        }
+        plasma.WkbShape.LineString(cs) => sum_coords(cs.view_of(), mut count, mut hash),
+        plasma.WkbShape.Polygon(rings) => {
+            for r in rings {
+                sum_coords(r.view_of(), mut count, mut hash)
+            }
+        }
+        plasma.WkbShape.MultiPoint(pts) => {
+            for pt in pts {
+                if pt is .Some(c) {
+                    count = count + 1u64
+                    hash = hash.wrapping_add(c.x.to_bits() ^ c.y.to_bits())
+                }
+            }
+        }
+        plasma.WkbShape.MultiLineString(lines) => {
+            for l in lines {
+                sum_coords(l.view_of(), mut count, mut hash)
+            }
+        }
+        plasma.WkbShape.MultiPolygon(polys) => {
+            for poly in polys {
+                for r in poly {
+                    sum_coords(r.view_of(), mut count, mut hash)
+                }
+            }
+        }
+        plasma.WkbShape.GeometryCollection(members) => {
+            for m in members {
+                tally_geom(m, mut count, mut hash)
+            }
+        }
+    }
+}
+
+priv fn fnv1a(bytes: [u8]) -> u64 {
+    let h = 14695981039346656037u64
+    for b in bytes {
+        h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64)
+    }
+    h
+}
+
+/// Decodes one WKB buffer and reports its coordinate count and bit-exact `(x ^ y)` hash.
+///
+/// Returns `0` on success or a negative error code (`-1`..`-9`) on failure.
+@export("atrium_wkb_read_check")
+pub fn atrium_wkb_read_check(bytes: [u8], mut out_coords: u64, mut out_hash: u64) -> i32 {
+    try {
+        let g = plasma.read_wkb(bytes)?
+        let count = 0u64
+        let hash = 0u64
+        tally_geom(g, mut count, mut hash)
+        out_coords = count
+        out_hash = hash
+        0i32
+    } catch {
+        e => err_code(e),
+    }
+}
+
+/// Decodes one WKB buffer and re-encodes it with `byte_order` (`0`=BE, `1`=LE) and
+/// `flavor` (`0`=ISO, `1`=Extended), reporting the output byte length and FNV-1a hash.
+///
+/// Returns `0` on success or a negative error code (`-1`..`-9`) on failure.
+@export("atrium_wkb_roundtrip")
+pub fn atrium_wkb_roundtrip(
+    bytes: [u8],
+    byte_order: u8,
+    flavor: u8,
+    mut out_len: u64,
+    mut out_hash: u64,
+) -> i32 {
+    let order = if byte_order == 0u8 {
+        plasma.ByteOrder.BigEndian
+    } else {
+        plasma.ByteOrder.LittleEndian
+    }
+    let fl = if flavor == 0u8 {
+        plasma.WkbFlavor.Iso
+    } else {
+        plasma.WkbFlavor.Extended
+    }
+    try {
+        let g = plasma.read_wkb(bytes)?
+        let out = plasma.write_wkb(g, plasma.WkbWriteOptions { byte_order: order, flavor: fl })?
+        out_len = out.len()
+        out_hash = fnv1a(out.view_of())
+        0i32
+    } catch {
+        e => err_code(e),
+    }
+}

@@ -1,6 +1,6 @@
 # Task: read it, then change it
 
-`{source}` finds label points for polygons, in {language}. You haven't seen it before.
+`{source}` {summary}, in {language}. You haven't seen it before.
 
 **1. Read.** Read `{source}`, then answer `QUESTIONS.md` from reading alone, before you run anything. Write the answers to `answers.json` as one object, such as `{{"1": "...", "2": "..."}}`.
 

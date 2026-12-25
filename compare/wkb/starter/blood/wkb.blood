@@ -1,0 +1,124 @@
+namespace plasma
+
+/// Maximum allowed nesting depth of `GeometryCollection` (top-level geometry is depth `0`).
+pub const WKB_MAX_DEPTH: u64 = 32u64
+
+/// Coordinate dimensionality of a WKB geometry.
+@derive(Copy, Eq, Show)
+pub enum Dimensions {
+    /// 2D `(x, y)`.
+    Xy
+    /// 3D `(x, y, z)`.
+    Xyz
+    /// 2D + measure `(x, y, m)`.
+    Xym
+    /// 3D + measure `(x, y, z, m)`.
+    Xyzm
+}
+
+/// Byte order of WKB integer and floating-point fields.
+@derive(Copy, Eq, Show)
+pub enum ByteOrder {
+    /// Big-endian (XDR, byte order marker `0`).
+    BigEndian
+    /// Little-endian (NDR, byte order marker `1`).
+    LittleEndian
+}
+
+/// Type-code encoding flavor when writing WKB.
+@derive(Copy, Eq, Show)
+pub enum WkbFlavor {
+    /// OGC / ISO 13249-3 WKB (`base + 0/1000/2000/3000`; cannot carry an SRID).
+    Iso
+    /// PostGIS Extended WKB (EWKB bit flags for Z, M, and optional SRID).
+    Extended
+}
+
+/// Options controlling WKB encoding. Caller explicitly chooses byte order and flavor.
+@derive(Copy, Eq, Show)
+pub struct WkbWriteOptions {
+    pub byte_order: ByteOrder
+    pub flavor: WkbFlavor
+}
+
+/// A geometry coordinate with up to four ordinates `(x, y, z, m)` in the caller's units and CRS.
+@derive(Copy, Show)
+pub struct Coord {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub m: f64
+}
+
+/// Convenience constructor for a 2D coordinate (`z = 0.0`, `m = 0.0`).
+pub fn coord_xy(x: f64, y: f64) -> Coord {
+    Coord { x, y, z: 0.0, m: 0.0 }
+}
+
+/// Convenience constructor for a 3D coordinate (`m = 0.0`).
+pub fn coord_xyz(x: f64, y: f64, z: f64) -> Coord {
+    Coord { x, y, z, m: 0.0 }
+}
+
+/// Convenience constructor for a 2D+M coordinate (`z = 0.0`).
+pub fn coord_xym(x: f64, y: f64, m: f64) -> Coord {
+    Coord { x, y, z: 0.0, m }
+}
+
+/// Convenience constructor for a 3D+M coordinate.
+pub fn coord_xyzm(x: f64, y: f64, z: f64, m: f64) -> Coord {
+    Coord { x, y, z, m }
+}
+
+/// Errors returned by `read_wkb` and `write_wkb`.
+@derive(Copy, Eq, Show)
+pub enum WkbError {
+    UnexpectedEnd
+    InvalidByteOrder { value: u8 }
+    UnknownGeometryType { code: u32 }
+    UnexpectedMemberType { expected: u32, found: u32 }
+    MixedDimensions
+    MaxDepthExceeded
+    TrailingBytes { count: u64 }
+    SridNotSupportedInIso
+    CountOverflow
+}
+
+/// A decoded or constructed WKB geometry with its dimensionality, optional SRID, and shape.
+pub struct WkbGeometry {
+    pub dims: Dimensions
+    pub srid: Option<u32>
+    pub shape: WkbShape
+}
+
+/// The seven OGC Simple Feature geometry shapes.
+pub enum WkbShape {
+    Point(Option<Coord>)
+    LineString(Vec<Coord>)
+    Polygon(Vec<Vec<Coord>>)
+    MultiPoint(Vec<Option<Coord>>)
+    MultiLineString(Vec<Vec<Coord>>)
+    MultiPolygon(Vec<Vec<Vec<Coord>>>)
+    GeometryCollection(Vec<WkbGeometry>)
+}
+
+/// Returns the number of active `f64` ordinates (`2`, `3`, or `4`) for `dims`.
+pub fn Dimensions.count(dims: Dimensions) -> u64 {
+    match dims {
+        Dimensions.Xy => 2u64,
+        Dimensions.Xyz | Dimensions.Xym => 3u64,
+        Dimensions.Xyzm => 4u64,
+    }
+}
+
+/// Decodes one OGC ISO WKB or PostGIS Extended WKB (EWKB) geometry from `bytes`. See SPEC.md.
+pub fn read_wkb(bytes: [u8]) -> WkbGeometry fails { WkbError } {
+    // Not written yet.
+    fail WkbError.UnexpectedEnd
+}
+
+/// Encodes `geom` to WKB using `options.byte_order` and `options.flavor`. See SPEC.md.
+pub fn write_wkb(geom: WkbGeometry, options: WkbWriteOptions) -> Vec<u8> fails { WkbError } {
+    // Not written yet.
+    fail WkbError.UnexpectedEnd
+}
