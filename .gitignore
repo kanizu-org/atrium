@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.wasm
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+.DS_Store

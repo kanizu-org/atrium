@@ -1,0 +1,39 @@
+namespace transfuse
+
+/// Geographic coordinates in decimal degrees (WGS84 / JGD2011 ellipsoid)
+/// with optional ellipsoidal height in meters.
+@repr(C) @derive(Copy)
+pub struct GeoCoord {
+    pub lat_deg: f64
+    pub lon_deg: f64
+    pub height_m: f64
+}
+
+/// Planar projected coordinates in meters.
+/// Uses GIS easting/northing convention (`x = easting`, `y = northing`).
+@repr(C) @derive(Copy)
+pub struct ProjectedCoord {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn geo_2d(lat_deg: f64, lon_deg: f64) -> GeoCoord {
+    GeoCoord { lat_deg, lon_deg, height_m: 0.0 }
+}
+
+pub fn projected_2d(x: f64, y: f64) -> ProjectedCoord {
+    ProjectedCoord { x, y, z: 0.0 }
+}
+
+test "coord constructors" {
+    let g = geo_2d(35.681236, 139.767125)
+    assert g.lat_deg == 35.681236
+    assert g.lon_deg == 139.767125
+    assert g.height_m == 0.0
+
+    let p = projected_2d(-6197.0, -35432.0)
+    assert p.x == -6197.0
+    assert p.y == -35432.0
+    assert p.z == 0.0
+}
