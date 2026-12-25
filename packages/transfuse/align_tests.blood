@@ -368,3 +368,24 @@ test "align custom AlignRng layer, minimum 2-point fit, and z pass-through" {
     assert align_approx_eq(ransac.transform.scale, t.scale, 1.0e-9)
     assert ransac.rms < 1.0e-12
 }
+
+test "align refuses points in one place at map coordinates" {
+    // Averaging these raw coordinates rounds, so the points must not look spread out.
+    let spot = projected_2d(-135526.13867839245, 101601.62866074883)
+    for count in 2u64..=12u64 {
+        let same_src: Vec<PointPair> = Vec.with_capacity<PointPair>(count)
+        let same_dst: Vec<PointPair> = Vec.with_capacity<PointPair>(count)
+        for i in 0u64..count {
+            let fi = i.to_f64()
+            let spread = projected_2d(spot.x + fi * 7.3, spot.y - fi * fi * 1.9)
+            same_src.push(PointPair { source: spot, target: spread })
+            same_dst.push(PointPair { source: spread, target: spot })
+        }
+        assert (try fit_similarity(same_src.view_of(), FitOptions {})).err() == .Some(AlignError.DegeneratePoints)
+        assert (try fit_similarity(same_dst.view_of(), FitOptions {})).err() == .Some(AlignError.DegeneratePoints)
+        let r = provide { AlignRng.Seeded(1u64) } {
+            try fit_ransac(same_src.view_of(), RansacOptions { tolerance: 0.1, iterations: 5u64 })
+        }
+        assert r.err() == .Some(AlignError.DegeneratePoints)
+    }
+}

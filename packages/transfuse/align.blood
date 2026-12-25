@@ -234,16 +234,19 @@ priv fn validate_pairs(pairs: [PointPair]) -> () fails { AlignError } {
 priv fn check_non_degenerate_spread(pairs: [PointPair]) -> () fails { AlignError } {
     let n = pairs.len()
     let inv_n = 1.0 / n.to_f64()
+    // Sum offsets from the first pair: points all in one place then have exactly zero
+    // spread, where a mean of raw coordinates rounds and leaves a false one.
+    let first = pairs[0u64]
     let mx = 0.0
     let my = 0.0
     let mu = 0.0
     let mv = 0.0
     for i in 0u64..n {
         let pair = pairs[i]
-        mx = mx + pair.source.x
-        my = my + pair.source.y
-        mu = mu + pair.target.x
-        mv = mv + pair.target.y
+        mx = mx + (pair.source.x - first.source.x)
+        my = my + (pair.source.y - first.source.y)
+        mu = mu + (pair.target.x - first.target.x)
+        mv = mv + (pair.target.y - first.target.y)
     }
     mx = mx * inv_n
     my = my * inv_n
@@ -254,10 +257,10 @@ priv fn check_non_degenerate_spread(pairs: [PointPair]) -> () fails { AlignError
     let sqq = 0.0
     for i in 0u64..n {
         let pair = pairs[i]
-        let dx = pair.source.x - mx
-        let dy = pair.source.y - my
-        let du = pair.target.x - mu
-        let dv = pair.target.y - mv
+        let dx = (pair.source.x - first.source.x) - mx
+        let dy = (pair.source.y - first.source.y) - my
+        let du = (pair.target.x - first.target.x) - mu
+        let dv = (pair.target.y - first.target.y) - mv
         spp = spp + dx * dx + dy * dy
         sqq = sqq + du * du + dv * dv
     }
@@ -302,6 +305,9 @@ priv fn solve_from_sums(
 priv fn solve_similarity_all(pairs: [PointPair], lock_scale: bool) -> Similarity2D fails { AlignError } {
     let n = pairs.len()
     let inv_n = 1.0 / n.to_f64()
+    // Sum offsets from the first pair: points all in one place then have exactly zero
+    // spread, where a mean of raw coordinates rounds and leaves a false one.
+    let first = pairs[0u64]
 
     let mx = 0.0
     let my = 0.0
@@ -309,10 +315,10 @@ priv fn solve_similarity_all(pairs: [PointPair], lock_scale: bool) -> Similarity
     let mv = 0.0
     for i in 0u64..n {
         let pair = pairs[i]
-        mx = mx + pair.source.x
-        my = my + pair.source.y
-        mu = mu + pair.target.x
-        mv = mv + pair.target.y
+        mx = mx + (pair.source.x - first.source.x)
+        my = my + (pair.source.y - first.source.y)
+        mu = mu + (pair.target.x - first.target.x)
+        mv = mv + (pair.target.y - first.target.y)
     }
     mx = mx * inv_n
     my = my * inv_n
@@ -325,17 +331,27 @@ priv fn solve_similarity_all(pairs: [PointPair], lock_scale: bool) -> Similarity
     let cov_sin = 0.0
     for i in 0u64..n {
         let pair = pairs[i]
-        let dx = pair.source.x - mx
-        let dy = pair.source.y - my
-        let du = pair.target.x - mu
-        let dv = pair.target.y - mv
+        let dx = (pair.source.x - first.source.x) - mx
+        let dy = (pair.source.y - first.source.y) - my
+        let du = (pair.target.x - first.target.x) - mu
+        let dv = (pair.target.y - first.target.y) - mv
         spp = spp + dx * dx + dy * dy
         sqq = sqq + du * du + dv * dv
         cov_cos = cov_cos + dx * du + dy * dv
         cov_sin = cov_sin + dx * dv - dy * du
     }
 
-    solve_from_sums(mx, my, mu, mv, spp, sqq, cov_cos, cov_sin, lock_scale)?
+    solve_from_sums(
+        first.source.x + mx,
+        first.source.y + my,
+        first.target.x + mu,
+        first.target.y + mv,
+        spp,
+        sqq,
+        cov_cos,
+        cov_sin,
+        lock_scale,
+    )?
 }
 
 priv fn solve_similarity_subset(
@@ -348,6 +364,9 @@ priv fn solve_similarity_subset(
         fail AlignError.TooFewPoints { count: k }
     }
     let inv_k = 1.0 / k.to_f64()
+    // Sum offsets from the first pair: points all in one place then have exactly zero
+    // spread, where a mean of raw coordinates rounds and leaves a false one.
+    let first = pairs[indices[0u64]]
 
     let mx = 0.0
     let my = 0.0
@@ -355,10 +374,10 @@ priv fn solve_similarity_subset(
     let mv = 0.0
     for idx in 0u64..k {
         let pair = pairs[indices[idx]]
-        mx = mx + pair.source.x
-        my = my + pair.source.y
-        mu = mu + pair.target.x
-        mv = mv + pair.target.y
+        mx = mx + (pair.source.x - first.source.x)
+        my = my + (pair.source.y - first.source.y)
+        mu = mu + (pair.target.x - first.target.x)
+        mv = mv + (pair.target.y - first.target.y)
     }
     mx = mx * inv_k
     my = my * inv_k
@@ -371,17 +390,27 @@ priv fn solve_similarity_subset(
     let cov_sin = 0.0
     for idx in 0u64..k {
         let pair = pairs[indices[idx]]
-        let dx = pair.source.x - mx
-        let dy = pair.source.y - my
-        let du = pair.target.x - mu
-        let dv = pair.target.y - mv
+        let dx = (pair.source.x - first.source.x) - mx
+        let dy = (pair.source.y - first.source.y) - my
+        let du = (pair.target.x - first.target.x) - mu
+        let dv = (pair.target.y - first.target.y) - mv
         spp = spp + dx * dx + dy * dy
         sqq = sqq + du * du + dv * dv
         cov_cos = cov_cos + dx * du + dy * dv
         cov_sin = cov_sin + dx * dv - dy * du
     }
 
-    solve_from_sums(mx, my, mu, mv, spp, sqq, cov_cos, cov_sin, lock_scale)?
+    solve_from_sums(
+        first.source.x + mx,
+        first.source.y + my,
+        first.target.x + mu,
+        first.target.y + mv,
+        spp,
+        sqq,
+        cov_cos,
+        cov_sin,
+        lock_scale,
+    )?
 }
 
 priv fn solve_pair(a: PointPair, b: PointPair, lock_scale: bool) -> Similarity2D fails { AlignError } {
