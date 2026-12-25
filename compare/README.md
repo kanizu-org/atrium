@@ -18,6 +18,7 @@ Kanizu is compared on results, speed and size only. Its code is older, does more
 |---|---|---|
 | `transfuse` plane zones | Latitude and longitude to map metres and back | [`plane/`](plane/README.md), from before this page: no counted ease-of-use scores |
 | `marrow` label points | Where a label, room tag or pin fits in a polygon | [`label/`](label/README.md) |
+| `marrow` points in areas | Which parcel, room or district holds each point, on several threads | [`join/`](join/README.md) |
 | `plasma` WKB geometry | Read and write OGC ISO WKB and PostGIS EWKB geometry | [`wkb/`](wkb/README.md) |
 | `plasma` STEP text | Read the text format of IFC into records, with any mistake located to the byte | [`step/`](step/README.md) |
 | `capillary` shortest paths | Shortest paths, nearest targets and closed links in a weighted network | [`route/`](route/README.md) |

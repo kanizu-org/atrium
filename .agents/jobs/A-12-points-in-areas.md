@@ -1,7 +1,7 @@
 ---
 id: A-12
 title: marrow finds which area holds each point, on several threads, scored against Rust
-status: claimed
+status: done
 waits_on:
 agent: Claude Code, 2026-12-25T21:35:00Z
 ---

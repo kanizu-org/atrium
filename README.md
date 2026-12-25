@@ -16,7 +16,7 @@ It is meant for GIS and BIM users in general, in any country. Each part starts f
 | **`atrium`** | High-level indoor BIM domain layer: canonical level models, vertical circulation topology (stairs, escalators, elevators), room/wall/opening graphs, and IFC/Revit handover on top of `plasma`'s IFC reading | Planned |
 | **`graft`** | Two-way C-ABI layer: outbound C11 headers (`cdylib` / `staticlib`) for Rust and .NET hosts, plus inbound wrappers over GEOS/GDAL/PROJ for legacy formats and differential oracles | Planned |
 
-So far `transfuse` converts any transverse Mercator grid, with UTM and Japan's plane zones as presets, and fits drawings in any length unit to map points. `marrow` finds label points in polygons with holes. `plasma` reads and writes WKB geometry, and reads STEP text, the format of IFC. `capillary` finds shortest paths in a network.
+So far `transfuse` converts any transverse Mercator grid, with UTM and Japan's plane zones as presets, and fits drawings in any length unit to map points. `marrow` finds label points in polygons with holes, and which area holds each of many points. `plasma` reads and writes WKB geometry, and reads STEP text, the format of IFC. `capillary` finds shortest paths in a network.
 
 Parts are scored against plain Rust and [Kanizu](https://github.com/kanizu-org/kanizu), on speed and on how easily agents work with them. See [`compare/`](compare/README.md).
 

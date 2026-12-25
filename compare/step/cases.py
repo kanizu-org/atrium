@@ -1174,7 +1174,7 @@ def check():
         if "text" in name:
             for file in READS[name]:
                 body = file.split(b"#1=A(", 1)[1].rsplit(b");ENDSEC;END", 1)[0]
-                texts += re.findall(rb"'(?:\\S\\.|''|[^'])*'", body, re.S)
+                texts += re.findall(rb"'(?:\\S\\.|''|[^'\\]|\\(?!S\\))*'", body, re.S)
     # What IfcOpenShell reads in its own way: line ends in text, `\S\'` and the character 0. It drops
     # characters written directly in UTF-8, which only the newest edition of the standard allows, and characters from surrogate pairs.
     known = [t for t in texts if re.search(rb"\n|[^\x00-\x7f]|\\S\\'|\\X\\00|\\X2\\(0000|.*D[89AB])", t)]
