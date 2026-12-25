@@ -1,0 +1,776 @@
+namespace plasma
+
+/// Maximum allowed nesting depth of `GeometryCollection` (top-level geometry is depth `0`).
+pub const WKB_MAX_DEPTH: u64 = 32u64
+
+const WKB_POINT: u32 = 1u32
+const WKB_LINE_STRING: u32 = 2u32
+const WKB_POLYGON: u32 = 3u32
+const WKB_MULTI_POINT: u32 = 4u32
+const WKB_MULTI_LINE_STRING: u32 = 5u32
+const WKB_MULTI_POLYGON: u32 = 6u32
+const WKB_GEOMETRY_COLLECTION: u32 = 7u32
+
+const EWKB_Z_FLAG: u32 = 0x80000000u32
+const EWKB_M_FLAG: u32 = 0x40000000u32
+const EWKB_SRID_FLAG: u32 = 0x20000000u32
+const EWKB_RESERVED_FLAG: u32 = 0x10000000u32
+const EWKB_FLAGS_MASK: u32 = 0xF0000000u32
+const ISO_TYPE_MASK: u32 = 0x0FFFFFFFu32
+const CANONICAL_NAN_BITS: u64 = 0x7ff8000000000000u64
+const MAX_U32_U64: u64 = 0xFFFFFFFFu64
+
+/// Coordinate dimensionality of a WKB geometry.
+@derive(Copy, Eq, Show)
+pub enum Dimensions {
+    /// 2D `(x, y)`.
+    Xy
+    /// 3D `(x, y, z)`.
+    Xyz
+    /// 2D + measure `(x, y, m)`.
+    Xym
+    /// 3D + measure `(x, y, z, m)`.
+    Xyzm
+}
+
+/// Byte order of WKB integer and floating-point fields.
+@derive(Copy, Eq, Show)
+pub enum ByteOrder {
+    /// Big-endian (XDR, byte order marker `0`).
+    BigEndian
+    /// Little-endian (NDR, byte order marker `1`).
+    LittleEndian
+}
+
+/// Type-code encoding flavor when writing WKB.
+@derive(Copy, Eq, Show)
+pub enum WkbFlavor {
+    /// OGC / ISO 13249-3 WKB (`base + 0/1000/2000/3000`; cannot carry an SRID).
+    Iso
+    /// PostGIS Extended WKB (EWKB bit flags for Z, M, and optional SRID).
+    Extended
+}
+
+/// Options controlling WKB encoding. Caller explicitly chooses byte order and flavor.
+@derive(Copy, Eq, Show)
+pub struct WkbWriteOptions {
+    pub byte_order: ByteOrder
+    pub flavor: WkbFlavor
+}
+
+/// A geometry coordinate with up to four ordinates `(x, y, z, m)` in the caller's units and CRS.
+///
+/// Unused ordinates for a given `Dimensions` are `0.0`. All active ordinates are preserved
+/// bit-for-bit during WKB reading and writing.
+@derive(Copy, Show)
+pub struct Coord {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub m: f64
+}
+
+/// Convenience constructor for a 2D coordinate (`z = 0.0`, `m = 0.0`).
+pub fn coord_xy(x: f64, y: f64) -> Coord {
+    Coord { x, y, z: 0.0, m: 0.0 }
+}
+
+/// Convenience constructor for a 3D coordinate (`m = 0.0`).
+pub fn coord_xyz(x: f64, y: f64, z: f64) -> Coord {
+    Coord { x, y, z, m: 0.0 }
+}
+
+/// Convenience constructor for a 2D+M coordinate (`z = 0.0`).
+pub fn coord_xym(x: f64, y: f64, m: f64) -> Coord {
+    Coord { x, y, z: 0.0, m }
+}
+
+/// Convenience constructor for a 3D+M coordinate.
+pub fn coord_xyzm(x: f64, y: f64, z: f64, m: f64) -> Coord {
+    Coord { x, y, z, m }
+}
+
+/// Errors returned by `read_wkb` and `write_wkb`.
+@derive(Copy, Eq, Show)
+pub enum WkbError {
+    /// Input ended before a required field or a declared count exceeded remaining bytes.
+    UnexpectedEnd
+    /// Byte-order marker was neither `0` (big-endian) nor `1` (little-endian).
+    InvalidByteOrder { value: u8 }
+    /// Type code was not one of the seven Simple Feature types, used reserved bits,
+    /// or mixed EWKB Z/M flags with ISO dimension offsets.
+    UnknownGeometryType { code: u32 }
+    /// A `MultiPoint`, `MultiLineString`, or `MultiPolygon` member had the wrong base type.
+    UnexpectedMemberType { expected: u32, found: u32 }
+    /// A `MultiPoint`, `MultiLineString`, or `MultiPolygon` member did not match its parent's dimensions.
+    MixedDimensions
+    /// A `Multi*` member carries an SRID that its parent does not have.
+    MixedSrids
+    /// `GeometryCollection` nesting exceeded `WKB_MAX_DEPTH` (`32`).
+    MaxDepthExceeded
+    /// Extra bytes remained after the top-level geometry.
+    TrailingBytes { count: u64 }
+    /// Attempted to write a geometry carrying an SRID with `WkbFlavor.Iso`.
+    SridNotSupportedInIso
+    /// A list length exceeded `u32.MAX` when writing WKB.
+    CountOverflow
+}
+
+/// A decoded or constructed WKB geometry with its dimensionality, optional SRID, and shape.
+///
+/// The datum and axis units are whatever the caller's data uses (identified by `srid` if present);
+/// WKB reading and writing never transform coordinates or drop an SRID.
+pub struct WkbGeometry {
+    pub dims: Dimensions
+    pub srid: Option<u32>
+    pub shape: WkbShape
+}
+
+/// The seven OGC Simple Feature geometry shapes.
+pub enum WkbShape {
+    /// A point, or `.None` for an empty point (`POINT EMPTY`, encoded as all-`NaN` ordinates).
+    Point(Option<Coord>)
+    /// A sequence of coordinates (empty `Vec` for `LINESTRING EMPTY`).
+    LineString(Vec<Coord>)
+    /// A list of linear rings (exterior ring first, then holes; empty `Vec` for `POLYGON EMPTY`).
+    Polygon(Vec<Vec<Coord>>)
+    /// A list of points, each optionally empty.
+    MultiPoint(Vec<Option<Coord>>)
+    /// A list of line strings.
+    MultiLineString(Vec<Vec<Coord>>)
+    /// A list of polygons (each a list of rings).
+    MultiPolygon(Vec<Vec<Vec<Coord>>>)
+    /// A heterogeneous collection of geometries (up to `WKB_MAX_DEPTH` levels deep).
+    GeometryCollection(Vec<WkbGeometry>)
+}
+
+@derive(Copy)
+priv struct WkbHeader {
+    order: ByteOrder
+    base: u32
+    dims: Dimensions
+    srid: Option<u32>
+}
+
+/// Decodes one OGC ISO WKB or PostGIS Extended WKB (EWKB) geometry from `bytes`.
+///
+/// Supports all seven Simple Feature types, both byte orders, `Xy`/`Xyz`/`Xym`/`Xyzm`,
+/// optional SRID (kept on `WkbGeometry.srid`), and empty shapes.
+/// Validates untrusted counts against remaining bytes before allocating and enforces
+/// `WKB_MAX_DEPTH` (`32`) on nested `GeometryCollection`s. Never traps on malformed input.
+pub fn read_wkb(bytes: [u8]) -> WkbGeometry fails { WkbError } {
+    let reader = std.bytes.Reader.new(bytes)
+    let geom = read_geometry(mut reader, 0u64)?
+    let trailing = reader.remaining()
+    if trailing > 0u64 {
+        fail WkbError.TrailingBytes { count: trailing }
+    }
+    geom
+}
+
+/// Encodes `geom` to WKB using the caller-selected `options.byte_order` and `options.flavor`.
+///
+/// Fails with `WkbError.SridNotSupportedInIso` if `options.flavor == .Iso` and `geom` (or any
+/// nested `GeometryCollection` member) carries an SRID. Fails with `WkbError.MaxDepthExceeded`
+/// if nesting exceeds `WKB_MAX_DEPTH` (`32`).
+pub fn write_wkb(geom: WkbGeometry, options: WkbWriteOptions) -> Vec<u8> fails { WkbError } {
+    let size = encoded_size(geom, options, 0u64)?
+    let w = std.bytes.Writer.with_capacity(size)
+    write_geometry(mut w, geom, options, 0u64)?
+    w.into_vec()
+}
+
+/// Returns the number of active `f64` ordinates (`2`, `3`, or `4`) for `dims`.
+pub fn Dimensions.count(dims: Dimensions) -> u64 {
+    match dims {
+        Dimensions.Xy => 2u64,
+        Dimensions.Xyz | Dimensions.Xym => 3u64,
+        Dimensions.Xyzm => 4u64,
+    }
+}
+
+priv fn dims_coord_bytes(dims: Dimensions) -> u64 {
+    dims.count() * 8u64
+}
+
+priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { WkbError } {
+    let .Some(b) = r.u8() else { fail WkbError.UnexpectedEnd }
+    b
+}
+
+priv fn read_u32(mut r: std.bytes.Reader, order: ByteOrder) -> u32 fails { WkbError } {
+    let opt = match order {
+        ByteOrder.LittleEndian => r.u32_le(),
+        ByteOrder.BigEndian => r.u32_be(),
+    }
+    let .Some(v) = opt else { fail WkbError.UnexpectedEnd }
+    v
+}
+
+priv fn read_f64(mut r: std.bytes.Reader, order: ByteOrder) -> f64 fails { WkbError } {
+    let opt = match order {
+        ByteOrder.LittleEndian => r.u64_le(),
+        ByteOrder.BigEndian => r.u64_be(),
+    }
+    let .Some(bits) = opt else { fail WkbError.UnexpectedEnd }
+    std.f64.from_bits(bits)
+}
+
+priv fn read_header(mut r: std.bytes.Reader) -> WkbHeader fails { WkbError } {
+    let order_byte = read_u8(mut r)?
+    let order = match order_byte {
+        0u8 => ByteOrder.BigEndian,
+        1u8 => ByteOrder.LittleEndian,
+        other => fail WkbError.InvalidByteOrder { value: other },
+    }
+    let code = read_u32(mut r, order)?
+    let flags = code & EWKB_FLAGS_MASK
+    if (flags & EWKB_RESERVED_FLAG) != 0u32 {
+        fail WkbError.UnknownGeometryType { code }
+    }
+    let iso = code & ISO_TYPE_MASK
+    let iso_group = iso / 1000u32
+    let base = iso % 1000u32
+    if iso_group > 3u32 || base < WKB_POINT || base > WKB_GEOMETRY_COLLECTION {
+        fail WkbError.UnknownGeometryType { code }
+    }
+    let ewkb_z = (flags & EWKB_Z_FLAG) != 0u32
+    let ewkb_m = (flags & EWKB_M_FLAG) != 0u32
+    if (ewkb_z || ewkb_m) && iso_group != 0u32 {
+        fail WkbError.UnknownGeometryType { code }
+    }
+    let has_z = ewkb_z || iso_group == 1u32 || iso_group == 3u32
+    let has_m = ewkb_m || iso_group == 2u32 || iso_group == 3u32
+    let dims = match (has_z, has_m) {
+        (false, false) => Dimensions.Xy,
+        (true, false) => Dimensions.Xyz,
+        (false, true) => Dimensions.Xym,
+        (true, true) => Dimensions.Xyzm,
+    }
+    let srid: Option<u32> = if (flags & EWKB_SRID_FLAG) != 0u32 {
+        let s = read_u32(mut r, order)?
+        .Some(s)
+    } else {
+        .None
+    }
+    WkbHeader { order, base, dims, srid }
+}
+
+priv fn check_count(r: std.bytes.Reader, count: u32, min_item_bytes: u64) -> u64 fails { WkbError } {
+    let n = count.to_u64()
+    if n > r.remaining() / min_item_bytes {
+        fail WkbError.UnexpectedEnd
+    }
+    n
+}
+
+priv fn read_coord(mut r: std.bytes.Reader, order: ByteOrder, dims: Dimensions) -> Coord fails { WkbError } {
+    let x = read_f64(mut r, order)?
+    let y = read_f64(mut r, order)?
+    match dims {
+        Dimensions.Xy => Coord { x, y, z: 0.0, m: 0.0 },
+        Dimensions.Xyz => {
+            let z = read_f64(mut r, order)?
+            Coord { x, y, z, m: 0.0 }
+        }
+        Dimensions.Xym => {
+            let m = read_f64(mut r, order)?
+            Coord { x, y, z: 0.0, m }
+        }
+        Dimensions.Xyzm => {
+            let z = read_f64(mut r, order)?
+            let m = read_f64(mut r, order)?
+            Coord { x, y, z, m }
+        }
+    }
+}
+
+priv fn read_point_opt(
+    mut r: std.bytes.Reader,
+    order: ByteOrder,
+    dims: Dimensions,
+) -> Option<Coord> fails { WkbError } {
+    let c = read_coord(mut r, order, dims)?
+    let all_nan = match dims {
+        Dimensions.Xy => c.x.is_nan() && c.y.is_nan(),
+        Dimensions.Xyz => c.x.is_nan() && c.y.is_nan() && c.z.is_nan(),
+        Dimensions.Xym => c.x.is_nan() && c.y.is_nan() && c.m.is_nan(),
+        Dimensions.Xyzm => c.x.is_nan() && c.y.is_nan() && c.z.is_nan() && c.m.is_nan(),
+    }
+    if all_nan { .None } else { .Some(c) }
+}
+
+priv fn read_coords(
+    mut r: std.bytes.Reader,
+    order: ByteOrder,
+    dims: Dimensions,
+) -> Vec<Coord> fails { WkbError } {
+    let raw_count = read_u32(mut r, order)?
+    let cb = dims_coord_bytes(dims)
+    let n = check_count(r, raw_count, cb)?
+    let .Some(buf) = r.take(n * cb) else { fail WkbError.UnexpectedEnd }
+    let coords: Vec<Coord> = Vec.with_capacity<Coord>(n)
+    match (order, dims) {
+        (ByteOrder.LittleEndian, Dimensions.Xy) => {
+            for i in 0u64..n {
+                let off = i * 16u64
+                let x = std.f64.from_bits(std.bytes.load_u64_le(buf, off))
+                let y = std.f64.from_bits(std.bytes.load_u64_le(buf, off + 8u64))
+                coords.push(Coord { x, y, z: 0.0, m: 0.0 })
+            }
+        }
+        (ByteOrder.LittleEndian, Dimensions.Xyz) => {
+            for i in 0u64..n {
+                let off = i * 24u64
+                let x = std.f64.from_bits(std.bytes.load_u64_le(buf, off))
+                let y = std.f64.from_bits(std.bytes.load_u64_le(buf, off + 8u64))
+                let z = std.f64.from_bits(std.bytes.load_u64_le(buf, off + 16u64))
+                coords.push(Coord { x, y, z, m: 0.0 })
+            }
+        }
+        (ByteOrder.LittleEndian, Dimensions.Xym) => {
+            for i in 0u64..n {
+                let off = i * 24u64
+                let x = std.f64.from_bits(std.bytes.load_u64_le(buf, off))
+                let y = std.f64.from_bits(std.bytes.load_u64_le(buf, off + 8u64))
+                let m = std.f64.from_bits(std.bytes.load_u64_le(buf, off + 16u64))
+                coords.push(Coord { x, y, z: 0.0, m })
+            }
+        }
+        (ByteOrder.LittleEndian, Dimensions.Xyzm) => {
+            for i in 0u64..n {
+                let off = i * 32u64
+                let x = std.f64.from_bits(std.bytes.load_u64_le(buf, off))
+                let y = std.f64.from_bits(std.bytes.load_u64_le(buf, off + 8u64))
+                let z = std.f64.from_bits(std.bytes.load_u64_le(buf, off + 16u64))
+                let m = std.f64.from_bits(std.bytes.load_u64_le(buf, off + 24u64))
+                coords.push(Coord { x, y, z, m })
+            }
+        }
+        (ByteOrder.BigEndian, Dimensions.Xy) => {
+            for i in 0u64..n {
+                let off = i * 16u64
+                let x = std.f64.from_bits(std.bytes.load_u64_be(buf, off))
+                let y = std.f64.from_bits(std.bytes.load_u64_be(buf, off + 8u64))
+                coords.push(Coord { x, y, z: 0.0, m: 0.0 })
+            }
+        }
+        (ByteOrder.BigEndian, Dimensions.Xyz) => {
+            for i in 0u64..n {
+                let off = i * 24u64
+                let x = std.f64.from_bits(std.bytes.load_u64_be(buf, off))
+                let y = std.f64.from_bits(std.bytes.load_u64_be(buf, off + 8u64))
+                let z = std.f64.from_bits(std.bytes.load_u64_be(buf, off + 16u64))
+                coords.push(Coord { x, y, z, m: 0.0 })
+            }
+        }
+        (ByteOrder.BigEndian, Dimensions.Xym) => {
+            for i in 0u64..n {
+                let off = i * 24u64
+                let x = std.f64.from_bits(std.bytes.load_u64_be(buf, off))
+                let y = std.f64.from_bits(std.bytes.load_u64_be(buf, off + 8u64))
+                let m = std.f64.from_bits(std.bytes.load_u64_be(buf, off + 16u64))
+                coords.push(Coord { x, y, z: 0.0, m })
+            }
+        }
+        (ByteOrder.BigEndian, Dimensions.Xyzm) => {
+            for i in 0u64..n {
+                let off = i * 32u64
+                let x = std.f64.from_bits(std.bytes.load_u64_be(buf, off))
+                let y = std.f64.from_bits(std.bytes.load_u64_be(buf, off + 8u64))
+                let z = std.f64.from_bits(std.bytes.load_u64_be(buf, off + 16u64))
+                let m = std.f64.from_bits(std.bytes.load_u64_be(buf, off + 24u64))
+                coords.push(Coord { x, y, z, m })
+            }
+        }
+    }
+    coords
+}
+
+priv fn read_rings(
+    mut r: std.bytes.Reader,
+    order: ByteOrder,
+    dims: Dimensions,
+) -> Vec<Vec<Coord>> fails { WkbError } {
+    let raw_count = read_u32(mut r, order)?
+    let n = check_count(r, raw_count, 4u64)?
+    let rings: Vec<Vec<Coord>> = Vec.with_capacity<Vec<Coord>>(n)
+    for _ in 0u64..n {
+        rings.push(read_coords(mut r, order, dims)?)
+    }
+    rings
+}
+
+priv fn read_member_header(
+    mut r: std.bytes.Reader,
+    expected_base: u32,
+    parent: WkbHeader,
+) -> WkbHeader fails { WkbError } {
+    let h = read_header(mut r)?
+    if h.base != expected_base {
+        fail WkbError.UnexpectedMemberType { expected: expected_base, found: h.base }
+    }
+    if h.dims != parent.dims {
+        fail WkbError.MixedDimensions
+    }
+    if h.srid is .Some(_) && h.srid != parent.srid {
+        fail WkbError.MixedSrids
+    }
+    h
+}
+
+priv fn read_geometry(mut r: std.bytes.Reader, depth: u64) -> WkbGeometry fails { WkbError } {
+    if depth > WKB_MAX_DEPTH {
+        fail WkbError.MaxDepthExceeded
+    }
+    let h = read_header(mut r)?
+    let shape = match h.base {
+        WKB_POINT => WkbShape.Point(read_point_opt(mut r, h.order, h.dims)?),
+        WKB_LINE_STRING => WkbShape.LineString(read_coords(mut r, h.order, h.dims)?),
+        WKB_POLYGON => WkbShape.Polygon(read_rings(mut r, h.order, h.dims)?),
+        WKB_MULTI_POINT => {
+            let raw_count = read_u32(mut r, h.order)?
+            let min_member = 5u64 + dims_coord_bytes(h.dims)
+            let n = check_count(r, raw_count, min_member)?
+            let pts: Vec<Option<Coord>> = Vec.with_capacity<Option<Coord>>(n)
+            for _ in 0u64..n {
+                let mh = read_member_header(mut r, WKB_POINT, h)?
+                pts.push(read_point_opt(mut r, mh.order, mh.dims)?)
+            }
+            WkbShape.MultiPoint(move pts)
+        }
+        WKB_MULTI_LINE_STRING => {
+            let raw_count = read_u32(mut r, h.order)?
+            let n = check_count(r, raw_count, 9u64)?
+            let lines: Vec<Vec<Coord>> = Vec.with_capacity<Vec<Coord>>(n)
+            for _ in 0u64..n {
+                let mh = read_member_header(mut r, WKB_LINE_STRING, h)?
+                lines.push(read_coords(mut r, mh.order, mh.dims)?)
+            }
+            WkbShape.MultiLineString(move lines)
+        }
+        WKB_MULTI_POLYGON => {
+            let raw_count = read_u32(mut r, h.order)?
+            let n = check_count(r, raw_count, 9u64)?
+            let polys: Vec<Vec<Vec<Coord>>> = Vec.with_capacity<Vec<Vec<Coord>>>(n)
+            for _ in 0u64..n {
+                let mh = read_member_header(mut r, WKB_POLYGON, h)?
+                polys.push(read_rings(mut r, mh.order, mh.dims)?)
+            }
+            WkbShape.MultiPolygon(move polys)
+        }
+        _ => {
+            // WKB_GEOMETRY_COLLECTION
+            let raw_count = read_u32(mut r, h.order)?
+            let n = check_count(r, raw_count, 9u64)?
+            let next_depth = depth + 1u64
+            if n > 0u64 && next_depth > WKB_MAX_DEPTH {
+                fail WkbError.MaxDepthExceeded
+            }
+            let members: Vec<WkbGeometry> = Vec.with_capacity<WkbGeometry>(n)
+            for _ in 0u64..n {
+                members.push(read_geometry(mut r, next_depth)?)
+            }
+            WkbShape.GeometryCollection(move members)
+        }
+    }
+    WkbGeometry { dims: h.dims, srid: h.srid, shape }
+}
+
+priv fn checked_u32_len(n: u64) -> u32 fails { WkbError } {
+    if n > MAX_U32_U64 {
+        fail WkbError.CountOverflow
+    }
+    n.to_u32()
+}
+
+priv fn encoded_size(
+    geom: WkbGeometry,
+    options: WkbWriteOptions,
+    depth: u64,
+) -> u64 fails { WkbError } {
+    if depth > WKB_MAX_DEPTH {
+        fail WkbError.MaxDepthExceeded
+    }
+    let header_bytes = if options.flavor == WkbFlavor.Extended && geom.srid.is_some() {
+        9u64
+    } else {
+        5u64
+    }
+    let cb = dims_coord_bytes(geom.dims)
+    match geom.shape {
+        WkbShape.Point(_) => header_bytes + cb,
+        WkbShape.LineString(coords) => {
+            let _ = checked_u32_len(coords.len())?
+            header_bytes + 4u64 + coords.len() * cb
+        }
+        WkbShape.Polygon(rings) => {
+            let _ = checked_u32_len(rings.len())?
+            let total = header_bytes + 4u64
+            for ring in rings {
+                let _ = checked_u32_len(ring.len())?
+                total = total + 4u64 + ring.len() * cb
+            }
+            total
+        }
+        WkbShape.MultiPoint(pts) => {
+            let _ = checked_u32_len(pts.len())?
+            header_bytes + 4u64 + pts.len() * (5u64 + cb)
+        }
+        WkbShape.MultiLineString(lines) => {
+            let _ = checked_u32_len(lines.len())?
+            let total = header_bytes + 4u64
+            for line in lines {
+                let _ = checked_u32_len(line.len())?
+                total = total + 9u64 + line.len() * cb
+            }
+            total
+        }
+        WkbShape.MultiPolygon(polys) => {
+            let _ = checked_u32_len(polys.len())?
+            let total = header_bytes + 4u64
+            for poly in polys {
+                let _ = checked_u32_len(poly.len())?
+                total = total + 9u64
+                for ring in poly {
+                    let _ = checked_u32_len(ring.len())?
+                    total = total + 4u64 + ring.len() * cb
+                }
+            }
+            total
+        }
+        WkbShape.GeometryCollection(members) => {
+            let _ = checked_u32_len(members.len())?
+            let next_depth = depth + 1u64
+            let total = header_bytes + 4u64
+            for member in members {
+                total = total + encoded_size(member, options, next_depth)?
+            }
+            total
+        }
+    }
+}
+
+priv fn write_u32(mut w: std.bytes.Writer, order: ByteOrder, v: u32) {
+    match order {
+        ByteOrder.LittleEndian => w.push_u32_le(v),
+        ByteOrder.BigEndian => w.push_u32_be(v),
+    }
+}
+
+priv fn write_f64_bits(mut w: std.bytes.Writer, order: ByteOrder, bits: u64) {
+    match order {
+        ByteOrder.LittleEndian => w.push_u64_le(bits),
+        ByteOrder.BigEndian => w.push_u64_be(bits),
+    }
+}
+
+priv fn write_header(
+    mut w: std.bytes.Writer,
+    base: u32,
+    dims: Dimensions,
+    srid: Option<u32>,
+    options: WkbWriteOptions,
+) -> () fails { WkbError } {
+    let order_byte = match options.byte_order {
+        ByteOrder.BigEndian => 0u8,
+        ByteOrder.LittleEndian => 1u8,
+    }
+    w.push_u8(order_byte)
+    match options.flavor {
+        WkbFlavor.Iso => {
+            if srid.is_some() {
+                fail WkbError.SridNotSupportedInIso
+            }
+            let offset = match dims {
+                Dimensions.Xy => 0u32,
+                Dimensions.Xyz => 1000u32,
+                Dimensions.Xym => 2000u32,
+                Dimensions.Xyzm => 3000u32,
+            }
+            write_u32(mut w, options.byte_order, base + offset)
+        }
+        WkbFlavor.Extended => {
+            let dim_flags = match dims {
+                Dimensions.Xy => 0u32,
+                Dimensions.Xyz => EWKB_Z_FLAG,
+                Dimensions.Xym => EWKB_M_FLAG,
+                Dimensions.Xyzm => EWKB_Z_FLAG | EWKB_M_FLAG,
+            }
+            let code = match srid {
+                .Some(_) => base | dim_flags | EWKB_SRID_FLAG,
+                .None => base | dim_flags,
+            }
+            write_u32(mut w, options.byte_order, code)
+            if srid is .Some(s) {
+                write_u32(mut w, options.byte_order, s)
+            }
+        }
+    }
+}
+
+priv fn write_coord(mut w: std.bytes.Writer, order: ByteOrder, dims: Dimensions, c: Coord) {
+    write_f64_bits(mut w, order, c.x.to_bits())
+    write_f64_bits(mut w, order, c.y.to_bits())
+    match dims {
+        Dimensions.Xy => {}
+        Dimensions.Xyz => write_f64_bits(mut w, order, c.z.to_bits()),
+        Dimensions.Xym => write_f64_bits(mut w, order, c.m.to_bits()),
+        Dimensions.Xyzm => {
+            write_f64_bits(mut w, order, c.z.to_bits())
+            write_f64_bits(mut w, order, c.m.to_bits())
+        }
+    }
+}
+
+priv fn write_point_opt(
+    mut w: std.bytes.Writer,
+    order: ByteOrder,
+    dims: Dimensions,
+    pt: Option<Coord>,
+) {
+    match pt {
+        .Some(c) => write_coord(mut w, order, dims, c),
+        .None => {
+            for _ in 0u64..dims.count() {
+                write_f64_bits(mut w, order, CANONICAL_NAN_BITS)
+            }
+        }
+    }
+}
+
+priv fn write_coords(
+    mut w: std.bytes.Writer,
+    order: ByteOrder,
+    dims: Dimensions,
+    coords: [Coord],
+) -> () fails { WkbError } {
+    write_u32(mut w, order, checked_u32_len(coords.len())?)
+    match (order, dims) {
+        (ByteOrder.LittleEndian, Dimensions.Xy) => {
+            for c in coords {
+                w.push_u64_le(c.x.to_bits())
+                w.push_u64_le(c.y.to_bits())
+            }
+        }
+        (ByteOrder.LittleEndian, Dimensions.Xyz) => {
+            for c in coords {
+                w.push_u64_le(c.x.to_bits())
+                w.push_u64_le(c.y.to_bits())
+                w.push_u64_le(c.z.to_bits())
+            }
+        }
+        (ByteOrder.LittleEndian, Dimensions.Xym) => {
+            for c in coords {
+                w.push_u64_le(c.x.to_bits())
+                w.push_u64_le(c.y.to_bits())
+                w.push_u64_le(c.m.to_bits())
+            }
+        }
+        (ByteOrder.LittleEndian, Dimensions.Xyzm) => {
+            for c in coords {
+                w.push_u64_le(c.x.to_bits())
+                w.push_u64_le(c.y.to_bits())
+                w.push_u64_le(c.z.to_bits())
+                w.push_u64_le(c.m.to_bits())
+            }
+        }
+        (ByteOrder.BigEndian, Dimensions.Xy) => {
+            for c in coords {
+                w.push_u64_be(c.x.to_bits())
+                w.push_u64_be(c.y.to_bits())
+            }
+        }
+        (ByteOrder.BigEndian, Dimensions.Xyz) => {
+            for c in coords {
+                w.push_u64_be(c.x.to_bits())
+                w.push_u64_be(c.y.to_bits())
+                w.push_u64_be(c.z.to_bits())
+            }
+        }
+        (ByteOrder.BigEndian, Dimensions.Xym) => {
+            for c in coords {
+                w.push_u64_be(c.x.to_bits())
+                w.push_u64_be(c.y.to_bits())
+                w.push_u64_be(c.m.to_bits())
+            }
+        }
+        (ByteOrder.BigEndian, Dimensions.Xyzm) => {
+            for c in coords {
+                w.push_u64_be(c.x.to_bits())
+                w.push_u64_be(c.y.to_bits())
+                w.push_u64_be(c.z.to_bits())
+                w.push_u64_be(c.m.to_bits())
+            }
+        }
+    }
+}
+
+priv fn write_rings(
+    mut w: std.bytes.Writer,
+    order: ByteOrder,
+    dims: Dimensions,
+    rings: [Vec<Coord>],
+) -> () fails { WkbError } {
+    write_u32(mut w, order, checked_u32_len(rings.len())?)
+    for ring in rings {
+        write_coords(mut w, order, dims, ring.view_of())?
+    }
+}
+
+priv fn write_geometry(
+    mut w: std.bytes.Writer,
+    geom: WkbGeometry,
+    options: WkbWriteOptions,
+    depth: u64,
+) -> () fails { WkbError } {
+    if depth > WKB_MAX_DEPTH {
+        fail WkbError.MaxDepthExceeded
+    }
+    match geom.shape {
+        WkbShape.Point(pt) => {
+            write_header(mut w, WKB_POINT, geom.dims, geom.srid, options)?
+            write_point_opt(mut w, options.byte_order, geom.dims, pt)
+        }
+        WkbShape.LineString(coords) => {
+            write_header(mut w, WKB_LINE_STRING, geom.dims, geom.srid, options)?
+            write_coords(mut w, options.byte_order, geom.dims, coords.view_of())?
+        }
+        WkbShape.Polygon(rings) => {
+            write_header(mut w, WKB_POLYGON, geom.dims, geom.srid, options)?
+            write_rings(mut w, options.byte_order, geom.dims, rings.view_of())?
+        }
+        WkbShape.MultiPoint(pts) => {
+            write_header(mut w, WKB_MULTI_POINT, geom.dims, geom.srid, options)?
+            write_u32(mut w, options.byte_order, checked_u32_len(pts.len())?)
+            for pt in pts {
+                write_header(mut w, WKB_POINT, geom.dims, .None, options)?
+                write_point_opt(mut w, options.byte_order, geom.dims, pt)
+            }
+        }
+        WkbShape.MultiLineString(lines) => {
+            write_header(mut w, WKB_MULTI_LINE_STRING, geom.dims, geom.srid, options)?
+            write_u32(mut w, options.byte_order, checked_u32_len(lines.len())?)
+            for line in lines {
+                write_header(mut w, WKB_LINE_STRING, geom.dims, .None, options)?
+                write_coords(mut w, options.byte_order, geom.dims, line.view_of())?
+            }
+        }
+        WkbShape.MultiPolygon(polys) => {
+            write_header(mut w, WKB_MULTI_POLYGON, geom.dims, geom.srid, options)?
+            write_u32(mut w, options.byte_order, checked_u32_len(polys.len())?)
+            for poly in polys {
+                write_header(mut w, WKB_POLYGON, geom.dims, .None, options)?
+                write_rings(mut w, options.byte_order, geom.dims, poly.view_of())?
+            }
+        }
+        WkbShape.GeometryCollection(members) => {
+            write_header(mut w, WKB_GEOMETRY_COLLECTION, geom.dims, geom.srid, options)?
+            write_u32(mut w, options.byte_order, checked_u32_len(members.len())?)
+            let next_depth = depth + 1u64
+            for member in members {
+                write_geometry(mut w, member, options, next_depth)?
+            }
+        }
+    }
+}

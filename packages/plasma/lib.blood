@@ -1,0 +1,6 @@
+namespace plasma
+
+// GIS and BIM interchange formats for Atrium.
+//
+// Each format lives in its own file (e.g. `wkb.blood`). Core readers and writers
+// stay pure Blood with no host services and never assume a default CRS, unit, or byte order.

@@ -1,0 +1,26 @@
+{
+  "target": "`read_wkb` and `write_wkb`",
+  "summary": "reads and writes WKB geometry",
+  "blood": {
+    "package": "packages/plasma",
+    "source": "wkb.blood",
+    "tests": "wkb_tests.blood",
+    "acceptance": "packages/plasma/wkb_acceptance_tests.blood",
+    "change_acceptance": "compare/wkb/change/read_options_tests.blood",
+    "edit": [
+      "let header_bytes = if options.flavor == WkbFlavor.Extended && geom.srid.is_some() {\n        9u64\n    } else {\n        5u64\n    }\n",
+      "let header_bytes = if options.flavor == WkbFlavor.Extended && geom.srid.is_some() {\n        10u64\n    } else {\n        5u64\n    }\n"
+    ]
+  },
+  "rust": {
+    "package": "compare/wkb/rust",
+    "source": "src/lib.rs",
+    "tests": "tests/wkb.rs",
+    "acceptance": "compare/wkb/rust/tests/acceptance.rs",
+    "change_acceptance": "compare/wkb/change/read_options.rs",
+    "edit": [
+      "    let header_bytes = if options.flavor == WkbFlavor::Extended && geom.srid.is_some() {\n        9\n    } else {\n        5\n    };\n",
+      "    let header_bytes = if options.flavor == WkbFlavor::Extended && geom.srid.is_some() {\n        10\n    } else {\n        5\n    };\n"
+    ]
+  }
+}

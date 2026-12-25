@@ -1,0 +1,16 @@
+[package]
+name = "wkb-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+plasma-wkb = { path = "../rust" }
+serde = { path = "stubs/serde" }
+serde_json = { path = "stubs/serde_json" }
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+
+[workspace]

@@ -1,0 +1,142 @@
+namespace plasma
+
+priv fn ro_nested_collection(depth: u64) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    for _ in 0u64..depth {
+        w.push_u8(1u8)
+        w.push_u32_le(7u32)
+        w.push_u32_le(1u32)
+    }
+    w.push_u8(1u8)
+    w.push_u32_le(1u32)
+    w.push_u64_le(1.0f64.to_bits())
+    w.push_u64_le(2.0f64.to_bits())
+    w.into_vec()
+}
+
+priv fn ro_empty_collection() -> Vec<u8> {
+    [1u8, 7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+priv fn ro_point_le_iso() -> Vec<u8> {
+    let g = WkbGeometry {
+        dims: Dimensions.Xy,
+        srid: .None,
+        shape: WkbShape.Point(.Some(coord_xy(3.5, -4.25))),
+    }
+    write_wkb(g, WkbWriteOptions { byte_order: ByteOrder.LittleEndian, flavor: WkbFlavor.Iso })
+        ?? Vec.new<u8>()
+}
+
+test "read_options: max_depth 0 allows point and empty collection, refuses non-empty" {
+    let opts = WkbReadOptions { max_depth: 0u64, allow_trailing: false, force_srid: .None }
+    let pt = ro_point_le_iso()
+    let g_pt = read_wkb_with(pt.view_of(), opts)?
+    assert g_pt.dims == Dimensions.Xy
+
+    let empty = ro_empty_collection()
+    let g_empty = read_wkb_with(empty.view_of(), opts)?
+    assert g_empty.shape is WkbShape.GeometryCollection(_)
+
+    let d1 = ro_nested_collection(1u64)
+    assert (try read_wkb_with(d1.view_of(), opts)).err() == .Some(WkbError.MaxDepthExceeded)
+}
+
+test "read_options: custom max_depth boundary" {
+    let opts = WkbReadOptions { max_depth: 2u64, allow_trailing: false, force_srid: .None }
+    let d2 = ro_nested_collection(2u64)
+    let _ = read_wkb_with(d2.view_of(), opts)?
+
+    let d3 = ro_nested_collection(3u64)
+    assert (try read_wkb_with(d3.view_of(), opts)).err() == .Some(WkbError.MaxDepthExceeded)
+}
+
+test "read_options: allow_trailing ignores extra bytes when true and rejects when false" {
+    let buf = ro_point_le_iso()
+    buf.push(0xAAu8)
+    buf.push(0xBBu8)
+    buf.push(0xCCu8)
+
+    let strict = WkbReadOptions { max_depth: WKB_MAX_DEPTH, allow_trailing: false, force_srid: .None }
+    assert (try read_wkb_with(buf.view_of(), strict)).err() == .Some(WkbError.TrailingBytes { count: 3u64 })
+
+    let lenient = WkbReadOptions { max_depth: WKB_MAX_DEPTH, allow_trailing: true, force_srid: .None }
+    let g = read_wkb_with(buf.view_of(), lenient)?
+    match g.shape {
+        WkbShape.Point(.Some(c)) => {
+            assert c.x.to_bits() == 3.5f64.to_bits()
+            assert c.y.to_bits() == (-4.25f64).to_bits()
+        }
+        _ => assert false,
+    }
+}
+
+test "read_options: force_srid stamps top-level only and preserves nested SRIDs" {
+    let no_srid = ro_point_le_iso()
+    let stamped = read_wkb_with(
+        no_srid.view_of(),
+        WkbReadOptions { max_depth: WKB_MAX_DEPTH, allow_trailing: false, force_srid: .Some(3857u32) },
+    )?
+    assert stamped.srid == .Some(3857u32)
+
+    // Nested collection: outer has SRID 4326, member has SRID 6677.
+    let col = WkbGeometry {
+        dims: Dimensions.Xy,
+        srid: .Some(4326u32),
+        shape: WkbShape.GeometryCollection([
+            WkbGeometry {
+                dims: Dimensions.Xy,
+                srid: .Some(6677u32),
+                shape: WkbShape.Point(.Some(coord_xy(1.0, 2.0))),
+            },
+        ]),
+    }
+    let raw = write_wkb(col, WkbWriteOptions { byte_order: ByteOrder.LittleEndian, flavor: WkbFlavor.Extended })?
+    let overridden = read_wkb_with(
+        raw.view_of(),
+        WkbReadOptions { max_depth: WKB_MAX_DEPTH, allow_trailing: false, force_srid: .Some(3857u32) },
+    )?
+    assert overridden.srid == .Some(3857u32)
+    match overridden.shape {
+        WkbShape.GeometryCollection(members) => {
+            assert members.len() == 1u64
+            assert members[0u64].srid == .Some(6677u32)
+        }
+        _ => assert false,
+    }
+}
+
+test "read_options: force_srid None preserves decoded SRID" {
+    let pt = WkbGeometry {
+        dims: Dimensions.Xy,
+        srid: .Some(4326u32),
+        shape: WkbShape.Point(.Some(coord_xy(1.0, 2.0))),
+    }
+    let raw = write_wkb(pt, WkbWriteOptions { byte_order: ByteOrder.LittleEndian, flavor: WkbFlavor.Extended })?
+    let got = read_wkb_with(
+        raw.view_of(),
+        WkbReadOptions { max_depth: WKB_MAX_DEPTH, allow_trailing: false, force_srid: .None },
+    )?
+    assert got.srid == .Some(4326u32)
+}
+
+test "read_options: read_wkb behavior is unchanged" {
+    let buf = ro_point_le_iso()
+    buf.push(0x00u8)
+    assert (try read_wkb(buf.view_of())).err() == .Some(WkbError.TrailingBytes { count: 1u64 })
+    let d33 = ro_nested_collection(33u64)
+    assert (try read_wkb(d33.view_of())).err() == .Some(WkbError.MaxDepthExceeded)
+}
+
+test "read_options: Blood default field values work when omitted" {
+    let buf = ro_point_le_iso()
+    buf.push(0x99u8)
+    let g1 = read_wkb_with(buf.view_of(), WkbReadOptions { allow_trailing: true })?
+    assert g1.srid == .None
+
+    let g2 = read_wkb_with(ro_point_le_iso().view_of(), WkbReadOptions { force_srid: .Some(4326u32) })?
+    assert g2.srid == .Some(4326u32)
+
+    let d32 = ro_nested_collection(32u64)
+    let _ = read_wkb_with(d32.view_of(), WkbReadOptions {})?
+}
