@@ -1,0 +1,87 @@
+namespace fibrin
+
+priv fn grid(corners: [(i32, i32)]) -> Vec<GridPoint> {
+    let points: Vec<GridPoint> = Vec.with_capacity(corners.len())
+    for (x, y) in corners {
+        points.push(GridPoint { x, y })
+    }
+    points
+}
+
+// Twice the area of the triangle, above 0 when it turns left.
+priv fn twice(points: [GridPoint], t: Triangle) -> i64 {
+    let (a, b, c) = (points[t.a], points[t.b], points[t.c])
+    let (ux, uy) = (b.x.to_i64() - a.x.to_i64(), b.y.to_i64() - a.y.to_i64())
+    let (vx, vy) = (c.x.to_i64() - a.x.to_i64(), c.y.to_i64() - a.y.to_i64())
+    ux * vy - uy * vx
+}
+
+// Checks that each triangle turns left and that they add up to the right area.
+priv fn check(points: [GridPoint], ends: [u64], count: u64, twice_area: i64) fails { MeshError } {
+    let triangles = triangulate(points, ends)?
+    assert triangles.len() == count
+    let sum = 0i64
+    for t in triangles {
+        assert twice(points, t) > 0i64
+        sum += twice(points, t)
+    }
+    assert sum == twice_area
+}
+
+priv fn has(t: Triangle, corner: u64) -> bool {
+    t.a == corner || t.b == corner || t.c == corner
+}
+
+// Whether two corners are joined by a side.
+priv fn joined(triangles: [Triangle], one: u64, two: u64) -> bool {
+    for t in triangles {
+        if has(t, one) && has(t, two) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn error_of(points: [GridPoint], ends: [u64]) -> Option<MeshError> {
+    try {
+        let _ = triangulate(points, ends)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+}
+
+test "a triangle stays as it is, turned left" {
+    check(grid([(0, 0), (0, 3), (4, 0)]), [3u64], 1u64, 12i64)?
+}
+
+test "an L-shaped floor" {
+    check(grid([(0, 0), (20, 0), (20, 10), (10, 10), (10, 30), (0, 30)]), [6u64], 4u64, 800i64)?
+}
+
+test "a hole stays open, whichever way it turns" {
+    let points = grid([(0, 0), (10, 0), (10, 10), (0, 10), (4, 4), (6, 4), (6, 6), (4, 6)])
+    check(points, [4u64, 8u64], 8u64, 192i64)?
+    points.reverse()
+    assert error_of(points, [4u64, 8u64]) == .Some(.HoleOutside)
+}
+
+test "the shorter way across a kite, unless an edge is in the way" {
+    let kite = grid([(0, 0), (50, -2), (100, 0), (50, 2)])
+    let triangles = triangulate(kite, [4u64])?
+    assert joined(triangles, 1u64, 3u64) && !joined(triangles, 0u64, 2u64)
+}
+
+test "a square on the far ends of the grid" {
+    let far = MAX_GRID
+    check(grid([(-far, -far), (far, -far), (far, far), (-far, far)]), [4u64], 2u64, 2000000000000000000i64)?
+}
+
+test "what is wrong" {
+    let square = grid([(0, 0), (10, 0), (10, 10), (0, 10)])
+    assert error_of(square, []) == .Some(.BadRings)
+    assert error_of(square, [3u64]) == .Some(.BadRings)
+    assert error_of(grid([(0, 0), (MAX_GRID + 1, 0), (0, 5)]), [3u64]) == .Some(.CoordinateOutOfRange)
+    assert error_of(grid([(0, 0), (5, 0), (5, 5), (0, 0)]), [4u64]) == .Some(.DuplicatePoint)
+    assert error_of(grid([(0, 0), (10, 10), (10, 0), (0, 10)]), [4u64]) == .Some(.CrossingEdges)
+}

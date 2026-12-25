@@ -1,0 +1,426 @@
+namespace fibrin
+
+// Written by compare/mesh/cases.py. Change that file, not this one.
+
+priv fn at(x: i32, y: i32) -> GridPoint {
+    GridPoint { x, y }
+}
+
+// SplitMix64.
+@derive(Copy)
+priv struct TestRandom {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn TestRandom.below(mut r: TestRandom, n: u64) -> i64 {
+    r.state += 0x9E3779B97F4A7C15u64
+    let z = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    ((z ^ (z >> 31u64)) % n).to_i64()
+}
+
+priv struct TestShape {
+    points: Vec<GridPoint>
+    ends: Vec<u64>
+}
+
+priv fn TestShape.add(mut shape: TestShape, x: i64, y: i64) {
+    shape.points.push(at(x.to_i32(), y.to_i32()))
+}
+
+// Two ragged lines from left to right, one above and one below.
+priv fn ragged_strip(seed: u64, teeth: u64, step: u64, high: u64) -> TestShape {
+    let r = TestRandom { state: seed }
+    let shape = TestShape { points: [], ends: [] }
+    let left = -(teeth * step).to_i64() / 2i64
+    for i in 0u64..teeth {
+        let x = left + (i * step).to_i64() + r.below(step)
+        shape.add(x, -1i64 - r.below(high))
+    }
+    let top: Vec<GridPoint> = []
+    for i in 0u64..teeth {
+        let x = left + (i * step).to_i64() + r.below(step)
+        top.push(at(x.to_i32(), (1i64 + r.below(high)).to_i32()))
+    }
+    for i in 0u64..teeth {
+        shape.points.push(top[teeth - 1u64 - i])
+    }
+    shape.ends.push(2u64 * teeth)
+    shape
+}
+
+// A square plate with side x side rectangular holes. `loose` = 1 puts them in a strict grid.
+priv fn plate(seed: u64, side: u64, cell: u64, loose: u64) -> TestShape {
+    let r = TestRandom { state: seed }
+    let half = (side * cell / 2u64).to_i64()
+    let shape = TestShape { points: [], ends: [] }
+    shape.add(-half - 1i64, -half - 1i64)
+    shape.add(half + 1i64, -half - 1i64)
+    shape.add(half + 1i64, half + 1i64)
+    shape.add(-half - 1i64, half + 1i64)
+    shape.ends.push(4u64)
+    let most = (cell - loose - 2u64).to_i64()
+    for j in 0u64..side {
+        for i in 0u64..side {
+            let x = (i * cell).to_i64() - half + 1i64 + r.below(loose)
+            let y = (j * cell).to_i64() - half + 1i64 + r.below(loose)
+            let w = most - r.below(loose)
+            let h = most - r.below(loose)
+            shape.add(x, y)
+            shape.add(x + w, y)
+            shape.add(x + w, y + h)
+            shape.add(x, y + h)
+            shape.ends.push(shape.points.len())
+        }
+    }
+    shape
+}
+
+// One long corridor, rolled up. Many corners share a line or a circle.
+priv fn spiral(turns: u64, gap: u64) -> TestShape {
+    let g = gap.to_i64()
+    let size = 4i64 * turns.to_i64() * g
+    let shape = TestShape { points: [], ends: [] }
+    let inner = TestShape { points: [], ends: [] }
+    for k in 0u64..turns {
+        let a = 2i64 * k.to_i64() * g
+        let b = size + 2i64 * g - a
+        let first = k == 0u64
+        shape.add(a - if first { 0i64 } else { 2i64 * g }, a)
+        shape.add(b, a)
+        shape.add(b, b)
+        shape.add(a, b)
+        inner.add(if first { a + g } else { a - g }, a + g)
+        inner.add(b - g, a + g)
+        inner.add(b - g, b - g)
+        inner.add(a + g, b - g)
+    }
+    let count = inner.points.len()
+    for i in 0u64..count {
+        shape.points.push(inner.points[count - 1u64 - i])
+    }
+    shape.ends.push(2u64 * count)
+    shape
+}
+
+priv fn twice_turn(a: GridPoint, b: GridPoint, c: GridPoint) -> i64 {
+    let abx = b.x.to_i64() - a.x.to_i64()
+    let aby = b.y.to_i64() - a.y.to_i64()
+    let acx = c.x.to_i64() - a.x.to_i64()
+    let acy = c.y.to_i64() - a.y.to_i64()
+    abx * acy - aby * acx
+}
+
+// Adds x * y to a number in three parts of 31 bits, the highest one with the sign. `x` isn't
+// below 0, and both are below 2^61 or so.
+priv fn add_product(mut sum: [i64; 3], x: i64, y: i64) {
+    let mask = (1i64 << 31) - 1i64
+    let (x1, x0) = (x >> 31, x & mask)
+    let (y1, y0) = (y >> 31, y & mask)
+    let low = x0 * y0
+    let middle = x1 * y0 + x0 * y1 + (low >> 31)
+    sum[0u64] += low & mask
+    sum[1u64] += middle & mask
+    sum[2u64] += x1 * y1 + (middle >> 31)
+}
+
+priv fn is_in_circle(a: GridPoint, b: GridPoint, c: GridPoint, d: GridPoint) -> bool {
+    let dx = d.x.to_i64()
+    let dy = d.y.to_i64()
+    let (ax, ay) = (a.x.to_i64() - dx, a.y.to_i64() - dy)
+    let (bx, by) = (b.x.to_i64() - dx, b.y.to_i64() - dy)
+    let (cx, cy) = (c.x.to_i64() - dx, c.y.to_i64() - dy)
+    let sum: [i64; 3] = [0i64, 0i64, 0i64]
+    add_product(mut sum, ax * ax + ay * ay, bx * cy - by * cx)
+    add_product(mut sum, bx * bx + by * by, cx * ay - cy * ax)
+    add_product(mut sum, cx * cx + cy * cy, ax * by - ay * bx)
+    let middle = sum[1u64] + (sum[0u64] >> 31)
+    let high = sum[2u64] + (middle >> 31)
+    let mask = (1i64 << 31) - 1i64
+    high > 0i64 || (high == 0i64 && (middle & mask) + (sum[0u64] & mask) > 0i64)
+}
+
+// Twice the area of the outline without its holes.
+priv fn twice_area(points: [GridPoint], ends: [u64]) -> i64 {
+    let total = 0i64
+    let start = 0u64
+    for end in ends {
+        // Seen from the ring's first corner, so that nothing gets too large.
+        let ring = 0i64
+        for i in (start + 1u64)..(end - 1u64) {
+            ring += twice_turn(points[start], points[i], points[i + 1u64])
+        }
+        let size = if ring < 0i64 { -ring } else { ring }
+        total += if start == 0u64 { size } else { -size }
+        start = end
+    }
+    total
+}
+
+priv fn side_key(a: u64, b: u64) -> u64 {
+    (a << 32) | b
+}
+
+// The first rule of SPEC.md that the triangles break, or an empty text.
+priv fn broken_rule(points: [GridPoint], ends: [u64], triangles: [Triangle]) -> str {
+    // Each point beyond the rings lies inside and adds two triangles.
+    let corners = ends[ends.len() - 1u64]
+    if triangles.len() + 2u64 != corners + 2u64 * (points.len() - corners + ends.len() - 1u64) {
+        return "there are ${triangles.len()} triangles"
+    }
+    // The far corner of each side.
+    let sides = Map.with_capacity<u64, u64>(3u64 * triangles.len())
+    let area = 0i64
+    for t in triangles {
+        if t.a >= points.len() || t.b >= points.len() || t.c >= points.len() {
+            return "a corner that isn't there"
+        }
+        let twice = twice_turn(points[t.a], points[t.b], points[t.c])
+        if twice <= 0i64 {
+            return "a triangle that is flat or turns right: ${t.a} ${t.b} ${t.c}"
+        }
+        area += twice
+        for (a, b, c) in [(t.a, t.b, t.c), (t.b, t.c, t.a), (t.c, t.a, t.b)] {
+            if sides.contains(side_key(a, b)) {
+                return "two triangles on the same side of ${a} ${b}"
+            }
+            sides.insert(side_key(a, b), c)
+        }
+    }
+    if area != twice_area(points, ends) {
+        return "the area is wrong"
+    }
+    let kept = Map.with_capacity<u64, bool>(points.len())
+    let start = 0u64
+    for end in ends {
+        for i in start..end {
+            let next = if i + 1u64 == end { start } else { i + 1u64 }
+            if sides.contains(side_key(i, next)) == sides.contains(side_key(next, i)) {
+                return "the edge ${i} ${next} isn't kept"
+            }
+            kept.insert(side_key(i, next), true)
+            kept.insert(side_key(next, i), true)
+        }
+        start = end
+    }
+    for t in triangles {
+        for (a, b, c) in [(t.a, t.b, t.c), (t.b, t.c, t.a), (t.c, t.a, t.b)] {
+            if kept.contains(side_key(a, b)) {
+                continue
+            }
+            let Some(d) = sides.get_cloned(side_key(b, a)) else { return "nothing beyond ${a} ${b}" }
+            if is_in_circle(points[a], points[b], points[c], points[d]) {
+                return "corner ${d} is in the circle of ${a} ${b} ${c}"
+            }
+        }
+    }
+    ""
+}
+
+priv fn expect_mesh(points: Vec<GridPoint>, ends: Vec<u64>) {
+    try {
+        assert broken_rule(points, ends, triangulate(points, ends)?) == ""
+    } catch {
+        error => assert "${error}" == "",
+    }
+}
+
+priv fn expect_error(points: Vec<GridPoint>, ends: Vec<u64>, wanted: MeshError) {
+    let found: Option<MeshError> = .None
+    try {
+        let _ = triangulate(points, ends)?
+    } catch {
+        error => found = .Some(error),
+    }
+    assert found == .Some(wanted)
+}
+
+test "one triangle" {
+    expect_mesh([at(0, 0), at(4, 0), at(0, 3)], [3u64])
+    expect_mesh([at(0, 0), at(0, 3), at(4, 0)], [3u64])
+}
+
+test "a square and a long rectangle" {
+    expect_mesh([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64])
+    expect_mesh([at(0, 0), at(1000, 0), at(1000, 1), at(0, 1)], [4u64])
+}
+
+test "an L and a U that turn either way" {
+    expect_mesh([at(0, 0), at(20, 0), at(20, 10), at(10, 10), at(10, 30), at(0, 30)], [6u64])
+    expect_mesh([at(0, 30), at(10, 30), at(10, 10), at(20, 10), at(20, 0), at(0, 0)], [6u64])
+    expect_mesh([at(0, 0), at(30, 0), at(30, 40), at(20, 40), at(20, 10), at(10, 10), at(10, 40), at(0, 40)], [8u64])
+}
+
+test "corners in a row on straight edges" {
+    expect_mesh([at(0, 0), at(1, 0), at(2, 0), at(5, 0), at(9, 0), at(10, 0), at(10, 5), at(10, 10), at(3, 10), at(0, 10), at(0, 1)], [11u64])
+    expect_mesh([at(0, 0), at(1, 0), at(2, 0), at(3, 0), at(2, 1)], [5u64])
+    expect_mesh([at(0, 0), at(1, 1), at(2, 2), at(3, 3), at(3, 0)], [5u64])
+}
+
+test "the edges win over the Delaunay rule" {
+    expect_mesh([at(0, 0), at(100, 0), at(100, 1), at(50, 2), at(0, 1)], [5u64])
+    expect_mesh([at(0, 0), at(50, 10), at(100, 0), at(50, 11)], [4u64])
+    expect_mesh([at(-100, 0), at(0, -1), at(100, 0), at(0, 100), at(0, 1)], [5u64])
+}
+
+test "holes that turn either way" {
+    expect_mesh([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 4), at(6, 4), at(6, 6), at(4, 6)], [4u64, 8u64])
+    expect_mesh([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 6), at(6, 6), at(6, 4), at(4, 4)], [4u64, 8u64])
+    expect_mesh([at(0, 10), at(10, 10), at(10, 0), at(0, 0), at(1, 1), at(2, 1), at(1, 2), at(8, 8), at(9, 9), at(9, 8), at(4, 4), at(5, 6), at(6, 4)], [4u64, 7u64, 10u64, 13u64])
+    expect_mesh([at(0, 0), at(100, 0), at(0, 100), at(1, 1), at(97, 1), at(1, 97)], [3u64, 6u64])
+}
+
+test "two holes that nearly touch" {
+    expect_mesh([at(0, 0), at(30, 0), at(30, 20), at(0, 20), at(5, 5), at(14, 5), at(14, 15), at(5, 15), at(15, 5), at(25, 5), at(25, 15), at(15, 15)], [4u64, 8u64, 12u64])
+}
+
+test "corners on a circle" {
+    expect_mesh([at(5, 0), at(4, 3), at(3, 4), at(0, 5), at(-3, 4), at(-4, 3), at(-5, 0), at(-4, -3), at(-3, -4), at(0, -5), at(3, -4), at(4, -3)], [12u64])
+    expect_mesh([at(65, 0), at(63, 16), at(60, 25), at(56, 33), at(52, 39), at(39, 52), at(33, 56), at(25, 60), at(16, 63), at(0, 65), at(0, 0)], [11u64])
+}
+
+test "as large as it gets" {
+    expect_mesh([at(-500000000, -500000000), at(500000000, -500000000), at(500000000, 500000000), at(-500000000, 500000000)], [4u64])
+    expect_mesh([at(-500000000, -500000000), at(500000000, -500000000), at(500000000, 500000000), at(-500000000, 500000000), at(-499999999, -499999999), at(499999999, -499999998), at(499999998, 499999999)], [4u64, 7u64])
+    expect_mesh([at(-500000000, -500000000), at(500000000, 499999999), at(500000000, 500000000), at(-500000000, -499999999)], [4u64])
+    expect_mesh([at(-499999999, -499999998), at(0, 1), at(499999999, 500000000), at(-500000000, -500000000)], [4u64])
+}
+
+test "four corners near one large circle" {
+    expect_mesh([at(300000000, 400000000), at(-400000000, 300000000), at(-300000000, -400000000), at(400000000, -300000001)], [4u64])
+    expect_mesh([at(300000000, 400000000), at(-400000000, 300000000), at(-300000000, -400000000), at(400000000, -300000000)], [4u64])
+    expect_mesh([at(300000000, 400000000), at(-400000000, 300000000), at(-300000000, -400000000), at(400000000, -299999999)], [4u64])
+    expect_mesh([at(479999999, 140000000), at(-140000000, 480000000), at(-480000000, -140000000), at(140000000, -480000000)], [4u64])
+    expect_mesh([at(480000000, 140000000), at(-140000000, 480000000), at(-480000000, -140000000), at(140000000, -480000000)], [4u64])
+    expect_mesh([at(480000001, 140000000), at(-140000000, 480000000), at(-480000000, -140000000), at(140000000, -480000000)], [4u64])
+}
+
+test "four corners almost on one large circle" {
+    expect_mesh([at(140000000, 480000000), at(-376096000, 329472000), at(-300000000, -400000000), at(500000000, -1)], [4u64])
+    expect_mesh([at(103193600, 489235200), at(-453304320, 210986240), at(-329472000, -376096000), at(466407551, -180177680)], [4u64])
+    expect_mesh([at(329472000, 376096000), at(-500000000, 0), at(-268800000, -421600000), at(497367440, -51240898)], [4u64])
+    expect_mesh([at(176000000, 468000000), at(-400000000, 300000000), at(-140000000, -480000000), at(500000000, -3)], [4u64])
+    expect_mesh([at(140000000, 480000000), at(-421600000, 268800000), at(-300000000, -400000000), at(493640700, -79491253)], [4u64])
+    expect_mesh([at(300000000, 400000000), at(-440771584, 236051712), at(0, -500000000), at(499992063, -2817257)], [4u64])
+    expect_mesh([at(37920000, 498560000), at(-489235200, 103193600), at(-329472000, -376096000), at(499479423, -22810217)], [4u64])
+}
+
+test "a small ragged strip" {
+    let shape = ragged_strip(1u64, 40u64, 10u64, 60u64)
+    expect_mesh(shape.points, shape.ends)
+}
+
+test "a ragged strip as wide as the grid" {
+    let shape = ragged_strip(2u64, 1000u64, 1000000u64, 400000000u64)
+    expect_mesh(shape.points, shape.ends)
+}
+
+test "a nearly flat strip" {
+    let shape = ragged_strip(3u64, 2000u64, 400u64, 2u64)
+    expect_mesh(shape.points, shape.ends)
+}
+
+test "a coastline with 100,000 corners" {
+    let shape = ragged_strip(4u64, 50000u64, 2000u64, 3000000u64)
+    expect_mesh(shape.points, shape.ends)
+}
+
+test "a plate with holes here and there" {
+    let shape = plate(5u64, 30u64, 1000u64, 200u64)
+    expect_mesh(shape.points, shape.ends)
+}
+
+test "a plate with holes in a strict grid" {
+    let shape = plate(6u64, 40u64, 20u64, 1u64)
+    expect_mesh(shape.points, shape.ends)
+}
+
+test "a small spiral" {
+    let shape = spiral(3u64, 5u64)
+    expect_mesh(shape.points, shape.ends)
+}
+
+test "a long spiral" {
+    let shape = spiral(300u64, 7u64)
+    expect_mesh(shape.points, shape.ends)
+}
+
+test "rings that don't fit" {
+    expect_error([], [], .BadRings)
+    expect_error([], [0u64], .BadRings)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [], .BadRings)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [3u64], .BadRings)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [5u64], .BadRings)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [2u64, 4u64], .BadRings)
+    expect_error([at(0, 0), at(10, 0)], [2u64], .BadRings)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 4), at(6, 4), at(6, 6), at(4, 6)], [4u64, 4u64, 8u64], .BadRings)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 4), at(6, 4), at(6, 6), at(4, 6)], [8u64, 4u64], .BadRings)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 4), at(6, 4), at(6, 6), at(4, 6)], [4u64], .BadRings)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 4), at(6, 4), at(6, 6), at(4, 6)], [0u64, 4u64, 8u64], .BadRings)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 4), at(6, 4), at(6, 6), at(4, 6)], [18446744073709551615u64, 8u64], .BadRings)
+    expect_error([at(0, 0), at(0, 0)], [2u64], .BadRings)
+    expect_error([at(500000001, 0), at(0, 0), at(5, 5)], [2u64], .BadRings)
+}
+
+test "corners off the grid" {
+    expect_error([at(500000001, 0), at(0, 5), at(0, 0)], [3u64], .CoordinateOutOfRange)
+    expect_error([at(0, 0), at(-500000001, 0), at(0, 5)], [3u64], .CoordinateOutOfRange)
+    expect_error([at(0, 0), at(5, 0), at(0, 500000001)], [3u64], .CoordinateOutOfRange)
+    expect_error([at(0, 0), at(5, 0), at(0, -500000001)], [3u64], .CoordinateOutOfRange)
+    expect_error([at(2147483647, 2147483647), at(-2147483648, -2147483648), at(0, 5)], [3u64], .CoordinateOutOfRange)
+    expect_error([at(500000001, 0), at(500000001, 0), at(0, 0)], [3u64], .CoordinateOutOfRange)
+}
+
+test "two corners in one place" {
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 0)], [4u64], .DuplicatePoint)
+    expect_error([at(0, 0), at(0, 0), at(0, 0)], [3u64], .DuplicatePoint)
+    expect_error([at(0, 0), at(10, 0), at(5, 5), at(10, 10), at(0, 10), at(5, 5)], [6u64], .DuplicatePoint)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(0, 0), at(5, 1), at(5, 5)], [4u64, 7u64], .DuplicatePoint)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 4), at(6, 4), at(6, 6), at(4, 6), at(6, 6), at(8, 7), at(7, 8)], [4u64, 8u64, 11u64], .DuplicatePoint)
+    expect_error([at(0, 0), at(10, 10), at(10, 0), at(0, 10), at(0, 0)], [5u64], .DuplicatePoint)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64, 8u64], .DuplicatePoint)
+}
+
+test "edges that cross, touch or fold back" {
+    expect_error([at(0, 0), at(10, 10), at(10, 0), at(0, 10)], [4u64], .CrossingEdges)
+    expect_error([at(0, 0), at(10, 0), at(5, 0)], [3u64], .CrossingEdges)
+    expect_error([at(0, 0), at(5, 5), at(9, 9), at(2, 2)], [4u64], .CrossingEdges)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(5, 0), at(0, 10)], [5u64], .CrossingEdges)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(5, -1), at(0, 10)], [5u64], .CrossingEdges)
+    expect_error([at(0, 0), at(10, 0), at(15, 0), at(12, 0), at(12, 8)], [5u64], .CrossingEdges)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(5, 5), at(15, 5), at(5, 8)], [4u64, 7u64], .CrossingEdges)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(5, 0), at(6, 3), at(4, 3)], [4u64, 7u64], .CrossingEdges)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(5, 5), at(10, 6), at(5, 8)], [4u64, 7u64], .CrossingEdges)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 4), at(6, 4), at(6, 6), at(4, 6), at(5, 5), at(8, 5), at(8, 8)], [4u64, 8u64, 11u64], .CrossingEdges)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 4), at(6, 4), at(6, 6), at(4, 6), at(5, 6), at(7, 8), at(3, 8)], [4u64, 8u64, 11u64], .CrossingEdges)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(-5, 3), at(15, 3), at(15, 6), at(-5, 6)], [4u64, 8u64], .CrossingEdges)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(2, 0), at(8, 0), at(5, 5)], [4u64, 7u64], .CrossingEdges)
+    expect_error([at(-500000000, -500000000), at(500000000, 499999999), at(500000000, 500000000), at(0, -1)], [4u64], .CrossingEdges)
+    expect_error([at(-500000000, -500000000), at(500000000, 500000000), at(500000000, -500000000), at(-500000000, 500000000)], [4u64], .CrossingEdges)
+    expect_error([at(0, 0), at(100, 0), at(100, 40), at(50, 0), at(10, 1), at(-20, 30), at(-20, -30), at(10, -1)], [8u64], .CrossingEdges)
+    expect_error([at(100, 0), at(0, 0), at(10, 1), at(50, 0), at(100, 40), at(140, 40), at(140, -30), at(10, -1)], [8u64], .CrossingEdges)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(20, 20), at(30, 30), at(30, 20), at(20, 30)], [4u64, 8u64], .CrossingEdges)
+}
+
+test "holes that aren't inside" {
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(20, 0), at(30, 0), at(30, 10)], [4u64, 7u64], .HoleOutside)
+    expect_error([at(4, 4), at(6, 4), at(6, 6), at(4, 6), at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64, 8u64], .HoleOutside)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(1, 1), at(9, 1), at(9, 9), at(1, 9), at(4, 4), at(6, 4), at(6, 6), at(4, 6)], [4u64, 8u64, 12u64], .HoleOutside)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 4), at(6, 4), at(6, 6), at(4, 6), at(1, 1), at(9, 1), at(9, 9), at(1, 9)], [4u64, 8u64, 12u64], .HoleOutside)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(-1, -1), at(11, -1), at(11, 11), at(-1, 11)], [4u64, 8u64], .HoleOutside)
+    expect_error([at(0, 0), at(30, 0), at(30, 40), at(20, 40), at(20, 10), at(10, 10), at(10, 40), at(0, 40), at(12, 20), at(18, 20), at(15, 30)], [8u64, 11u64], .HoleOutside)
+    expect_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 4), at(6, 4), at(6, 6), at(4, 6), at(20, 0), at(30, 0), at(30, 10)], [4u64, 8u64, 11u64], .HoleOutside)
+}
+
+// A quick look at whether the tests themselves can see a mistake.
+test "the rules refuse what is wrong" {
+    let points = [at(0, 0), at(10, 0), at(11, 10), at(0, 9)]
+    let good = [Triangle { a: 0u64, b: 1u64, c: 3u64 }, Triangle { a: 1u64, b: 2u64, c: 3u64 }]
+    assert broken_rule(points, [4u64], good) == ""
+    assert broken_rule(points, [4u64], good[..1u64]) != ""
+    assert broken_rule(points, [4u64], [good[0u64], Triangle { a: 2u64, b: 1u64, c: 3u64 }]) != ""
+    assert broken_rule(points, [4u64], [good[0u64], good[0u64]]) != ""
+    assert broken_rule(points, [4u64], [Triangle { a: 0u64, b: 1u64, c: 2u64 }, Triangle { a: 0u64, b: 2u64, c: 3u64 }]) != ""
+}

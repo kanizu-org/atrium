@@ -1,0 +1,4 @@
+Package {
+    name: "fibrin"
+    version: "0.1.0"
+}

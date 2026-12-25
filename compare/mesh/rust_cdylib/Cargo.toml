@@ -1,0 +1,18 @@
+[package]
+name = "mesh-cdylib"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "rust_mesh"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+fibrin-mesh = { path = "../rust" }
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+
+[workspace]

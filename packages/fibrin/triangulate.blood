@@ -1,0 +1,545 @@
+namespace fibrin
+
+/// A corner on a whole-number grid, for example in millimetres.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct GridPoint {
+    pub x: i32
+    pub y: i32
+}
+
+/// Positions of three corners, counter-clockwise.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Triangle {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+/// What is wrong with a polygon. When several apply, the first one here is the answer.
+@derive(Copy, Eq, Show)
+pub enum MeshError {
+    /// No ring, a ring with fewer than 3 corners, or `ring_ends` that don't fit.
+    BadRings
+    /// A coordinate is beyond `MAX_GRID` on either side of zero.
+    CoordinateOutOfRange
+    /// Two corners are in the same place.
+    DuplicatePoint
+    /// Two edges share a point that isn't a corner of both.
+    CrossingEdges
+    /// A hole isn't inside the outline, or is inside another hole.
+    HoleOutside
+}
+
+/// The farthest from zero that a coordinate may be.
+pub const MAX_GRID: i32 = 500000000i32
+
+// Half the side of the large square around all corners.
+const FAR: i32 = 536870912i32
+
+// Triangles name corners and each other by 32-bit numbers inside, and there are twice as many
+// triangles as corners.
+const MOST_CORNERS: u64 = 1073741824u64
+
+// No triangle or no ring.
+const NONE: u32 = u32.MAX
+
+// One triangle. Side `i` lies opposite corner `i`, from corner `i + 1` to corner `i + 2`.
+@derive(Copy)
+priv struct Cell {
+    corners: [u32; 3]
+    // The triangle on the other side.
+    beyond: [u32; 3]
+    // The ring that a side belongs to, or `NONE`.
+    ring: [u32; 3]
+}
+
+// A triangle and one of its sides.
+@derive(Copy)
+priv struct Side {
+    cell: u32
+    side: u64
+}
+
+// All corners in a square that is a little larger than the grid. Its own four corners come after
+// the given ones, and nothing that touches them is inside the polygon.
+priv struct Mesh {
+    points: Vec<GridPoint>
+    cells: Vec<Cell>
+    // One triangle at each corner.
+    at: Vec<u32>
+    // Sides that may have to be flipped.
+    open: Vec<Side>
+    last: u32
+}
+
+/// Cuts the first ring, without the others, into triangles.
+///
+/// `ring_ends` holds, for each ring, the position in `points` just after its last corner. All
+/// edges are kept, no points are added, and the triangles are as far from slivers as that allows.
+pub fn triangulate(points: [GridPoint], ring_ends: [u64]) -> Vec<Triangle> fails { MeshError } {
+    check_rings(points, ring_ends)?
+    let order = insertion_order(points)
+    for i in 1u64..order.len() {
+        if points[order[i - 1u64]] == points[order[i]] {
+            fail MeshError.DuplicatePoint
+        }
+    }
+    let mesh = empty_mesh(points)
+    for corner in order {
+        add_corner(mut mesh, corner.to_u32())
+    }
+    let start = 0u64
+    for ring in 0u64..ring_ends.len() {
+        let end = ring_ends[ring]
+        for i in start..end {
+            let next = if i + 1u64 == end { start } else { i + 1u64 }
+            keep_edge(mut mesh, i.to_u32(), next.to_u32(), ring.to_u32())?
+        }
+        start = end
+    }
+    make_delaunay(mut mesh)
+    inside(mesh)?
+}
+
+priv fn check_rings(points: [GridPoint], ring_ends: [u64]) fails { MeshError } {
+    let start = 0u64
+    for end in ring_ends {
+        if end < start || end - start < 3u64 {
+            fail MeshError.BadRings
+        }
+        start = end
+    }
+    if start == 0u64 || start != points.len() || start > MOST_CORNERS {
+        fail MeshError.BadRings
+    }
+    for p in points {
+        if p.x < -MAX_GRID || p.x > MAX_GRID || p.y < -MAX_GRID || p.y > MAX_GRID {
+            fail MeshError.CoordinateOutOfRange
+        }
+    }
+}
+
+// Positions of all points along a Hilbert curve, so that each lies near the one before it.
+priv fn insertion_order(points: [GridPoint]) -> Vec<u64> {
+    let along: Vec<u64> = Vec.with_capacity(points.len())
+    let order: Vec<u64> = Vec.with_capacity(points.len())
+    for i in 0u64..points.len() {
+        along.push(hilbert(points[i]))
+        order.push(i)
+    }
+    order.sort_by_key({ i => along[i] })
+    order
+}
+
+// How far along a Hilbert curve through the whole grid a point lies.
+priv fn hilbert(p: GridPoint) -> u64 {
+    let x = (p.x + FAR).to_u64()
+    let y = (p.y + FAR).to_u64()
+    let along = 0u64
+    let bit = 30u64
+    while bit > 0u64 {
+        bit -= 1u64
+        let right = (x >> bit) & 1u64
+        let up = (y >> bit) & 1u64
+        along = (along << 2u64) | ((3u64 * right) ^ up)
+        if up == 0u64 {
+            if right == 1u64 {
+                x = ~x
+                y = ~y
+            }
+            let old = x
+            x = y
+            y = old
+        }
+    }
+    along
+}
+
+// Twice the area of the triangle: above 0 when it turns left, 0 when it is flat.
+priv fn turn(a: GridPoint, b: GridPoint, c: GridPoint) -> i64 {
+    // Differences stay below 2^31, so products stay below 2^62.
+    let ux = b.x.to_i64() - a.x.to_i64()
+    let uy = b.y.to_i64() - a.y.to_i64()
+    let vx = c.x.to_i64() - a.x.to_i64()
+    let vy = c.y.to_i64() - a.y.to_i64()
+    ux * vy - uy * vx
+}
+
+// A signed 128-bit number, as two's complement.
+@derive(Copy)
+priv struct Wide {
+    high: u64
+    low: u64
+}
+
+@overflow(wrap)
+priv fn wide_product(a: i64, b: i64) -> Wide {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    // Each negative factor counts as 2^64 more than it is, which adds the other one to `high`.
+    let high = x.mul_hi(y)
+    if a < 0i64 {
+        high -= y
+    }
+    if b < 0i64 {
+        high -= x
+    }
+    Wide { high, low: x * y }
+}
+
+@overflow(wrap)
+priv fn wide_sum(a: Wide, b: Wide) -> Wide {
+    let low = a.low + b.low
+    let carry = if low < a.low { 1u64 } else { 0u64 }
+    Wide { high: a.high + b.high + carry, low }
+}
+
+// Whether `d` lies inside the circle through `a`, `b` and `c`, which turn left.
+priv fn in_circle(a: GridPoint, b: GridPoint, c: GridPoint, d: GridPoint) -> bool {
+    let ax = a.x.to_i64() - d.x.to_i64()
+    let ay = a.y.to_i64() - d.y.to_i64()
+    let bx = b.x.to_i64() - d.x.to_i64()
+    let by = b.y.to_i64() - d.y.to_i64()
+    let cx = c.x.to_i64() - d.x.to_i64()
+    let cy = c.y.to_i64() - d.y.to_i64()
+    let sum = wide_product(ax * ax + ay * ay, bx * cy - by * cx)
+    sum = wide_sum(sum, wide_product(bx * bx + by * by, cx * ay - cy * ax))
+    sum = wide_sum(sum, wide_product(cx * cx + cy * cy, ax * by - ay * bx))
+    let high = sum.high.to_i64()
+    high > 0i64 || (high == 0i64 && sum.low > 0u64)
+}
+
+priv fn after(i: u64) -> u64 {
+    if i == 2u64 { 0u64 } else { i + 1u64 }
+}
+
+priv fn before(i: u64) -> u64 {
+    if i == 0u64 { 2u64 } else { i - 1u64 }
+}
+
+priv fn empty_mesh(given: [GridPoint]) -> Mesh {
+    let n = given.len().to_u32()
+    let points = std.slice.to_vec(given)
+    points.push(GridPoint { x: -FAR, y: -FAR })
+    points.push(GridPoint { x: FAR, y: -FAR })
+    points.push(GridPoint { x: FAR, y: FAR })
+    points.push(GridPoint { x: -FAR, y: FAR })
+    let at = Vec.filled(points.len(), 0u32)
+    at[points.len() - 1u64] = 1u32
+    let cells: Vec<Cell> = Vec.with_capacity(2u64 * points.len())
+    let free = [NONE, NONE, NONE]
+    cells.push(Cell { corners: [n, n + 1u32, n + 2u32], beyond: [NONE, 1u32, NONE], ring: free })
+    cells.push(Cell { corners: [n, n + 2u32, n + 3u32], beyond: [NONE, NONE, 0u32], ring: free })
+    Mesh { points, cells, at, open: [], last: 0u32 }
+}
+
+priv fn turn_at(mesh: Mesh, a: u32, b: u32, c: u32) -> i64 {
+    turn(mesh.points[a.to_u64()], mesh.points[b.to_u64()], mesh.points[c.to_u64()])
+}
+
+// Where `wanted` is among three numbers that hold it.
+priv fn place_of(numbers: [u32; 3], wanted: u32) -> u64 {
+    if numbers[0u64] == wanted {
+        0u64
+    } else if numbers[1u64] == wanted {
+        1u64
+    } else {
+        assert numbers[2u64] == wanted
+        2u64
+    }
+}
+
+// The side of `cell` that borders on `other`.
+priv fn side_to(mesh: Mesh, cell: u32, other: u32) -> u64 {
+    place_of(mesh.cells[cell.to_u64()].beyond, other)
+}
+
+// The triangle that holds a point, or one that has it on its border.
+priv fn find(mesh: Mesh, p: u32) -> u32 {
+    let at = mesh.last
+    loop () {
+        let here = mesh.cells[at.to_u64()]
+        let corners = here.corners
+        let beyond = here.beyond
+        if turn_at(mesh, corners[1u64], corners[2u64], p) < 0i64 {
+            at = beyond[0u64]
+        } else if turn_at(mesh, corners[2u64], corners[0u64], p) < 0i64 {
+            at = beyond[1u64]
+        } else if turn_at(mesh, corners[0u64], corners[1u64], p) < 0i64 {
+            at = beyond[2u64]
+        } else {
+            break
+        }
+        continue()
+    }
+    at
+}
+
+priv fn add_corner(mut mesh: Mesh, p: u32) {
+    // Cut the triangle around `p` into three. When `p` lies on a side, one of them is flat, and
+    // the flips below take care of it, because the corner beyond is always in its circle.
+    let first = find(mesh, p)
+    let old = mesh.cells[first.to_u64()]
+    let a = old.corners[0u64]
+    let b = old.corners[1u64]
+    let c = old.corners[2u64]
+    let beyond = old.beyond
+    let second = mesh.cells.len().to_u32()
+    let third = second + 1u32
+    let free = [NONE, NONE, NONE]
+    mesh.cells[first.to_u64()] = Cell { corners: [p, b, c], beyond: [beyond[0u64], second, third], ring: free }
+    mesh.cells.push(Cell { corners: [p, c, a], beyond: [beyond[1u64], third, first], ring: free })
+    mesh.cells.push(Cell { corners: [p, a, b], beyond: [beyond[2u64], first, second], ring: free })
+    replace_beyond(mut mesh, beyond[1u64], first, second)
+    replace_beyond(mut mesh, beyond[2u64], first, third)
+    mesh.at[p.to_u64()] = first
+    mesh.at[a.to_u64()] = second
+    mesh.at[b.to_u64()] = first
+    mesh.at[c.to_u64()] = first
+    for cell in [first, second, third] {
+        mesh.open.push(Side { cell, side: 0u64 })
+    }
+    flip_open(mut mesh)
+    mesh.last = mesh.at[p.to_u64()]
+}
+
+// Makes the side of `cell` that borders on `old` border on `new`.
+priv fn replace_beyond(mut mesh: Mesh, cell: u32, old: u32, new: u32) {
+    if cell != NONE {
+        let side = side_to(mesh, cell, old)
+        mesh.cells[cell.to_u64()].beyond[side] = new
+    }
+}
+
+// Flips sides until none that is open has a corner inside the circle beyond it.
+priv fn flip_open(mut mesh: Mesh) {
+    while mesh.open.try_pop() is .Some(next) {
+        let here = mesh.cells[next.cell.to_u64()]
+        let other = here.beyond[next.side]
+        if other == NONE || here.ring[next.side] != NONE {
+            continue
+        }
+        let far = mesh.cells[other.to_u64()].corners[side_to(mesh, other, next.cell)]
+        let a = mesh.points[here.corners[0u64].to_u64()]
+        let b = mesh.points[here.corners[1u64].to_u64()]
+        let c = mesh.points[here.corners[2u64].to_u64()]
+        if in_circle(a, b, c, mesh.points[far.to_u64()]) {
+            flip(mut mesh, next)
+            for cell in [next.cell, other] {
+                mesh.open.push(Side { cell, side: 0u64 })
+                mesh.open.push(Side { cell, side: 1u64 })
+            }
+        }
+    }
+}
+
+// Replaces a side by the other diagonal of the two triangles beside it. Afterwards that diagonal
+// is side 2 of both, and the outer sides are 0 and 1.
+priv fn flip(mut mesh: Mesh, at: Side) {
+    let cell = at.cell
+    let here = mesh.cells[cell.to_u64()]
+    let other = here.beyond[at.side]
+    let there = mesh.cells[other.to_u64()]
+    let back = place_of(there.beyond, cell)
+    // `p` and `q` are the far corners. The old side runs from `a` to `b`.
+    let p = here.corners[at.side]
+    let q = there.corners[back]
+    let a = here.corners[after(at.side)]
+    let b = here.corners[before(at.side)]
+    // Sides q-b and b-p for one, p-a and a-q for the other.
+    let qb = before(back)
+    let bp = after(at.side)
+    let pa = before(at.side)
+    let aq = after(back)
+    replace_beyond(mut mesh, there.beyond[qb], other, cell)
+    replace_beyond(mut mesh, here.beyond[pa], cell, other)
+    mesh.cells[cell.to_u64()] = Cell {
+        corners: [p, q, b],
+        beyond: [there.beyond[qb], here.beyond[bp], other],
+        ring: [there.ring[qb], here.ring[bp], NONE],
+    }
+    mesh.cells[other.to_u64()] = Cell {
+        corners: [q, p, a],
+        beyond: [here.beyond[pa], there.beyond[aq], cell],
+        ring: [here.ring[pa], there.ring[aq], NONE],
+    }
+    mesh.at[p.to_u64()] = cell
+    mesh.at[q.to_u64()] = cell
+    mesh.at[b.to_u64()] = cell
+    mesh.at[a.to_u64()] = other
+}
+
+// A side by its corners: the one to the right of an edge, and the one to the left.
+@derive(Copy)
+priv struct Ends {
+    right: u32
+    left: u32
+}
+
+// Makes the edge from `a` to `b` a side of two triangles, and marks it.
+priv fn keep_edge(mut mesh: Mesh, a: u32, b: u32, ring: u32) fails { MeshError } {
+    let in_the_way = sides_crossed(mesh, a, b)?
+    while in_the_way.pop_front() is .Some(ends) {
+        let at = side_between(mesh, ends.right, ends.left)
+        let here = mesh.cells[at.cell.to_u64()]
+        let other = here.beyond[at.side]
+        let p = here.corners[at.side]
+        let q = mesh.cells[other.to_u64()].corners[side_to(mesh, other, at.cell)]
+        let from = here.corners[after(at.side)]
+        let to = here.corners[before(at.side)]
+        // Only the diagonals of a bulging quadrilateral can be swapped.
+        if turn_at(mesh, p, from, q) <= 0i64 || turn_at(mesh, q, to, p) <= 0i64 {
+            in_the_way.push_back(ends)
+            continue
+        }
+        flip(mut mesh, at)
+        let turn_p = turn_at(mesh, a, b, p)
+        let turn_q = turn_at(mesh, a, b, q)
+        if turn_p < 0i64 && turn_q > 0i64 {
+            in_the_way.push_back(Ends { right: p, left: q })
+        } else if turn_p > 0i64 && turn_q < 0i64 {
+            in_the_way.push_back(Ends { right: q, left: p })
+        }
+    }
+    let at = side_between(mesh, a, b)
+    let other = mesh.cells[at.cell.to_u64()].beyond[at.side]
+    let back = side_to(mesh, other, at.cell)
+    mesh.cells[at.cell.to_u64()].ring[at.side] = ring
+    mesh.cells[other.to_u64()].ring[back] = ring
+}
+
+// The sides that the edge from `a` to `b` runs through.
+priv fn sides_crossed(mesh: Mesh, a: u32, b: u32) -> std.VecDeque<Ends> fails { MeshError } {
+    let found: std.VecDeque<Ends> = std.VecDeque.new()
+    let .Some(first) = first_crossed(mesh, a, b)? else { return found }
+    let cell = first.cell
+    let side = first.side
+    loop () {
+        let here = mesh.cells[cell.to_u64()]
+        if here.ring[side] != NONE {
+            fail MeshError.CrossingEdges
+        }
+        found.push_back(Ends { right: here.corners[after(side)], left: here.corners[before(side)] })
+        let other = here.beyond[side]
+        let back = side_to(mesh, other, cell)
+        let far = mesh.cells[other.to_u64()].corners[back]
+        if far == b {
+            break
+        }
+        let turn = turn_at(mesh, a, b, far)
+        if turn == 0i64 {
+            fail MeshError.CrossingEdges
+        }
+        // Go on through the side whose ends lie on different sides of the edge.
+        cell = other
+        side = if turn > 0i64 { after(back) } else { before(back) }
+        continue()
+    }
+    found
+}
+
+// The first side that the edge from `a` to `b` runs through, or nothing when it is a side
+// already. The side is seen from the triangle at `a`.
+priv fn first_crossed(mesh: Mesh, a: u32, b: u32) -> Option<Side> fails { MeshError } {
+    let cell = mesh.at[a.to_u64()]
+    // One of the triangles around a corner looks at the other corner.
+    loop () {
+        let here = mesh.cells[cell.to_u64()]
+        let side = place_of(here.corners, a)
+        let right = here.corners[after(side)]
+        let left = here.corners[before(side)]
+        if right == b || left == b {
+            return .None
+        }
+        let turn_right = turn_at(mesh, a, b, right)
+        let turn_left = turn_at(mesh, a, b, left)
+        if turn_right <= 0i64 && turn_left >= 0i64 && turn_at(mesh, right, left, b) < 0i64 {
+            // A corner exactly on the way.
+            if turn_right == 0i64 || turn_left == 0i64 {
+                fail MeshError.CrossingEdges
+            }
+            return .Some(Side { cell, side })
+        }
+        cell = here.beyond[after(side)]
+        continue()
+    }
+}
+
+// The triangle and side that run between two corners.
+priv fn side_between(mesh: Mesh, one: u32, two: u32) -> Side {
+    // The corners of the large square have the most triangles, so turn around the other.
+    let a = if one < two { one } else { two }
+    let b = if one < two { two } else { one }
+    let cell = mesh.at[a.to_u64()]
+    loop () {
+        let here = mesh.cells[cell.to_u64()]
+        let i = place_of(here.corners, a)
+        if here.corners[after(i)] == b {
+            return Side { cell, side: before(i) }
+        }
+        cell = here.beyond[after(i)]
+        continue()
+    }
+}
+
+// Flips every side that isn't kept until each is Delaunay.
+priv fn make_delaunay(mut mesh: Mesh) {
+    for cell in 0u64..mesh.cells.len() {
+        for side in 0u64..3u64 {
+            mesh.open.push(Side { cell: cell.to_u32(), side })
+        }
+    }
+    flip_open(mut mesh)
+}
+
+@derive(Copy, Eq)
+priv enum Place {
+    Unknown
+    Outside
+    Inside
+    Hole(u32)
+}
+
+// Where the triangle beyond a side is.
+priv fn place_beyond(place: Place, ring: u32) -> Place fails { MeshError } {
+    if ring == NONE {
+        return place
+    }
+    if place == Place.Outside && ring == 0u32 {
+        return .Inside
+    }
+    if place == Place.Inside {
+        return if ring == 0u32 { .Outside } else { .Hole(ring) }
+    }
+    if place == Place.Hole(ring) {
+        return .Inside
+    }
+    // From the outside or from a hole straight into another ring.
+    fail MeshError.HoleOutside
+}
+
+// The triangles inside the first ring and outside the others.
+priv fn inside(mesh: Mesh) -> Vec<Triangle> fails { MeshError } {
+    let places = Vec.filled(mesh.cells.len(), Place.Unknown)
+    // Whatever touches the large square is outside.
+    let start = mesh.at[mesh.at.len() - 1u64]
+    places[start.to_u64()] = .Outside
+    let waiting: Vec<u32> = [start]
+    let found: Vec<Triangle> = Vec.with_capacity(mesh.points.len())
+    while waiting.try_pop() is .Some(cell) {
+        let here = mesh.cells[cell.to_u64()]
+        let place = places[cell.to_u64()]
+        if place == Place.Inside {
+            let corners = here.corners
+            found.push(Triangle { a: corners[0u64].to_u64(), b: corners[1u64].to_u64(), c: corners[2u64].to_u64() })
+        }
+        for side in 0u64..3u64 {
+            let next = here.beyond[side]
+            if next != NONE && places[next.to_u64()] == Place.Unknown {
+                places[next.to_u64()] = place_beyond(place, here.ring[side])?
+                waiting.push(next)
+            }
+        }
+    }
+    found
+}
