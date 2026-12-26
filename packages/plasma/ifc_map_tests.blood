@@ -1,0 +1,505 @@
+namespace plasma
+
+// Tests for `ifc_map.blood`: reference map conversion values, scaled 3-factor conversions,
+// IFC2X3/IFC4/IFC4X3 files across all four geographic hemispheres, empty files, scale checks,
+// true north vs map conversion precedence, WCS plainness, and all error paths.
+
+priv fn ifc_map_test_close(a: f64, b: f64, tol: f64) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { -d } else { d }
+    ad <= tol
+}
+
+test "ifc_map reference values for mm and foot map conversions" {
+    // Reference rows 1 & 2: mm file, scale 0.001, X axis (0.8, 0.6), Eastings 391000, Northings 5817000.
+    // Also uses whole numbers where reals are allowed and unnormalised X axis (8, 6) in a second check.
+    let berlin_mm = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#2=IFCCARTESIANPOINT((0.,0.,0.));
+#3=IFCAXIS2PLACEMENT3D(#2,$,$);
+#4=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#3,$);
+#5=IFCPROJECTEDCRS('EPSG:32633','WGS 84 / UTM zone 33N','WGS84','DHHN2016','Transverse Mercator','33N',#1);
+#6=IFCMAPCONVERSION(#4,#5,391000,5817000,35,0.8,0.6,0.001);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let file_b = read_step(berlin_mm)?
+    let pos_b = read_ifc_map_position(file_b)?
+    assert pos_b.has_location()
+    assert !pos_b.is_empty()
+    assert pos_b.sites.len() == 0u64
+
+    let mc_b = pos_b.map_conversion ?? {
+        assert false
+        return ()
+    }
+    assert !mc_b.is_scaled
+    assert mc_b.id == 6u64
+    assert mc_b.source_crs_id == 4u64
+    assert mc_b.target_crs.id == 5u64
+    assert mc_b.target_crs.name == .Some("EPSG:32633")
+    assert mc_b.target_crs.epsg_code == .Some(32633u32)
+    assert mc_b.target_crs.geodetic_datum == .Some("WGS84")
+    assert mc_b.target_crs.vertical_datum == .Some("DHHN2016")
+    assert mc_b.target_crs.map_projection == .Some("Transverse Mercator")
+    assert mc_b.target_crs.map_zone == .Some("33N")
+    assert mc_b.target_crs.map_unit_id == .Some(1u64)
+    assert mc_b.x_axis_given
+
+    let p1 = mc_b.apply_xy(1000.0, 2000.0)
+    assert ifc_map_test_close(p1.easting, 390999.6, 1.0e-9)
+    assert ifc_map_test_close(p1.northing, 5817002.2, 1.0e-9)
+    assert ifc_map_test_close(p1.height, 35.0, 1.0e-9)
+
+    let p2 = mc_b.apply(5000.0, 5000.0, 2500.0)
+    assert ifc_map_test_close(p2.easting, 391001.0, 1.0e-9)
+    assert ifc_map_test_close(p2.northing, 5817007.0, 1.0e-9)
+    assert ifc_map_test_close(p2.height, 37.5, 1.0e-9)
+
+    // Reference rows 3 & 4: foot file, scale 0.3048, X axis left out, Eastings 333000, Northings 6253000.
+    let sydney_ft = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#2=IFCCARTESIANPOINT((0,0,0));
+#3=IFCAXIS2PLACEMENT3D(#2,$,$);
+#4=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#3,$);
+#5=IFCPROJECTEDCRS('EPSG:32756',$,'WGS84',$,$,'56S',#1);
+#6=IFCMAPCONVERSION(#4,#5,333000.,6253000.,0.,$,$,0.3048);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let file_s = read_step(sydney_ft)?
+    let pos_s = read_ifc_map_position(file_s)?
+    let mc_s = pos_s.map_conversion ?? {
+        assert false
+        return ()
+    }
+    assert mc_s.target_crs.epsg_code == .Some(32756u32)
+    assert !mc_s.x_axis_given
+    assert ifc_map_test_close(mc_s.x_axis_abscissa, 1.0, 1.0e-15)
+    assert ifc_map_test_close(mc_s.x_axis_ordinate, 0.0, 1.0e-15)
+
+    let p3 = mc_s.apply_xy(10.0, 20.0)
+    assert ifc_map_test_close(p3.easting, 333003.048, 1.0e-9)
+    assert ifc_map_test_close(p3.northing, 6253006.096, 1.0e-9)
+
+    let p4 = mc_s.apply_xy(40.0, 50.0)
+    assert ifc_map_test_close(p4.easting, 333012.192, 1.0e-9)
+    assert ifc_map_test_close(p4.northing, 6253015.24, 1.0e-9)
+}
+
+test "ifc_map scaled conversion with three factors and strict EPSG parsing" {
+    // IFCMAPCONVERSIONSCALED in IFC4X3:
+    // scale = 0.001, FactorX = 1.0002, FactorY = 0.9998, FactorZ = 1.0005,
+    // unnormalised X axis = (8, 6) -> cos = 0.8, sin = 0.6.
+    // For local point (1000, 2000, 3000):
+    //   after scale:   (1.0, 2.0, 3.0)
+    //   after factors: (1.0002, 1.9996, 3.0015)
+    //   after turn:    E_rot = 0.8 * 1.0002 - 0.6 * 1.9996 = 0.80016 - 1.19976 = -0.3996
+    //                  N_rot = 0.6 * 1.0002 + 0.8 * 1.9996 = 0.60012 + 1.59968 =  2.1998
+    //   after move:    E = 500000 - 0.3996 = 499999.6004
+    //                  N = 4000000 + 2.1998 = 4000002.1998
+    //                  H = 12.5 + 3.0015 = 15.5015
+    let scaled_ifc = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4X3_ADD2'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCDIRECTION((0.,0.,5.));
+#3=IFCDIRECTION((3.,0.,0.));
+#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);
+#5=IFCGEOMETRICREPRESENTATIONCONTEXT('3D','MODEL',3,1.E-5,#4,$);
+#6=IFCPROJECTEDCRS('JGD2011 / Japan Plane Rectangular CS IX',$,'JGD2011','JGD2011 (vertical)','Transverse Mercator','IX',$);
+#7=IFCMAPCONVERSIONSCALED(#5,#6,500000.,4000000.,12.5,8,6,0.001,1.0002,0.9998,1.0005);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let file = read_step(scaled_ifc)?
+    let pos = read_ifc_map_position(file)?
+    let mc = pos.map_conversion ?? {
+        assert false
+        return ()
+    }
+    assert mc.is_scaled
+    assert mc.target_crs.name == .Some("JGD2011 / Japan Plane Rectangular CS IX")
+    assert mc.target_crs.epsg_code == .None
+    assert mc.target_crs.map_unit_id == .None
+    assert ifc_map_test_close(mc.x_axis_abscissa, 0.8, 1.0e-12)
+    assert ifc_map_test_close(mc.x_axis_ordinate, 0.6, 1.0e-12)
+    assert ifc_map_test_close(mc.factor_x, 1.0002, 1.0e-15)
+    assert ifc_map_test_close(mc.factor_y, 0.9998, 1.0e-15)
+    assert ifc_map_test_close(mc.factor_z, 1.0005, 1.0e-15)
+
+    let pt = mc.apply(1000.0, 2000.0, 3000.0)
+    assert ifc_map_test_close(pt.easting, 499999.6004, 1.0e-9)
+    assert ifc_map_test_close(pt.northing, 4000002.1998, 1.0e-9)
+    assert ifc_map_test_close(pt.height, 15.5015, 1.0e-9)
+
+    // Explicit unnormalised identity axes at origin -> plain WCS.
+    let ctx = pos.model_context ?? {
+        assert false
+        return ()
+    }
+    assert ctx.world_coordinate_system_is_plain
+    assert !ctx.true_north_given
+    assert ifc_map_test_close(ctx.true_north.x, 0.0, 1.0e-15)
+    assert ifc_map_test_close(ctx.true_north.y, 1.0, 1.0e-15)
+
+    // Strict EPSG parsing: lowercase, trailing space, or non-digits give .None.
+    let non_epsg = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);
+#4=IFCPROJECTEDCRS('epsg:32633',$,$,$,$,$,$);
+#5=IFCMAPCONVERSION(#3,#4,0.,0.,0.,$,$,$);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let pos_ne = read_ifc_map_position(read_step(non_epsg)?)?
+    let mc_ne = pos_ne.map_conversion ?? {
+        assert false
+        return ()
+    }
+    assert mc_ne.target_crs.name == .Some("epsg:32633")
+    assert mc_ne.target_crs.epsg_code == .None
+    assert ifc_map_test_close(mc_ne.scale, 1.0, 1.0e-15)
+}
+
+test "ifc_map IFC2X3 IFC4 and IFC4X3 across all four hemispheres and north precedence" {
+    // 1. IFC2X3 in North-West (Denver, USA): preserves sign of longitude as written (positive west
+    //    and negative west in two sites), explicit TrueNorth, and shifted WCS (not plain).
+    let ifc2x3 = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC2X3'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((10.,20.,0.));
+#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+#3=IFCDIRECTION((1.,1.7320508075688772));
+#4=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,#3);
+#5=IFCPROJECT('0001',$,'Denver',$,$,$,$,(#4),$);
+#10=IFCCARTESIANPOINT((0.,0.,0.));
+#11=IFCAXIS2PLACEMENT3D(#10,$,$);
+#12=IFCLOCALPLACEMENT($,#11);
+#13=IFCSITE('s1',$,'DenverEastPos',$,$,#12,$,$,.ELEMENT.,(39,44,21,120000),(-104,-59,-25,-500000),1609.,$,$);
+#14=IFCSITE('s2',$,'DenverWestPos',$,$,$,$,$,.ELEMENT.,(39,44,21,120000),(104,59,25,500000),$,$,$);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let pos2 = read_ifc_map_position(read_step(ifc2x3)?)?
+    assert pos2.map_conversion is .None
+    assert pos2.sites.len() == 2u64
+    assert pos2.sites[0u64].site_id == 13u64
+    assert pos2.sites[0u64].placement_id == .Some(12u64)
+    assert ifc_map_test_close(pos2.sites[0u64].latitude_deg, 39.7392, 1.0e-9)
+    assert ifc_map_test_close(pos2.sites[0u64].longitude_deg, -104.99041666666667, 1.0e-9)
+    assert pos2.sites[0u64].elevation == .Some(1609.0)
+    // Second site preserves positive longitude without flipping.
+    assert pos2.sites[1u64].site_id == 14u64
+    assert pos2.sites[1u64].placement_id == .None
+    assert ifc_map_test_close(pos2.sites[1u64].longitude_deg, 104.99041666666667, 1.0e-9)
+    assert pos2.sites[1u64].elevation == .None
+
+    let ctx2 = pos2.model_context ?? {
+        assert false
+        return ()
+    }
+    assert !ctx2.world_coordinate_system_is_plain
+    assert ctx2.true_north_given
+    assert ifc_map_test_close(ctx2.true_north.x, 0.5, 1.0e-12)
+    assert ifc_map_test_close(ctx2.true_north.y, 0.8660254037844386, 1.0e-12)
+    let en2 = pos2.effective_north() ?? {
+        assert false
+        return ()
+    }
+    assert en2.source == .TrueNorth
+    assert ifc_map_test_close(en2.direction.x, 0.5, 1.0e-12)
+    assert ifc_map_test_close(en2.direction.y, 0.8660254037844386, 1.0e-12)
+
+    // 2. IFC4 in South-East (Sydney, Australia) and North-East (Tokyo, Japan), with BOTH a map
+    //    conversion and a disagreeing TrueNorth -> map conversion beats TrueNorth.
+    let ifc4 = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+#3=IFCDIRECTION((0.,1.));
+#4=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,#3);
+#5=IFCPROJECTEDCRS('EPSG:32756',$,'WGS84',$,$,'56S',$);
+#6=IFCMAPCONVERSION(#4,#5,333000.,6253000.,0.,0.8,0.6,0.001);
+#7=IFCSITE('syd',$,'Sydney',$,$,$,$,$,.ELEMENT.,(-33,-51,0),(151,12,54),12.5,$,$);
+#8=IFCSITE('tyo',$,'Tokyo',$,$,$,$,$,.ELEMENT.,(35,40,36,500000),(139,46,0,250000),40.,$,$);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let pos4 = read_ifc_map_position(read_step(ifc4)?)?
+    assert pos4.sites.len() == 2u64
+    assert ifc_map_test_close(pos4.sites[0u64].latitude_deg, -33.85, 1.0e-12)
+    assert ifc_map_test_close(pos4.sites[0u64].longitude_deg, 151.215, 1.0e-12)
+    assert ifc_map_test_close(pos4.sites[1u64].latitude_deg, 35.67680555555555, 1.0e-9)
+    assert ifc_map_test_close(pos4.sites[1u64].longitude_deg, 139.76673611111112, 1.0e-9)
+    // Raw TrueNorth is (0, 1), while MapConversion X=(0.8, 0.6) -> map north in local XY is (0.6, 0.8).
+    let ctx4 = pos4.model_context ?? {
+        assert false
+        return ()
+    }
+    assert ctx4.true_north_given
+    assert ifc_map_test_close(ctx4.true_north.x, 0.0, 1.0e-12)
+    assert ifc_map_test_close(ctx4.true_north.y, 1.0, 1.0e-12)
+    let en4 = pos4.effective_north() ?? {
+        assert false
+        return ()
+    }
+    assert en4.source == .MapConversion
+    assert ifc_map_test_close(en4.direction.x, 0.6, 1.0e-12)
+    assert ifc_map_test_close(en4.direction.y, 0.8, 1.0e-12)
+
+    // 3. IFC4X3 in South-West (Santiago, Chile) + equatorial negative minutes (0, -30, 0)
+    //    + two identical map conversions (should succeed without conflict).
+    let ifc4x3 = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4X3_ADD2'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+#3=IFCGEOMETRICREPRESENTATIONCONTEXT('Plan','Plan',2,1.E-5,#2,$);
+#4=IFCGEOMETRICREPRESENTATIONCONTEXT('Model','Model',3,1.E-5,#2,$);
+#5=IFCPROJECTEDCRS('EPSG:32719',$,'WGS84',$,$,'19S',$);
+#6=IFCMAPCONVERSION(#4,#5,346000.,6298000.,570.,0.8,0.6,1.);
+#7=IFCMAPCONVERSION(#3,#5,346000.,6298000.,570.,8.,6.,1.);
+#8=IFCSITE('scl',$,'Santiago',$,$,$,$,$,.ELEMENT.,(-33,-26,-56),(-70,-40,-10),570.,$,$);
+#9=IFCSITE('eq',$,'QuitoSouth',$,$,$,$,$,.ELEMENT.,(0,-30,0),(-78,-30,0),2800.,$,$);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let pos43 = read_ifc_map_position(read_step(ifc4x3)?)?
+    assert pos43.map_conversion is .Some(mc) && mc.target_crs.epsg_code == .Some(32719u32)
+    assert pos43.sites.len() == 2u64
+    assert ifc_map_test_close(pos43.sites[0u64].latitude_deg, -33.44888888888889, 1.0e-9)
+    assert ifc_map_test_close(pos43.sites[0u64].longitude_deg, -70.66944444444445, 1.0e-9)
+    assert ifc_map_test_close(pos43.sites[1u64].latitude_deg, -0.5, 1.0e-12)
+    assert ifc_map_test_close(pos43.sites[1u64].longitude_deg, -78.5, 1.0e-12)
+    assert pos43.model_context is .Some(c) && c.id == 4u64 && c.world_coordinate_system_is_plain
+}
+
+test "ifc_map file with no map position returns clear nothing" {
+    let empty_ifc = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);
+#4=IFCPROJECT('p1',$,'Plain',$,$,$,$,(#3),$);
+#5=IFCSITE('s1',$,'NoCoords',$,$,$,$,$,.ELEMENT.,$,$,$,$,$);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let pos = read_ifc_map_position(read_step(empty_ifc)?)?
+    assert pos.map_conversion is .None
+    assert pos.sites.len() == 0u64
+    assert !pos.has_location()
+    assert pos.is_empty()
+    let ctx = pos.model_context ?? {
+        assert false
+        return ()
+    }
+    assert ctx.world_coordinate_system_is_plain
+    assert !ctx.true_north_given
+    assert ifc_map_test_close(ctx.true_north.x, 0.0, 1.0e-15)
+    assert ifc_map_test_close(ctx.true_north.y, 1.0, 1.0e-15)
+    let en = pos.effective_north() ?? {
+        assert false
+        return ()
+    }
+    assert en.source == .DefaultNorth
+
+    // File with neither context nor site nor map conversion at all.
+    let bare_ifc = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n"
+    let bare_pos = read_ifc_map_position(read_step(bare_ifc)?)?
+    assert bare_pos.map_conversion is .None
+    assert bare_pos.sites.len() == 0u64
+    assert bare_pos.model_context is .None
+    assert bare_pos.effective_north() is .None
+    assert bare_pos.is_empty()
+    assert !bare_pos.has_location()
+}
+
+priv fn ifc_map_test_scale_ifc(scale_str: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(320u64)
+    out.push_str("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n")
+    out.push_str("#1=IFCCARTESIANPOINT((0.,0.,0.));\n")
+    out.push_str("#2=IFCAXIS2PLACEMENT3D(#1,$,$);\n")
+    out.push_str("#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);\n")
+    out.push_str("#4=IFCPROJECTEDCRS('EPSG:32633',$,'WGS84',$,$,$,$);\n")
+    out.push_str("#5=IFCMAPCONVERSION(#3,#4,391000.,5817000.,0.,$,$,")
+    out.push_str(scale_str)
+    out.push_str(");\nENDSEC;\nEND-ISO-10303-21;\n")
+    out.to_str() ?? ""
+}
+
+test "ifc_map scale check passes within 1 percent and rejects wrong unit scales" {
+    let c_exact = (read_ifc_map_position(read_step(ifc_map_test_scale_ifc("0.001"))?)?).map_conversion ?? { assert false; return () }
+    let r_exact = c_exact.check_scale(0.001, 1.0)
+    assert r_exact.fits
+    assert ifc_map_test_close(r_exact.expected_scale, 0.001, 1.0e-15)
+    assert ifc_map_test_close(r_exact.relative_difference, 0.0, 1.0e-15)
+
+    let c_utm = (read_ifc_map_position(read_step(ifc_map_test_scale_ifc("0.0009996"))?)?).map_conversion ?? { assert false; return () }
+    let r_utm = c_utm.check_scale(0.001, 1.0)
+    assert r_utm.fits
+    assert ifc_map_test_close(r_utm.relative_difference, 0.0004, 1.0e-12)
+
+    let c_wrong = (read_ifc_map_position(read_step(ifc_map_test_scale_ifc("1."))?)?).map_conversion ?? { assert false; return () }
+    let r_wrong = c_wrong.check_scale(0.001, 1.0)
+    assert !r_wrong.fits
+    assert ifc_map_test_close(r_wrong.expected_scale, 0.001, 1.0e-15)
+    assert ifc_map_test_close(r_wrong.actual_scale, 1.0, 1.0e-15)
+
+    // Foot to metre: 0.3048 passes, 1.0 fails.
+    let c_ft = (read_ifc_map_position(read_step(ifc_map_test_scale_ifc("0.3048"))?)?).map_conversion ?? { assert false; return () }
+    assert c_ft.check_scale(0.3048, 1.0).fits
+    assert !c_wrong.check_scale(0.3048, 1.0).fits
+
+    // Non-positive unit sizes fail cleanly without trapping.
+    assert !c_exact.check_scale(0.0, 1.0).fits
+    assert !c_exact.check_scale(0.001, -1.0).fits
+}
+
+test "ifc_map unsupported operations wkt crs conflicts and damaged records fail cleanly" {
+    // 1. IFCRIGIDOPERATION -> UnsupportedOperation.
+    let rigid = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4X3_ADD2'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);
+#4=IFCPROJECTEDCRS('EPSG:32633',$,'WGS84',$,$,$,$);
+#5=IFCRIGIDOPERATION(#3,#4,IFCLENGTHMEASURE(100.),IFCLENGTHMEASURE(200.),0.);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let e_rigid = (try read_ifc_map_position(read_step(rigid)?)).err()
+    assert e_rigid is .Some(e) && e.kind == .UnsupportedOperation && e.record_id == 5u64 && e.detail == "IFCRIGIDOPERATION"
+
+    // 2. IFCWELLKNOWNTEXT -> UnsupportedWellKnownText.
+    let wkt = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4X3_ADD2'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);
+#4=IFCPROJECTEDCRS($,$,$,$,$,$,$);
+#5=IFCWELLKNOWNTEXT('PROJCRS["Custom"]',#4);
+#6=IFCMAPCONVERSION(#3,#4,0.,0.,0.,$,$,1.);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let e_wkt = (try read_ifc_map_position(read_step(wkt)?)).err()
+    assert e_wkt is .Some(e) && e.kind == .UnsupportedWellKnownText && e.record_id == 5u64 && e.detail == "IFCWELLKNOWNTEXT"
+
+    // 3. TargetCRS is not IFCPROJECTEDCRS (e.g. IFCGEOGRAPHICCRS) -> NonProjectedCrs.
+    let geo_crs = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4X3_ADD2'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);
+#4=IFCGEOGRAPHICCRS('EPSG:4326',$,'WGS84',$,$,$);
+#5=IFCMAPCONVERSION(#3,#4,0.,0.,0.,$,$,1.);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let e_geo = (try read_ifc_map_position(read_step(geo_crs)?)).err()
+    assert e_geo is .Some(e) && e.kind == .NonProjectedCrs && e.target_id == .Some(4u64) && e.detail == "IFCGEOGRAPHICCRS"
+
+    // 4. Multiple differing map conversions -> ConflictingMapConversions.
+    let conflict = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);
+#4=IFCPROJECTEDCRS('EPSG:32633',$,'WGS84',$,$,$,$);
+#5=IFCMAPCONVERSION(#3,#4,391000.,5817000.,0.,$,$,0.001);
+#6=IFCMAPCONVERSION(#3,#4,392000.,5817000.,0.,$,$,0.001);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let e_conf = (try read_ifc_map_position(read_step(conflict)?)).err()
+    assert e_conf is .Some(e) && e.kind == .ConflictingMapConversions && e.record_id == 6u64 && e.target_id == .Some(5u64)
+
+    // 5. Invalid XAxis (only abscissa, only ordinate, or (0, 0)) -> InvalidMapAxis.
+    let only_xaa = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCAXIS2PLACEMENT3D(#1,$,$);\n#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);\n#4=IFCPROJECTEDCRS('EPSG:32633',$,$,$,$,$,$);\n#5=IFCMAPCONVERSION(#3,#4,0.,0.,0.,1.,$,1.);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let only_xao = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCAXIS2PLACEMENT3D(#1,$,$);\n#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);\n#4=IFCPROJECTEDCRS('EPSG:32633',$,$,$,$,$,$);\n#5=IFCMAPCONVERSION(#3,#4,0.,0.,0.,$,1.,1.);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let zero_axis = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCAXIS2PLACEMENT3D(#1,$,$);\n#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);\n#4=IFCPROJECTEDCRS('EPSG:32633',$,$,$,$,$,$);\n#5=IFCMAPCONVERSION(#3,#4,0.,0.,0.,0.,0.,1.);\nENDSEC;\nEND-ISO-10303-21;\n"
+    assert (try read_ifc_map_position(read_step(only_xaa)?)).err() is .Some(e) && e.kind == .InvalidMapAxis
+    assert (try read_ifc_map_position(read_step(only_xao)?)).err() is .Some(e) && e.kind == .InvalidMapAxis
+    assert (try read_ifc_map_position(read_step(zero_axis)?)).err() is .Some(e) && e.kind == .InvalidMapAxis
+
+    // 6. Invalid scale / factors -> InvalidScale.
+    let bad_scale = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCAXIS2PLACEMENT3D(#1,$,$);\n#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);\n#4=IFCPROJECTEDCRS('EPSG:32633',$,$,$,$,$,$);\n#5=IFCMAPCONVERSION(#3,#4,0.,0.,0.,$,$,0.);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let bad_fac = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4X3_ADD2'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCAXIS2PLACEMENT3D(#1,$,$);\n#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);\n#4=IFCPROJECTEDCRS('EPSG:32633',$,$,$,$,$,$);\n#5=IFCMAPCONVERSIONSCALED(#3,#4,0.,0.,0.,$,$,1.,1.,-1.,1.);\nENDSEC;\nEND-ISO-10303-21;\n"
+    assert (try read_ifc_map_position(read_step(bad_scale)?)).err() is .Some(e) && e.kind == .InvalidScale
+    assert (try read_ifc_map_position(read_step(bad_fac)?)).err() is .Some(e) && e.kind == .InvalidScale
+
+    // 7. Invalid site angles: mixed signs, half-given, out of range.
+    let mixed_sign = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCSITE('s',$,$,$,$,$,$,$,.ELEMENT.,(-33,51,0),(151,12,0),$,$,$);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let only_lat = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCSITE('s',$,$,$,$,$,$,$,.ELEMENT.,(35,40,0),$,$,$,$);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let oor_lat = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCSITE('s',$,$,$,$,$,$,$,.ELEMENT.,(91,0,0),(0,0,0),$,$,$);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let oor_min = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCSITE('s',$,$,$,$,$,$,$,.ELEMENT.,(35,60,0),(0,0,0),$,$,$);\nENDSEC;\nEND-ISO-10303-21;\n"
+    assert (try read_ifc_map_position(read_step(mixed_sign)?)).err() is .Some(e) && e.kind == .InvalidSiteAngle
+    assert (try read_ifc_map_position(read_step(only_lat)?)).err() is .Some(e) && e.kind == .InvalidSiteAngle
+    assert (try read_ifc_map_position(read_step(oor_lat)?)).err() is .Some(e) && e.kind == .InvalidSiteAngle
+    assert (try read_ifc_map_position(read_step(oor_min)?)).err() is .Some(e) && e.kind == .InvalidSiteAngle
+
+    // 8. Zero TrueNorth, collinear WCS, missing ref, short record.
+    let zero_tn = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCAXIS2PLACEMENT3D(#1,$,$);\n#3=IFCDIRECTION((0.,0.));\n#4=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,#3);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let col_wcs = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCDIRECTION((1.,0.,0.));\n#3=IFCDIRECTION((-2.,0.,0.));\n#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);\n#5=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let miss_ref = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCMAPCONVERSION(#99,#98,0.,0.,0.,$,$,1.);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let short_mc = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCMAPCONVERSION(#2,#3,0.,0.);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let short_site = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCSITE('s',$,$);\nENDSEC;\nEND-ISO-10303-21;\n"
+    assert (try read_ifc_map_position(read_step(zero_tn)?)).err() is .Some(e) && e.kind == .ZeroDirection
+    assert (try read_ifc_map_position(read_step(col_wcs)?)).err() is .Some(e) && e.kind == .CollinearAxes
+    assert (try read_ifc_map_position(read_step(miss_ref)?)).err() is .Some(e) && e.kind == .MissingRef
+    assert (try read_ifc_map_position(read_step(short_mc)?)).err() is .Some(e) && e.kind == .RecordTooShort
+    assert (try read_ifc_map_position(read_step(short_site)?)).err() is .Some(e) && e.kind == .RecordTooShort
+
+    // 9. Rotated WCS at origin is NOT plain; wrong WCS entity, missing MapUnit, missing site placement, short CRS fail cleanly.
+    let rot_wcs = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCDIRECTION((0.,0.,1.));\n#3=IFCDIRECTION((0.,1.,0.));\n#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);\n#5=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let pos_rot = read_ifc_map_position(read_step(rot_wcs)?)?
+    assert pos_rot.model_context is .Some(c) && !c.world_coordinate_system_is_plain
+
+    let bad_wcs_ent = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCWALL('w',$,$,$,$,$,$,$);\n#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#1,$);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let miss_unit = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCAXIS2PLACEMENT3D(#1,$,$);\n#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);\n#4=IFCPROJECTEDCRS('EPSG:32633',$,'WGS84',$,$,$,#999);\n#5=IFCMAPCONVERSION(#3,#4,0.,0.,0.,$,$,1.);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let miss_site_pl = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCSITE('s',$,$,$,$,#999,$,$,.ELEMENT.,(35,40,0),(139,46,0),$,$,$);\nENDSEC;\nEND-ISO-10303-21;\n"
+    let short_crs = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCAXIS2PLACEMENT3D(#1,$,$);\n#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);\n#4=IFCPROJECTEDCRS('EPSG:32633');\n#5=IFCMAPCONVERSION(#3,#4,0.,0.,0.,$,$,1.);\nENDSEC;\nEND-ISO-10303-21;\n"
+    assert (try read_ifc_map_position(read_step(bad_wcs_ent)?)).err() is .Some(e) && e.kind == .WrongEntity
+    assert (try read_ifc_map_position(read_step(miss_unit)?)).err() is .Some(e) && e.kind == .MissingRef && e.target_id == .Some(999u64)
+    assert (try read_ifc_map_position(read_step(miss_site_pl)?)).err() is .Some(e) && e.kind == .MissingRef && e.target_id == .Some(999u64)
+    assert (try read_ifc_map_position(read_step(short_crs)?)).err() is .Some(e) && e.kind == .RecordTooShort
+}

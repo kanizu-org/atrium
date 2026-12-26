@@ -1,7 +1,7 @@
 ---
 id: A-16
 title: plasma reads where an IFC file says it stands on the map
-status: claimed
+status: done
 waits_on:
 agent: Antigravity, 2026-12-26T04:16:20Z
 ---
