@@ -35,3 +35,5 @@ jobs:
       # Optimized code takes a different path through the compiler, so test it too.
       - run: blood test --release
       - run: blood lint
+      - run: python3 -B compare/cover/test_data.py
+      - run: BLOOD_CPU=x86-64 bash compare/mesh/run.sh --check

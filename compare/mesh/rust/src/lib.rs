@@ -1,6 +1,7 @@
 //! Cuts polygons with holes into triangles, exactly: a constrained Delaunay triangulation.
 
 /// A corner on a whole-number grid.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GridPoint {
     pub x: i32,

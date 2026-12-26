@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the Blood library, and the plain Rust version, then compares their library sizes and
 # speed. Needs Blood, Rust, Clang and strip on Linux.
+# With --check, run the Rust mesh tests and exercise the Blood interface without timing.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,6 +22,12 @@ echo
 
 (cd "$ROOT" && blood build atrium_mesh_cabi --release --emit cdylib \
     --emit-header "$MESH_BUILD_DIR/atrium_mesh.h" -o "$MESH_BUILD_DIR/libatrium_mesh.so")
+if [[ ${1:-} == --check ]]; then
+    for package in rust bench; do
+        cargo test --release --manifest-path "$HERE/$package/Cargo.toml" --target-dir "$MESH_BUILD_DIR/target"
+    done
+    exit 0
+fi
 cargo build --quiet --release --manifest-path "$HERE/rust_cdylib/Cargo.toml" --target-dir "$MESH_BUILD_DIR/target"
 cargo build --quiet --release --manifest-path "$HERE/bench/Cargo.toml" --target-dir "$MESH_BUILD_DIR/target"
 

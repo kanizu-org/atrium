@@ -10,6 +10,15 @@ const SEED: u64 = 0xA13_2026_1226;
 const WARMUPS: usize = 2;
 const RUNS: usize = 15;
 
+// Match the generated atrium_mesh.h. The indices and output count are uint64_t.
+const _: () = {
+    assert!(size_of::<usize>() == 8);
+    assert!(size_of::<GridPoint>() == 8 && align_of::<GridPoint>() == 4);
+    assert!(std::mem::offset_of!(GridPoint, x) == 0);
+    assert!(std::mem::offset_of!(GridPoint, y) == 4);
+};
+
+#[deny(improper_ctypes)]
 unsafe extern "C" {
     fn blood_thread_enter() -> i32;
     fn blood_thread_leave();
@@ -157,6 +166,27 @@ fn blood(all: &Polygons) -> Option<usize> {
     };
     assert_eq!(unsafe { blood_last_trap_code() }, 0);
     (code == 0).then_some(count)
+}
+
+#[test]
+fn a_batch_with_a_hole_across_the_c_interface() {
+    let mut shapes = Shapes::default();
+    shapes.ring([(0, 0), (3, 0), (0, 2)]);
+    shapes.end_polygon();
+    shapes.ring([(-7, 0), (20, 0), (20, 10), (-7, 10)]);
+    shapes.ring([(1, 2), (5, 2), (5, 9), (1, 9)]);
+    shapes.end_polygon();
+
+    assert_eq!(unsafe { blood_thread_enter() }, 0);
+    assert_eq!(blood(&shapes.all()), Some(1 + 8));
+    assert_eq!(cut_all(&shapes.all()), Ok(1 + 8));
+    // Move the hole outside the second polygon.
+    for point in &mut shapes.points[7..] {
+        point.x += 30;
+    }
+    assert_eq!(blood(&shapes.all()), None);
+    assert_eq!(cut_all(&shapes.all()), Err(fibrin_mesh::MeshError::HoleOutside));
+    unsafe { blood_thread_leave() };
 }
 
 fn main() {

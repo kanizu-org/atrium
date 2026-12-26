@@ -11,9 +11,7 @@ import hashlib
 import json
 import math
 import sys
-import urllib.parse
 import urllib.request
-from collections import defaultdict
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -22,12 +20,13 @@ AGENT = "atrium-compare/1.0"
 
 NATURAL_EARTH = "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/f1890d9f152c896d250a77557a5751a93d494776/geojson/"
 DEGREE_CELL = 1e-6
-MILLIMETRE = 1e-3
 # name: (file, SHA-256, the max_gap that suits it: about 100 m)
 NATURAL = {
     "provinces": ("ne_10m_admin_1_states_provinces.geojson", "22d0e3ad85eb3e27f17cabf8ba2d50e554fbc27a87796ff891d958185da62fb5", 1000),
     "urban": ("ne_10m_urban_areas.geojson", "5136ffd816a9b28c0f295e6797b4c03eaa421be80d78b90f542db4a932dd4497", 1000),
 }
+MAPS = ", ".join([*NATURAL, "provinces-simplified", "parcels N"])
+
 
 def rounded(value, origin, cell):
     """As `to_grid` in SPEC.md does it."""
@@ -39,7 +38,7 @@ def rounded(value, origin, cell):
 
 def write_map(path, areas, notes=()):
     """`areas` are lists of rings of corners in whole numbers."""
-    with open(path, "w") as out:
+    with open(path, "w", newline="\n") as out:
         for note in notes:
             print("#", note, file=out)
         for rings in areas:
@@ -127,17 +126,15 @@ def made_up_parcels(count, seed=1, side=25_000, error=20):
 
 
 def load(name, *numbers):
-    """{name: (areas, max_gap)}. A building gives one map for each level."""
+    """{name: (areas, max_gap)}."""
     if name in NATURAL:
         return natural_earth(name)
     if name == "provinces-simplified":
         return simplified_provinces()
-    if name in BUILDINGS:
-        return buildings(name)
     if name == "parcels":
         count = int(numbers[0]) if numbers else 40_000
         return {f"parcels-{count}": (made_up_parcels(count), 100)}
-    sys.exit(f"no map is called {name}. There are {', '.join([*NATURAL, "provinces-simplified", *BUILDINGS, 'parcels N'])}")
+    sys.exit(f"no map is called {name}. There are {MAPS}")
 
 
 # ----------------------------------------------------------------------------------- what GEOS sees
@@ -183,7 +180,7 @@ def whole(rings):
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
     if len(sys.argv) < 2:
-        print("maps:", ", ".join([*NATURAL, "provinces-simplified", *BUILDINGS, "parcels N"]))
+        print("maps:", MAPS)
         sys.exit()
     for name, (areas, max_gap) in load(*sys.argv[1:]).items():
         path = BUILD / f"{name}.txt"
