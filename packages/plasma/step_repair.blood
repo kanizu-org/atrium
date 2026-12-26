@@ -5,7 +5,8 @@ namespace plasma
 // `read_step` refuses a file with a text that breaks the rules, and says where. Real files have
 // such texts: names in the code page of the author's computer, written without an escape, and
 // escapes that some program cut in the wrong place. This doesn't guess the code page. It keeps
-// what can be read and puts a mark where something can't.
+// what can be read and puts a mark where something can't. For texts in a known code page, see
+// `step_encoding.blood`; it goes first.
 
 /// What `repair_step_texts` made of a file.
 @derive(Eq, Show)

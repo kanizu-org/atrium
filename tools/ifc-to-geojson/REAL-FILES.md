@@ -69,4 +69,5 @@ Memory is 10 to 13 times the size of the file, because the whole file is held as
 ## What to know about real files
 
 - **Few say where they are.** Only 4 of the 32 have a map conversion, and one of those puts the building at 0, 0 of its grid. The program warns about that. The rest need `--rough` or `--similarity`.
-- **Old Japanese files may have wrong names.** Some programs wrote the bytes of Shift-JIS into escapes that the standard defines as Latin-1. The program can't tell, and shows them as the standard says.
+- **Old Japanese files have garbled names.** Some programs wrote the bytes of Shift-JIS into escapes that the standard defines as Latin-1, and old versions of BIMserver put a byte order mark into every character. The program reads both, the first only if the whole file is written that way, and says so. The same source ³ as `example.ifc` has six such files, from ArchiCAD, Revit and Vectorworks, each with a good export of the same model beside it. All names in the six are now the same as in the good export, but for two that are damaged there too.
+- **Names in Latin-1 stay as they are.** Of the other 687 IFC files in all these sources, 45 have such names, and none is taken for another encoding. Names in GBK, Big5, EUC-JP or Korean code pages aren't put right.

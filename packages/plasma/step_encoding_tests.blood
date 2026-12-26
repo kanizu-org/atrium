@@ -74,7 +74,7 @@ test "step_encoding reads Shift-JIS written as Latin-1" {
     let texts = step_encoding_test_auto(
         [
             b"1\\X\\8AK", b"\\X\\96\\S\\\"\\X\\92\\S\\h\\X\\8B`", b"\\X\\95\\S\\G\\X\\8D\\S\\^-\\X\\89\\S\\:\\X\\93h\\X\\82\\S\\h",
-            b"\\X\\83R\\X\\83\\X\\93\\X\\83N\\X\\83\\X\\8A\\X\\81[\\X\\83g-\\X\\8D\\\\\\X\\91\\S\\\"", b"\\X\\92\\S\\'\\X\\96\\S\\J", b"\\S\\D\\S\\^\\S\\1", b"plain",
+            b"\\X\\83R\\X\\83\\X\\93\\X\\83N\\X\\83\\X\\8A\\X\\81[\\X\\83g-\\X\\8D\\\\\\X\\91\\S\\\"", b"\\X\\93\\S\\'\\X\\96\\S\\>", b"\\S\\D\\S\\^\\S\\1", b"plain",
         ],
         1u64,
     )?
@@ -120,6 +120,8 @@ test "step_encoding doesn't guess when the file isn't clear" {
         == StepEncodingCheck { found: .None, garbled_texts: 3u64 }
     assert check_step_encoding(step_encoding_test_file([b"Owner\\X\\92s"]), candidates).found is .None
     assert check_step_encoding(step_encoding_test_file([b"\\X\\93Raum\\X\\94"]), candidates).found is .None
+    // One kanji and a half-width sign: too little to go by.
+    assert check_step_encoding(step_encoding_test_file([b"\x8F\xAB\xA3 1"]), candidates).found is .None
     // Two pages that both fit.
     let twice: Vec<TextEncoding> = [TextEncoding.Page(shift_jis()), TextEncoding.Page(shift_jis())]
     assert check_step_encoding(step_encoding_test_file([b"\x96\xA2\x92\xE8"]), twice).found is .None
