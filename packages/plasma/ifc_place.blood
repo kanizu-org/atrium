@@ -1,0 +1,721 @@
+namespace plasma
+
+// IFC 3D placements, local placement chains, transformation operators, and mapped items (ISO 16739).
+//
+// Reads an already-parsed `StepFile` without modifying `step.blood` or `lib.blood`.
+// All lengths stay in the IFC file's own project length unit. `WorldCoordinateSystem`,
+// true north, and map conversions are NOT applied here (see `ifc_map.blood`).
+
+/// A 3D point or direction vector in the IFC file's own coordinate system and length unit.
+@derive(Copy, Eq, Show)
+pub struct IfcVec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// A 3D affine transform: a 3x3 linear matrix (columns `x_axis`, `y_axis`, `z_axis`)
+/// and a translation `origin`, all in the IFC file's own length unit.
+///
+/// Maps a local point `(x, y, z)` to `x * x_axis + y * y_axis + z * z_axis + origin`,
+/// and a local direction `(dx, dy, dz)` to `dx * x_axis + dy * y_axis + dz * z_axis`.
+///
+/// An `IfcTransform` from an `IFCMAPPEDITEM` or `IFCCARTESIANTRANSFORMATIONOPERATOR2D`/`3D`
+/// may be mirrored (`determinant() < 0.0`), turning a shape inside out and reversing face
+/// or ring winding; call `is_mirrored()` to check.
+///
+/// `WorldCoordinateSystem`, true north, and map conversions are NOT applied; resolved
+/// `IFCLOCALPLACEMENT` transforms end in the coordinate system of the project's geometry context.
+@derive(Eq, Show)
+pub struct IfcTransform {
+    /// First column of the 3x3 matrix (image of local +X).
+    pub x_axis: IfcVec3
+    /// Second column of the 3x3 matrix (image of local +Y).
+    pub y_axis: IfcVec3
+    /// Third column of the 3x3 matrix (image of local +Z).
+    pub z_axis: IfcVec3
+    /// Translation vector in the file's own length unit (image of local origin).
+    pub origin: IfcVec3
+}
+
+/// Result of resolving an `IFCMAPPEDITEM`: the composed transform (first `MappingOrigin`,
+/// then `MappingTarget`) and the referenced `MappedRepresentation` record number.
+@derive(Eq, Show)
+pub struct IfcMappedTransform {
+    /// Transform placing geometry from the shared representation into the item's local frame.
+    /// May be mirrored; check `transform.is_mirrored()`.
+    pub transform: IfcTransform
+    /// Record number (`#id`) of `IFCREPRESENTATIONMAP.MappedRepresentation`.
+    pub mapped_representation_id: u64
+}
+
+/// Memoized cache of resolved `IFCLOCALPLACEMENT` transforms for a single `StepFile`.
+///
+/// Reuse one `IfcPlacementCache` across many `resolve` calls (or use `read_ifc_placements`)
+/// so shared ancestor placements (site, building, floor) are each resolved only once even
+/// when 100,000 rooms share one floor.
+pub struct IfcPlacementCache {
+    priv resolved: Map<u64, IfcTransform>
+}
+
+/// What is wrong with an IFC placement, transformation operator, or mapped item.
+@derive(Copy, Eq, Show)
+pub enum IfcPlaceErrorKind {
+    /// A `#id` reference does not point to any entity in the `StepFile`.
+    MissingRef
+    /// A `#id` reference points to an entity of the wrong IFC type or a complex multi-record entity.
+    WrongEntity
+    /// A record has fewer attributes than the IFC schema requires.
+    RecordTooShort
+    /// An attribute has the wrong STEP value kind, wrong coordinate count, or non-finite value.
+    UnexpectedValue
+    /// An `IFCDIRECTION` has length 0 (or non-finite norm).
+    ZeroDirection
+    /// `Axis` and `RefDirection` (or operator axes) are collinear/coplanar, or `Axis = (-1,0,0)` with no `RefDirection`.
+    CollinearAxes
+    /// An `IFCCARTESIANTRANSFORMATIONOPERATOR` has a non-positive or non-finite `Scale`.
+    InvalidScale
+    /// A `PlacementRelTo` chain loops back to a placement already in the chain.
+    Cycle
+    /// An unsupported placement type (`IFCGRIDPLACEMENT` or `IFCLINEARPLACEMENT`). `detail` holds the entity name.
+    UnsupportedPlacement
+    /// An unsupported non-uniform transformation operator (`...NONUNIFORM`). `detail` holds the entity name.
+    UnsupportedOperator
+}
+
+/// Error returned when reading IFC placements, transformation operators, or mapped items.
+@derive(Eq, Show)
+pub struct IfcPlaceError {
+    pub kind: IfcPlaceErrorKind
+    /// STEP record number (`#id`) where the error occurred.
+    pub record_id: u64
+    /// Referenced STEP record number (`#id`) when a reference is missing, cyclic, or wrong, otherwise `.None`.
+    pub target_id: Option<u64>
+    /// Entity name or short explanation.
+    pub detail: str
+}
+
+/// Returns the identity 3D transform (no rotation, scale 1, zero translation).
+pub fn IfcTransform.identity() -> IfcTransform {
+    IfcTransform {
+        x_axis: IfcVec3 { x: 1.0, y: 0.0, z: 0.0 },
+        y_axis: IfcVec3 { x: 0.0, y: 1.0, z: 0.0 },
+        z_axis: IfcVec3 { x: 0.0, y: 0.0, z: 1.0 },
+        origin: IfcVec3 { x: 0.0, y: 0.0, z: 0.0 },
+    }
+}
+
+/// Applies `t` to a 3D point `p` (linear matrix plus translation), in the file's length unit.
+pub fn IfcTransform.apply_point(t: IfcTransform, p: IfcVec3) -> IfcVec3 {
+    IfcVec3 {
+        x: t.x_axis.x * p.x + t.y_axis.x * p.y + t.z_axis.x * p.z + t.origin.x,
+        y: t.x_axis.y * p.x + t.y_axis.y * p.y + t.z_axis.y * p.z + t.origin.y,
+        z: t.x_axis.z * p.x + t.y_axis.z * p.y + t.z_axis.z * p.z + t.origin.z,
+    }
+}
+
+/// Applies the 3x3 linear part of `t` to a 3D direction vector `d` (without translation).
+pub fn IfcTransform.apply_direction(t: IfcTransform, d: IfcVec3) -> IfcVec3 {
+    IfcVec3 {
+        x: t.x_axis.x * d.x + t.y_axis.x * d.y + t.z_axis.x * d.z,
+        y: t.x_axis.y * d.x + t.y_axis.y * d.y + t.z_axis.y * d.z,
+        z: t.x_axis.z * d.x + t.y_axis.z * d.y + t.z_axis.z * d.z,
+    }
+}
+
+/// Composes two transforms: first `first`, then `second` (`p -> second(first(p))`).
+///
+/// In matrix terms this is the product `second * first`.
+pub fn IfcTransform.then(first: IfcTransform, second: IfcTransform) -> IfcTransform {
+    IfcTransform {
+        x_axis: second.apply_direction(first.x_axis),
+        y_axis: second.apply_direction(first.y_axis),
+        z_axis: second.apply_direction(first.z_axis),
+        origin: second.apply_point(first.origin),
+    }
+}
+
+/// Returns the determinant of the 3x3 linear part of `t`.
+///
+/// Positive for right-handed transforms (rotations and positive uniform scales),
+/// negative for mirrored transforms that turn a shape inside out.
+pub fn IfcTransform.determinant(t: IfcTransform) -> f64 {
+    ifc_place_dot(t.x_axis, ifc_place_cross(t.y_axis, t.z_axis))
+}
+
+/// Returns `true` if `t` reverses orientation (`determinant() < 0.0`), turning a shape inside out.
+pub fn IfcTransform.is_mirrored(t: IfcTransform) -> bool {
+    t.determinant() < 0.0
+}
+
+/// Returns the row-major 4x4 homogeneous matrix matching IFC / IfcOpenShell convention:
+/// `[x_x, y_x, z_x, o_x,  x_y, y_y, z_y, o_y,  x_z, y_z, z_z, o_z,  0, 0, 0, 1]`.
+pub fn IfcTransform.to_matrix4(t: IfcTransform) -> [f64; 16] {
+    [
+        t.x_axis.x, t.y_axis.x, t.z_axis.x, t.origin.x,
+        t.x_axis.y, t.y_axis.y, t.z_axis.y, t.origin.y,
+        t.x_axis.z, t.y_axis.z, t.z_axis.z, t.origin.z,
+        0.0,        0.0,        0.0,        1.0,
+    ]
+}
+
+/// Creates an empty placement cache.
+pub fn IfcPlacementCache.new() -> IfcPlacementCache {
+    IfcPlacementCache { resolved: Map.new<u64, IfcTransform>() }
+}
+
+/// Number of placements currently cached.
+pub fn IfcPlacementCache.len(cache: IfcPlacementCache) -> u64 {
+    cache.resolved.len()
+}
+
+/// Returns the cached transform for `placement_id`, if already resolved.
+pub fn IfcPlacementCache.get(cache: IfcPlacementCache, placement_id: u64) -> Option<IfcTransform> {
+    cache.resolved.lookup(placement_id)
+}
+
+/// Resolves an `IFCLOCALPLACEMENT` (`placement_id`) into the coordinate system of the project's
+/// geometry context, reusing and populating `cache` for `placement_id` and every ancestor along
+/// `PlacementRelTo`.
+///
+/// All lengths stay in the file's own length unit. `WorldCoordinateSystem`, true north, and map
+/// conversions are NOT applied. Rejects `IFCGRIDPLACEMENT` and `IFCLINEARPLACEMENT` with
+/// `IfcPlaceErrorKind.UnsupportedPlacement`, and detects cycles in O(chain length) time.
+pub fn IfcPlacementCache.resolve(
+    mut cache: IfcPlacementCache,
+    file: StepFile,
+    placement_id: u64,
+) -> IfcTransform fails { IfcPlaceError } {
+    if cache.resolved.lookup(placement_id) is .Some(hit) {
+        return hit.clone()
+    }
+
+    let chain: Vec<IfcPlaceChainLink> = []
+    let visiting = Set.new<u64>()
+    let cur_id = placement_id
+    let prev_id: Option<u64> = .None
+    let base = IfcTransform.identity()
+
+    loop () {
+        if cache.resolved.lookup(cur_id) is .Some(hit) {
+            base = hit.clone()
+            break
+        }
+        if visiting.contains(cur_id) {
+            fail ifc_place_ref_err(.Cycle, prev_id ?? cur_id, cur_id, "PlacementRelTo cycle")
+        }
+        let _ = visiting.insert(cur_id)
+
+        let entity = file.find(cur_id) ?? {
+            fail ifc_place_ref_err(.MissingRef, prev_id ?? cur_id, cur_id, "PlacementRelTo")
+        }
+        if entity.records.len() != 1u64 {
+            fail ifc_place_ref_err(.WrongEntity, prev_id ?? cur_id, cur_id, "complex placement entity")
+        }
+        let rec = entity.records[0u64]
+        if rec.name == "IFCGRIDPLACEMENT" || rec.name == "IFCLINEARPLACEMENT" {
+            fail ifc_place_err(.UnsupportedPlacement, cur_id, rec.name)
+        }
+        if rec.name != "IFCLOCALPLACEMENT" {
+            fail ifc_place_ref_err(.WrongEntity, prev_id ?? cur_id, cur_id, rec.name)
+        }
+        if rec.values.len() < 2u64 {
+            fail ifc_place_err(.RecordTooShort, cur_id, "IFCLOCALPLACEMENT")
+        }
+
+        let rel_place_id = ifc_place_expect_ref(rec.values[1u64], cur_id, "RelativePlacement")?
+        let rel_t = ifc_place_read_axis_with_referrer(file, rel_place_id, .Some(cur_id))?
+        chain.push(IfcPlaceChainLink { id: cur_id, rel: move rel_t })
+
+        match rec.values[0u64] {
+            .Null => break,
+            .Ref(parent_id) => {
+                prev_id = .Some(cur_id)
+                cur_id = parent_id
+                continue()
+            }
+            _ => fail ifc_place_err(.UnexpectedValue, cur_id, "PlacementRelTo"),
+        }
+    }
+
+    let acc = move base
+    let i = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        acc = chain[i].rel.then(acc)
+        cache.resolved.insert(chain[i].id, acc.clone())
+    }
+    acc
+}
+
+/// Reads an `IFCAXIS2PLACEMENT3D` or `IFCAXIS2PLACEMENT2D` record (`id`) as an `IfcTransform`,
+/// in the file's own length unit.
+///
+/// Follows ISO 16739 `IfcBuildAxes` / `IfcFirstProjAxis` (3D) and `IfcBuild2Axes` (2D):
+/// - Directions need not be unit length and `RefDirection` need not be orthogonal to `Axis`.
+/// - When only one of `Axis` and `RefDirection` is given in 3D, `Axis` defaults to `(0,0,1)`
+///   and `RefDirection` starts from `(1,0,0)`, or `(0,1,0)` when normalized `Axis` is `(1,0,0)`.
+/// - Zero-length directions, collinear `Axis`/`RefDirection`, and `Axis = (-1,0,0)` with no
+///   `RefDirection` fail cleanly with `ZeroDirection` or `CollinearAxes`.
+pub fn read_ifc_axis_placement(file: StepFile, id: u64) -> IfcTransform fails { IfcPlaceError } {
+    ifc_place_read_axis_with_referrer(file, id, .None)?
+}
+
+/// Resolves a single `IFCLOCALPLACEMENT` (`id`) by following `PlacementRelTo` to the
+/// coordinate system of the project's geometry context.
+///
+/// All lengths stay in the file's own length unit. `WorldCoordinateSystem`, true north, and map
+/// conversions are NOT applied. For resolving many placements in one file without re-walking
+/// shared ancestors, use `IfcPlacementCache` or `read_ifc_placements`.
+pub fn read_ifc_local_placement(file: StepFile, id: u64) -> IfcTransform fails { IfcPlaceError } {
+    let cache = IfcPlacementCache.new()
+    cache.resolve(file, id)?
+}
+
+/// Resolves a slice of `IFCLOCALPLACEMENT` record numbers in one call using a shared
+/// `IfcPlacementCache`, returning transforms in the same order as `placement_ids`.
+///
+/// All lengths stay in the file's own length unit. `WorldCoordinateSystem`, true north, and map
+/// conversions are NOT applied.
+pub fn read_ifc_placements(file: StepFile, placement_ids: [u64]) -> Vec<IfcTransform> fails { IfcPlaceError } {
+    let cache = IfcPlacementCache.new()
+    let out = Vec.with_capacity<IfcTransform>(placement_ids.len())
+    for pid in placement_ids {
+        out.push(cache.resolve(file, pid)?)
+    }
+    out
+}
+
+/// Reads an `IFCCARTESIANTRANSFORMATIONOPERATOR2D` or `IFCCARTESIANTRANSFORMATIONOPERATOR3D`
+/// record (`id`) as an `IfcTransform`, in the file's own length unit.
+///
+/// Follows ISO 16739 `IfcBaseAxis`. The resulting transform may be mirrored (`is_mirrored()`)
+/// when `Axis2` opposes the right-handed Y axis, and applies uniform positive `Scale` (default `1.0`)
+/// to X/Y (2D) or X/Y/Z (3D). Non-uniform operators (`...NONUNIFORM`) fail with
+/// `IfcPlaceErrorKind.UnsupportedOperator`.
+pub fn read_ifc_operator(file: StepFile, id: u64) -> IfcTransform fails { IfcPlaceError } {
+    ifc_place_read_operator_with_referrer(file, id, .None)?
+}
+
+/// Reads an `IFCMAPPEDITEM` (`id`) and returns the transform putting its shared shape into place
+/// (first `MappingSource.MappingOrigin`, then `MappingTarget`) together with `MappedRepresentation`.
+///
+/// The returned transform may be mirrored (`transform.is_mirrored()`). All lengths stay in the
+/// file's own length unit; `WorldCoordinateSystem`, true north, and map conversions are NOT applied.
+pub fn read_ifc_mapped_item(file: StepFile, id: u64) -> IfcMappedTransform fails { IfcPlaceError } {
+    let entity = file.find(id) ?? {
+        fail ifc_place_ref_err(.MissingRef, id, id, "IFCMAPPEDITEM")
+    }
+    if entity.records.len() != 1u64 || entity.records[0u64].name != "IFCMAPPEDITEM" {
+        fail ifc_place_ref_err(.WrongEntity, id, id, ifc_place_entity_label(entity))
+    }
+    let rec = entity.records[0u64]
+    if rec.values.len() < 2u64 {
+        fail ifc_place_err(.RecordTooShort, id, "IFCMAPPEDITEM")
+    }
+
+    let source_id = ifc_place_expect_ref(rec.values[0u64], id, "MappingSource")?
+    let target_id = ifc_place_expect_ref(rec.values[1u64], id, "MappingTarget")?
+
+    let source_entity = file.find(source_id) ?? {
+        fail ifc_place_ref_err(.MissingRef, id, source_id, "MappingSource")
+    }
+    if source_entity.records.len() != 1u64 || source_entity.records[0u64].name != "IFCREPRESENTATIONMAP" {
+        fail ifc_place_ref_err(.WrongEntity, id, source_id, ifc_place_entity_label(source_entity))
+    }
+    let source_rec = source_entity.records[0u64]
+    if source_rec.values.len() < 2u64 {
+        fail ifc_place_err(.RecordTooShort, source_id, "IFCREPRESENTATIONMAP")
+    }
+
+    let origin_id = ifc_place_expect_ref(source_rec.values[0u64], source_id, "MappingOrigin")?
+    let rep_id = ifc_place_expect_ref(source_rec.values[1u64], source_id, "MappedRepresentation")?
+    let rep_entity = file.find(rep_id) ?? {
+        fail ifc_place_ref_err(.MissingRef, source_id, rep_id, "MappedRepresentation")
+    }
+    if rep_entity.records.len() != 1u64 {
+        fail ifc_place_ref_err(.WrongEntity, source_id, rep_id, "complex representation entity")
+    }
+
+    let origin_t = ifc_place_read_axis_with_referrer(file, origin_id, .Some(source_id))?
+    let target_t = ifc_place_read_operator_with_referrer(file, target_id, .Some(id))?
+
+    IfcMappedTransform {
+        transform: origin_t.then(target_t),
+        mapped_representation_id: rep_id,
+    }
+}
+
+// --- Private helpers (prefixed with `ifc_place_` so parallel plasma jobs cannot clash) ---
+
+const IFC_PLACE_COLLINEAR_EPS: f64 = 1.0e-12
+
+priv struct IfcPlaceChainLink {
+    id: u64
+    rel: IfcTransform
+}
+
+priv fn ifc_place_err(kind: IfcPlaceErrorKind, record_id: u64, detail: str) -> IfcPlaceError {
+    IfcPlaceError { kind, record_id, target_id: .None, detail: detail.clone() }
+}
+
+priv fn ifc_place_ref_err(kind: IfcPlaceErrorKind, record_id: u64, target_id: u64, detail: str) -> IfcPlaceError {
+    IfcPlaceError { kind, record_id, target_id: .Some(target_id), detail: detail.clone() }
+}
+
+priv fn ifc_place_entity_label(entity: StepEntity) -> str {
+    if entity.records.len() == 1u64 { entity.records[0u64].name.clone() } else { "complex entity" }
+}
+
+priv fn ifc_place_dot(a: IfcVec3, b: IfcVec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn ifc_place_cross(a: IfcVec3, b: IfcVec3) -> IfcVec3 {
+    IfcVec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+priv fn ifc_place_scale_vec(v: IfcVec3, s: f64) -> IfcVec3 {
+    IfcVec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+priv fn ifc_place_sub_vec(a: IfcVec3, b: IfcVec3) -> IfcVec3 {
+    IfcVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn ifc_place_norm3(v: IfcVec3, record_id: u64) -> IfcVec3 fails { IfcPlaceError } {
+    let sq = ifc_place_dot(v, v)
+    let len = sq.sqrt()
+    if !len.is_finite() || len == 0.0 {
+        fail ifc_place_err(.ZeroDirection, record_id, "direction has zero length")
+    }
+    IfcVec3 { x: v.x / len, y: v.y / len, z: v.z / len }
+}
+
+priv fn ifc_place_norm2(v: IfcVec3, record_id: u64) -> IfcVec3 fails { IfcPlaceError } {
+    let sq = v.x * v.x + v.y * v.y
+    let len = sq.sqrt()
+    if !len.is_finite() || len == 0.0 {
+        fail ifc_place_err(.ZeroDirection, record_id, "2D direction has zero length")
+    }
+    IfcVec3 { x: v.x / len, y: v.y / len, z: 0.0 }
+}
+
+// ISO 16739 `IfcFirstProjAxis(zaxis, arg)`:
+// `z` is already unit length. When `arg` is omitted, starts from (1,0,0), or (0,1,0) when
+// `z` is exactly (1,0,0). When `z` is (-1,0,0) with no `arg`, projection is zero -> error.
+priv fn ifc_place_first_proj_axis(
+    z: IfcVec3,
+    arg: Option<IfcVec3>,
+    record_id: u64,
+    arg_record_id: u64,
+) -> IfcVec3 fails { IfcPlaceError } {
+    let v = match arg {
+        .Some(raw) => ifc_place_norm3(raw, arg_record_id)?,
+        .None => {
+            if z.x == 1.0 && z.y == 0.0 && z.z == 0.0 {
+                IfcVec3 { x: 0.0, y: 1.0, z: 0.0 }
+            } else {
+                IfcVec3 { x: 1.0, y: 0.0, z: 0.0 }
+            }
+        }
+    }
+
+    let proj = ifc_place_sub_vec(v, ifc_place_scale_vec(z, ifc_place_dot(v, z)))
+    let len = ifc_place_dot(proj, proj).sqrt()
+    if !len.is_finite() || len <= IFC_PLACE_COLLINEAR_EPS {
+        fail ifc_place_err(.CollinearAxes, record_id, "Axis and RefDirection are collinear")
+    }
+    IfcVec3 { x: proj.x / len, y: proj.y / len, z: proj.z / len }
+}
+
+priv fn ifc_place_read_axis_with_referrer(
+    file: StepFile,
+    id: u64,
+    referrer: Option<u64>,
+) -> IfcTransform fails { IfcPlaceError } {
+    let entity = file.find(id) ?? {
+        fail ifc_place_ref_err(.MissingRef, referrer ?? id, id, "axis placement")
+    }
+    if entity.records.len() != 1u64 {
+        fail ifc_place_ref_err(.WrongEntity, referrer ?? id, id, "complex placement entity")
+    }
+    let rec = entity.records[0u64]
+
+    if rec.name == "IFCAXIS2PLACEMENT3D" {
+        if rec.values.len() < 3u64 {
+            fail ifc_place_err(.RecordTooShort, id, "IFCAXIS2PLACEMENT3D")
+        }
+        let loc_id = ifc_place_expect_ref(rec.values[0u64], id, "Location")?
+        let origin = ifc_place_read_point(file, loc_id, id)?
+
+        let axis_opt = ifc_place_read_opt_direction(file, rec.values[1u64], id, "Axis")?
+        let ref_opt = ifc_place_read_opt_direction(file, rec.values[2u64], id, "RefDirection")?
+
+        if axis_opt is .None && ref_opt is .None {
+            return IfcTransform {
+                x_axis: IfcVec3 { x: 1.0, y: 0.0, z: 0.0 },
+                y_axis: IfcVec3 { x: 0.0, y: 1.0, z: 0.0 },
+                z_axis: IfcVec3 { x: 0.0, y: 0.0, z: 1.0 },
+                origin,
+            }
+        }
+
+        let z = match axis_opt {
+            .Some(d) => ifc_place_norm3(d.vec, d.id)?,
+            .None => IfcVec3 { x: 0.0, y: 0.0, z: 1.0 },
+        }
+        let x = match ref_opt {
+            .Some(d) => ifc_place_first_proj_axis(z, .Some(d.vec), id, d.id)?,
+            .None => ifc_place_first_proj_axis(z, .None, id, id)?,
+        }
+        let y = ifc_place_norm3(ifc_place_cross(z, x), id)?
+        return IfcTransform { x_axis: x, y_axis: y, z_axis: z, origin }
+    }
+
+    if rec.name == "IFCAXIS2PLACEMENT2D" {
+        if rec.values.len() < 2u64 {
+            fail ifc_place_err(.RecordTooShort, id, "IFCAXIS2PLACEMENT2D")
+        }
+        let loc_id = ifc_place_expect_ref(rec.values[0u64], id, "Location")?
+        let raw_origin = ifc_place_read_point(file, loc_id, id)?
+        let origin = IfcVec3 { x: raw_origin.x, y: raw_origin.y, z: 0.0 }
+        let ref_opt = ifc_place_read_opt_direction(file, rec.values[1u64], id, "RefDirection")?
+        let x = match ref_opt {
+            .Some(d) => ifc_place_norm2(d.vec, d.id)?,
+            .None => IfcVec3 { x: 1.0, y: 0.0, z: 0.0 },
+        }
+        let y = IfcVec3 { x: -x.y, y: x.x, z: 0.0 }
+        let z = IfcVec3 { x: 0.0, y: 0.0, z: 1.0 }
+        return IfcTransform { x_axis: x, y_axis: y, z_axis: z, origin }
+    }
+
+    fail ifc_place_ref_err(.WrongEntity, referrer ?? id, id, rec.name)
+}
+
+priv fn ifc_place_read_operator_with_referrer(
+    file: StepFile,
+    id: u64,
+    referrer: Option<u64>,
+) -> IfcTransform fails { IfcPlaceError } {
+    let entity = file.find(id) ?? {
+        fail ifc_place_ref_err(.MissingRef, referrer ?? id, id, "transformation operator")
+    }
+    if entity.records.len() != 1u64 {
+        fail ifc_place_ref_err(.WrongEntity, referrer ?? id, id, "complex operator entity")
+    }
+    let rec = entity.records[0u64]
+
+    if rec.name == "IFCCARTESIANTRANSFORMATIONOPERATOR2DNONUNIFORM"
+        || rec.name == "IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM"
+    {
+        fail ifc_place_err(.UnsupportedOperator, id, rec.name)
+    }
+
+    if rec.name == "IFCCARTESIANTRANSFORMATIONOPERATOR2D" {
+        if rec.values.len() < 4u64 {
+            fail ifc_place_err(.RecordTooShort, id, "IFCCARTESIANTRANSFORMATIONOPERATOR2D")
+        }
+        let a1_opt = ifc_place_read_opt_direction(file, rec.values[0u64], id, "Axis1")?
+        let a2_opt = ifc_place_read_opt_direction(file, rec.values[1u64], id, "Axis2")?
+        let loc_id = ifc_place_expect_ref(rec.values[2u64], id, "LocalOrigin")?
+        let raw_origin = ifc_place_read_point(file, loc_id, id)?
+        let origin = IfcVec3 { x: raw_origin.x, y: raw_origin.y, z: 0.0 }
+        let scale = ifc_place_read_opt_scale(rec.values[3u64], id)?
+
+        // ISO 16739 `IfcBaseAxis(2, Axis1, Axis2, $)`.
+        let u1 = IfcVec3 { x: 1.0, y: 0.0, z: 0.0 }
+        let u2 = IfcVec3 { x: 0.0, y: 1.0, z: 0.0 }
+        match a1_opt {
+            .Some(d1) => {
+                u1 = ifc_place_norm2(d1.vec, d1.id)?
+                u2 = IfcVec3 { x: -u1.y, y: u1.x, z: 0.0 }
+                if a2_opt is .Some(d2) {
+                    let v2 = ifc_place_norm2(d2.vec, d2.id)?
+                    let factor = v2.x * u2.x + v2.y * u2.y
+                    let abs_factor = if factor < 0.0 { -factor } else { factor }
+                    if abs_factor <= IFC_PLACE_COLLINEAR_EPS {
+                        fail ifc_place_err(.CollinearAxes, id, "Axis1 and Axis2 are collinear")
+                    }
+                    if factor < 0.0 {
+                        u2 = IfcVec3 { x: -u2.x, y: -u2.y, z: 0.0 }
+                    }
+                }
+            }
+            .None => {
+                if a2_opt is .Some(d2) {
+                    u2 = ifc_place_norm2(d2.vec, d2.id)?
+                    // Right-handed X axis orthogonal to Y: (u2.y, -u2.x, 0).
+                    u1 = IfcVec3 { x: u2.y, y: -u2.x, z: 0.0 }
+                }
+            }
+        }
+
+        return IfcTransform {
+            x_axis: ifc_place_scale_vec(u1, scale),
+            y_axis: ifc_place_scale_vec(u2, scale),
+            z_axis: IfcVec3 { x: 0.0, y: 0.0, z: 1.0 },
+            origin,
+        }
+    }
+
+    if rec.name == "IFCCARTESIANTRANSFORMATIONOPERATOR3D" {
+        if rec.values.len() < 5u64 {
+            fail ifc_place_err(.RecordTooShort, id, "IFCCARTESIANTRANSFORMATIONOPERATOR3D")
+        }
+        let a1_opt = ifc_place_read_opt_direction(file, rec.values[0u64], id, "Axis1")?
+        let a2_opt = ifc_place_read_opt_direction(file, rec.values[1u64], id, "Axis2")?
+        let loc_id = ifc_place_expect_ref(rec.values[2u64], id, "LocalOrigin")?
+        let origin = ifc_place_read_point(file, loc_id, id)?
+        let scale = ifc_place_read_opt_scale(rec.values[3u64], id)?
+        let a3_opt = ifc_place_read_opt_direction(file, rec.values[4u64], id, "Axis3")?
+
+        let z = match a3_opt {
+            .Some(d3) => ifc_place_norm3(d3.vec, d3.id)?,
+            .None => IfcVec3 { x: 0.0, y: 0.0, z: 1.0 },
+        }
+        let x = match a1_opt {
+            .Some(d1) => ifc_place_first_proj_axis(z, .Some(d1.vec), id, d1.id)?,
+            .None => ifc_place_first_proj_axis(z, .None, id, id)?,
+        }
+        let y_rh = ifc_place_norm3(ifc_place_cross(z, x), id)?
+        let y = match a2_opt {
+            .Some(d2) => {
+                let v2 = ifc_place_norm3(d2.vec, d2.id)?
+                let proj = ifc_place_dot(v2, y_rh)
+                let abs_proj = if proj < 0.0 { -proj } else { proj }
+                if abs_proj <= IFC_PLACE_COLLINEAR_EPS {
+                    fail ifc_place_err(.CollinearAxes, id, "Axis2 lies in the plane of Axis1 and Axis3")
+                }
+                if proj < 0.0 { ifc_place_scale_vec(y_rh, -1.0) } else { y_rh }
+            }
+            .None => {
+                // Default Axis2 is (0, 1, 0): flip only when right-handed Y opposes +Y. After a quarter
+                // turn the two are square to each other, and a rounding error must not mirror the shape.
+                if y_rh.y < -IFC_PLACE_COLLINEAR_EPS { ifc_place_scale_vec(y_rh, -1.0) } else { y_rh }
+            }
+        }
+
+        return IfcTransform {
+            x_axis: ifc_place_scale_vec(x, scale),
+            y_axis: ifc_place_scale_vec(y, scale),
+            z_axis: ifc_place_scale_vec(z, scale),
+            origin,
+        }
+    }
+
+    fail ifc_place_ref_err(.WrongEntity, referrer ?? id, id, rec.name)
+}
+
+@derive(Copy)
+priv struct IfcPlaceDir {
+    id: u64
+    vec: IfcVec3
+}
+
+priv fn ifc_place_read_opt_direction(
+    file: StepFile,
+    value: StepValue,
+    referrer_id: u64,
+    attr: str,
+) -> Option<IfcPlaceDir> fails { IfcPlaceError } {
+    match value {
+        .Null => .None,
+        .Ref(dir_id) => {
+            let v = ifc_place_read_direction(file, dir_id, referrer_id)?
+            .Some(IfcPlaceDir { id: dir_id, vec: v })
+        }
+        _ => fail ifc_place_err(.UnexpectedValue, referrer_id, attr),
+    }
+}
+
+priv fn ifc_place_read_point(file: StepFile, id: u64, referrer_id: u64) -> IfcVec3 fails { IfcPlaceError } {
+    let entity = file.find(id) ?? {
+        fail ifc_place_ref_err(.MissingRef, referrer_id, id, "IFCCARTESIANPOINT")
+    }
+    if entity.records.len() != 1u64 || entity.records[0u64].name != "IFCCARTESIANPOINT" {
+        fail ifc_place_ref_err(.WrongEntity, referrer_id, id, ifc_place_entity_label(entity))
+    }
+    let rec = entity.records[0u64]
+    if rec.values.len() < 1u64 {
+        fail ifc_place_err(.RecordTooShort, id, "IFCCARTESIANPOINT")
+    }
+    ifc_place_read_vec(rec.values[0u64], id, "Coordinates")?
+}
+
+priv fn ifc_place_read_direction(file: StepFile, id: u64, referrer_id: u64) -> IfcVec3 fails { IfcPlaceError } {
+    let entity = file.find(id) ?? {
+        fail ifc_place_ref_err(.MissingRef, referrer_id, id, "IFCDIRECTION")
+    }
+    if entity.records.len() != 1u64 || entity.records[0u64].name != "IFCDIRECTION" {
+        fail ifc_place_ref_err(.WrongEntity, referrer_id, id, ifc_place_entity_label(entity))
+    }
+    let rec = entity.records[0u64]
+    if rec.values.len() < 1u64 {
+        fail ifc_place_err(.RecordTooShort, id, "IFCDIRECTION")
+    }
+    ifc_place_read_vec(rec.values[0u64], id, "DirectionRatios")?
+}
+
+priv fn ifc_place_read_vec(value: StepValue, record_id: u64, attr: str) -> IfcVec3 fails { IfcPlaceError } {
+    match value {
+        .List(items) => {
+            if items.len() != 2u64 && items.len() != 3u64 {
+                fail ifc_place_err(.UnexpectedValue, record_id, attr)
+            }
+            let x = ifc_place_expect_number(items[0u64], record_id, attr)?
+            let y = ifc_place_expect_number(items[1u64], record_id, attr)?
+            let z = if items.len() == 3u64 {
+                ifc_place_expect_number(items[2u64], record_id, attr)?
+            } else {
+                0.0
+            }
+            IfcVec3 { x, y, z }
+        }
+        _ => fail ifc_place_err(.UnexpectedValue, record_id, attr),
+    }
+}
+
+priv fn ifc_place_read_opt_scale(value: StepValue, record_id: u64) -> f64 fails { IfcPlaceError } {
+    match value {
+        .Null => 1.0,
+        .Real(v) => {
+            if !v.is_finite() || v <= 0.0 {
+                fail ifc_place_err(.InvalidScale, record_id, "Scale must be positive and finite")
+            }
+            v
+        }
+        .Integer(i) => {
+            let v = i.to_f64()
+            if v <= 0.0 {
+                fail ifc_place_err(.InvalidScale, record_id, "Scale must be positive")
+            }
+            v
+        }
+        _ => fail ifc_place_err(.UnexpectedValue, record_id, "Scale"),
+    }
+}
+
+priv fn ifc_place_expect_ref(value: StepValue, record_id: u64, attr: str) -> u64 fails { IfcPlaceError } {
+    match value {
+        .Ref(id) => id,
+        _ => fail ifc_place_err(.UnexpectedValue, record_id, attr),
+    }
+}
+
+priv fn ifc_place_expect_number(value: StepValue, record_id: u64, attr: str) -> f64 fails { IfcPlaceError } {
+    match value {
+        .Real(v) => {
+            if !v.is_finite() {
+                fail ifc_place_err(.UnexpectedValue, record_id, attr)
+            }
+            v
+        }
+        .Integer(i) => i.to_f64(),
+        _ => fail ifc_place_err(.UnexpectedValue, record_id, attr),
+    }
+}
