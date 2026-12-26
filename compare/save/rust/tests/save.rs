@@ -85,21 +85,20 @@ fn leaves_other_peoples_files_alone() {
 fn finishes_or_takes_back_what_was_cut_short() {
     let place = Place::new("open");
     let work = place.0.join(".save-0");
-    let start = |list: &[u8]| {
+    let start = |list: &str| {
         fs::create_dir(&work).unwrap();
         fs::write(work.join("mark"), "atrium save 1\n").unwrap();
         fs::write(work.join("0"), "new").unwrap();
-        fs::write(work.join("list"), list).unwrap();
+        fs::write(work.join(list), "+a\n-b\n").unwrap();
         fs::write(place.0.join("a"), "old").unwrap();
         fs::write(place.0.join("b"), "old").unwrap();
         assert!(open_set(&place.0).unwrap());
         assert!(!open_set(&place.0).unwrap());
     };
-    start(b"+a\n-b\n=0000000000000000\n");
+    // It was cut short before the list was safe.
+    start("draft");
     assert!(place.holds(&[("a", "old"), ("b", "old")]));
-    start(b"");
-    assert!(place.holds(&[("a", "old"), ("b", "old")]));
-    start(b"+a\n-b\n=078bad9493ba6f68\n");
+    start("list");
     assert!(place.holds(&[("a", "new")]));
 }
 

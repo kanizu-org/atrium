@@ -396,14 +396,24 @@ class Judge:
             world = World(start)
             self.cut(when, world, failed, home, during, lambda _: [new_set], outcome, (name, where), skip=before_error)
             if not outcome.fine:
-                self.after_error(where, world, during, name)
+                self.after_error("an error in save replace", where, world, during, name)
+            if call.name in ("fsync", "fdatasync") and not onwards:
+                self.kill_at_error(where, World(start), failed, home, during, name)
             shutil.rmtree(home)
 
-    def after_error(self, where, world, during, seed):
+    def kill_at_error(self, where, world, trace, home, during, seed):
+        """The program is killed right after a sync failed, before it can do anything about it. What
+        can be seen then may be lost for good, and nothing tells `save open` so."""
+        for call in world.replay(trace, home, self.home):
+            if call.injected:
+                self.after_error("killed when a sync failed in save replace", where, world, during, seed)
+                return
+
+    def after_error(self, what, where, world, during, seed):
         tree = world.tree()
         home = self.place(tree)
         outcome, trace = self.trace(["open", str(home / "set")])
-        when = "an error in save replace, then save open"
+        when = f"{what}, then save open"
         if not outcome.fine:
             self.fault(f"{when}: it fails", len(where), {"when": where, "said": str(outcome), "folder": brief(tree.get("set", {}))})
         else:

@@ -15,17 +15,17 @@ Both use the same design, with one folder for the work, `.save-0`, inside the fo
 2. **Put right** what an earlier run left (see below).
 3. **Make the work folder** under a name that nobody uses, with a file `mark` in it. The contents of `mark` tell it from someone else's folder of that name. Sync `mark`, the work folder and the folder.
 4. **Write the new files** into the work folder as `0`, `1` and so on. Sync each, then the work folder.
-5. **Write `list`:** the names to put in place, the names to remove, and a checksum. Sync it and the work folder. From here on, the new set counts.
+5. **Write the list:** the names to put in place and the names to remove. Write and sync it as `draft`, then rename it to `list` and sync the work folder. From here on, the new set counts.
 6. **Move** the files into place, remove the others, and sync the folder.
 7. **Clean up** in this order, with a sync after each step: `list`, everything else, then `mark` and the work folder.
 
-**Putting right** starts with syncing, because a killed run may have left things that can be seen but aren't on disk. If the list is there and its checksum fits, do steps 6 and 7 again. A file that isn't in the work folder any more was already moved. Otherwise do only step 7.
+**Putting right** starts with syncing, because a killed run may have left things that can be seen but aren't on disk. If `list` is there, do steps 6 and 7 again. A file that isn't in the work folder any more was already moved. Otherwise do only step 7.
 
 Why each piece is there:
 
 | Without it | What goes wrong |
 |---|---|
-| The checksum in `list` | The name of `list` can be on disk before its contents. Half a list moves half the files |
+| The name `draft` until the sync went well | The name of `list` could be on disk before its contents. And when the sync fails and the program is killed right then, the list can still be read, but the disk may never get it. A checksum doesn't help there, and neither does another sync |
 | The sync of the work folder before `list` is written | `list` can be on disk while the name of a new file isn't. Then that file counts as already moved |
 | Removing `list` first | It would speak of files that are already gone |
 | `mark` | A folder that someone else called `.save-0` would be deleted, or its own would stay for ever |
@@ -51,7 +51,7 @@ Each state goes into a fresh folder, `save open` puts it right, and the result h
 
 - **`save open` is cut off too,** on a sample of states, and once more in what that leaves.
 - **The program is killed** after each change it makes, or a sample of them, with the power still on. `save open` or another `save replace` runs, and then the power goes.
-- **Calls fail,** one after the other: a full disk for every call that needs space, and an I/O error for every call that changes or syncs something, in both functions.
+- **Calls fail,** one after the other: a full disk for every call that needs space, and an I/O error for every call that changes or syncs something, in both functions. After each failed sync in `replace_set` the program is also killed on the spot, `save open` runs, and then the power goes.
 - **Two at once:** a second run while the first is stopped halfway, and one that began before the first ended and takes the lock after it.
 - **22 ordinary cases:** names, removal, other people's files, a second set after a first, 2,000 files, disk and memory use.
 
@@ -64,7 +64,7 @@ Six fresh agents in each language, same model and same words. Tokens are beyond 
 | | Blood | Rust |
 |---|---:|---:|
 | Tries in which the judge found a fault | 0 of 6 | 0 of 6 |
-| States of the disk tried, for each try | 11,973 to 15,359 | 12,014 to 18,440 |
+| States of the disk tried, for each try | 12,343 to 15,893 | 12,350 to 18,947 |
 | Ordinary cases passed, for each try | 22 of 22 | 22 of 22 |
 | Tokens, average | 216,415 | 109,879 |
 | Tokens, for each try | 174,692 to 256,680 | 98,003 to 123,604 |
@@ -75,6 +75,8 @@ Six fresh agents in each language, same model and same words. Tokens are beyond 
 
 All 12 agents tested what a crash leaves behind. In Blood they could use the made-up disk of its standard library. In Rust each one built its own first, and still used half the tokens. So Blood's ready-made disk didn't make up for having to look up the language.
 
+**One test was added after the tries.** A review of this page's pull request found a mistake in the finished versions that the judge had missed: the program is killed right after a sync failed, before it can clean up. All 12 tries were judged again with that test, and they all pass. So the agents had done better here than the versions they were compared with, which are mended now.
+
 The plan at the end of this page asked for a second round only if the languages differed, and they didn't.
 
 ## The finished versions
@@ -83,10 +85,10 @@ Measured on 2026-12-26 with Blood 0.0.23 and Rust 1.100.1 on a shared 4-core clo
 
 | | Blood | Plain Rust | `flat.rs` |
 |---|---:|---:|---:|
-| States of the disk tried | 15,647 | 14,668 | about 12,500 |
+| States of the disk tried | 15,967 | 16,041 | about 12,500 |
 | Bad ones | 0 | 0 | 0 |
 | Ordinary cases passed | 22 of 22 | 22 of 22 | 22 of 22 |
-| Time to judge | 65 s | 65 s | 51 s |
+| Time to judge | about 70 s | about 70 s | about 60 s |
 
 The sets have 1, 5 and 40 files, among others. The counts differ because the two programs make slightly different calls, so another sample is drawn. With three threads the count changes a little from run to run.
 
@@ -97,12 +99,12 @@ The sets have 1, 5 and 40 files, among others. The counts differ because the two
 | The new files aren't synced | 6,757 | 6,658 |
 | The names of the new files aren't synced before the list is written | 451 | 457 |
 | The folder isn't synced after the work folder was made in it | 61 | 64 |
-| The list isn't synced | 487 | 497 |
-| Files are moved before the name of the list is synced | 441 | 451 |
+| The list isn't synced | 6,837 | 6,609 |
+| Files are moved before the name of the list is synced | 5,427 | 5,428 |
 | The list is removed before the moves are synced | 160 | 148 |
 | The folder isn't synced after the work folder was removed | 383 | 383 |
 | The parent isn't synced after the folder was made in it | 5 | 4 |
-| A half-written list counts as whole | 110 | 113 |
+| The list has its name before it is synced | 593 | 994 |
 | Putting right can't be repeated | 420 | 414 |
 | Old files are removed first | 545 | 554 |
 | Someone else's folder is taken for its own by its name | 1,872 | 1,767 |

@@ -54,8 +54,10 @@ const WORK: &str = ".save-";
 /// The first file in the work folder. Its contents tell it from someone else's folder.
 const MARK: &str = "mark";
 const MARK_TEXT: &[u8] = b"atrium save 1\n";
-/// The names to put in place and to remove. Once it is safely on disk, the new set counts.
+/// The names to put in place and to remove. Once its name is safely on disk, the new set counts.
 const LIST: &str = "list";
+/// The list before it is safely on disk.
+const DRAFT: &str = "draft";
 
 /// Puts `files` into `folder` and takes the files named in `remove` out of it, all or nothing.
 pub fn replace_set(folder: &Path, files: &[NewFile<'_>], remove: &[&str]) -> Result<(), SaveError> {
@@ -163,7 +165,10 @@ fn stage(folder: &Path, work: &Path, files: &[NewFile<'_>], gone: &[&str]) -> io
     }
     // The list may only be there when all files it speaks of are.
     sync_folder(work)?;
-    write_synced(&work.join(LIST), list_text(files, gone).as_bytes())?;
+    // It only gets its name after its sync went well. When a sync fails and the program is killed,
+    // the contents can still be read, but may be gone after a power cut, and another sync can't tell.
+    write_synced(&work.join(DRAFT), list_text(files, gone).as_bytes())?;
+    fs::rename(work.join(DRAFT), work.join(LIST))?;
     sync_folder(work)
 }
 
@@ -211,7 +216,6 @@ fn recover(folder: &Path) -> io::Result<bool> {
         sync_folder(folder)?;
         match read_list(work)? {
             Some((put, gone)) => {
-                File::open(work.join(LIST))?.sync_all()?;
                 sync_folder(work)?;
                 let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
                 finish(folder, work, put.iter().map(String::as_str), &gone)?;
@@ -251,7 +255,7 @@ fn is_ours(work: &Path) -> io::Result<bool> {
     Ok(text == MARK_TEXT || (torn && !others))
 }
 
-/// `+name` for each file to put in place, `-name` for each to remove, then a checksum.
+/// `+name` for each file to put in place and `-name` for each to remove, one to a line.
 fn list_text(files: &[NewFile<'_>], gone: &[&str]) -> String {
     let mut text = String::new();
     for file in files {
@@ -264,26 +268,18 @@ fn list_text(files: &[NewFile<'_>], gone: &[&str]) -> String {
         text.push_str(name);
         text.push('\n');
     }
-    let sum = checksum(text.as_bytes());
-    text.push_str(&format!("={sum:016x}\n"));
     text
 }
 
-/// The names to put in place and to remove, if there is a list and it is whole.
+/// The names to put in place and to remove, if there is a list.
 fn read_list(work: &Path) -> io::Result<Option<(Vec<String>, Vec<String>)>> {
-    let bytes = match fs::read(work.join(LIST)) {
-        Ok(bytes) => bytes,
+    let text = match fs::read_to_string(work.join(LIST)) {
+        Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let Some(split) = bytes.len().checked_sub(18) else { return Ok(None) };
-    let (body, end) = bytes.split_at(split);
-    if end != format!("={:016x}\n", checksum(body)).as_bytes() {
-        return Ok(None);
-    }
-    let Ok(body) = std::str::from_utf8(body) else { return Ok(None) };
     let (mut put, mut gone) = (Vec::new(), Vec::new());
-    for line in body.lines() {
+    for line in text.lines() {
         if let Some(name) = line.strip_prefix('+') {
             put.push(name.to_string());
         } else if let Some(name) = line.strip_prefix('-') {
@@ -291,11 +287,6 @@ fn read_list(work: &Path) -> io::Result<Option<(Vec<String>, Vec<String>)>> {
         }
     }
     Ok(Some((put, gone)))
-}
-
-/// FNV-1a. It only has to notice a list that a power cut left incomplete.
-fn checksum(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |sum, &b| (sum ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {

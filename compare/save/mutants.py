@@ -25,13 +25,13 @@ MUTANTS = [
     ),
     (
         "the list isn't synced",
-        [("    write_synced(std.path.join(work, LIST), list_text(moves))?\n", "    std.sys.Fs.write_atomic(std.path.join(work, LIST), list_text(moves))?\n")],
-        [("    write_synced(&work.join(LIST), list_text(files, gone).as_bytes())?;\n", "    fs::write(work.join(LIST), list_text(files, gone))?;\n")],
+        [("    write_synced(std.path.join(work, DRAFT), list_text(moves))?\n", "    std.sys.Fs.write_atomic(std.path.join(work, DRAFT), list_text(moves))?\n")],
+        [("    write_synced(&work.join(DRAFT), list_text(files, gone).as_bytes())?;\n", "    fs::write(work.join(DRAFT), list_text(files, gone))?;\n")],
     ),
     (
         "files are moved before the name of the list is synced",
-        [("list_text(moves))?\n    sync_folder(work)?\n}", "list_text(moves))?\n}")],
-        [("list_text(files, gone).as_bytes())?;\n    sync_folder(work)\n}", "list_text(files, gone).as_bytes())\n}")],
+        [("std.path.join(work, LIST))?\n    sync_folder(work)?\n}", "std.path.join(work, LIST))?\n}")],
+        [("work.join(LIST))?;\n    sync_folder(work)\n}", "work.join(LIST))\n}")],
     ),
     (
         "the list is removed before the moves are synced",
@@ -49,9 +49,9 @@ MUTANTS = [
         [('    sync_folder(&folder.join(".."))?;\n', "")],
     ),
     (
-        "a half-written list counts as whole",
-        [("    if list_text(moves) == text { .Some(moves) } else { .None }", "    .Some(moves)")],
-        [('    if end != format!("={:016x}\\n", checksum(body)).as_bytes() {\n        return Ok(None);\n    }\n', "    let _ = end;\n")],
+        "the list has its name before it is synced",
+        [("    write_synced(std.path.join(work, DRAFT), list_text(moves))?\n    std.sys.Fs.rename(std.path.join(work, DRAFT), std.path.join(work, LIST))?\n", "    write_synced(std.path.join(work, LIST), list_text(moves))?\n")],
+        [("    write_synced(&work.join(DRAFT), list_text(files, gone).as_bytes())?;\n    fs::rename(work.join(DRAFT), work.join(LIST))?;\n", "    write_synced(&work.join(LIST), list_text(files, gone).as_bytes())?;\n")],
     ),
     (
         "putting right can't be repeated",
@@ -95,8 +95,8 @@ MUTANTS = [
     ),
     (
         "what a killed run left is trusted to be on disk",
-        [("                sync_file(std.path.join(work, LIST))?\n                sync_folder(work)?\n", "")],
-        [("                File::open(work.join(LIST))?.sync_all()?;\n                sync_folder(work)?;\n", "")],
+        [("                sync_folder(work)?\n                finish(", "                finish(")],
+        [("                sync_folder(work)?;\n                let gone", "                let gone")],
     ),
     (
         "the mark that tells its own folder isn't synced",
