@@ -59,6 +59,18 @@ pub fn union_areas(
     area_ends: [u64],
     grid_size: f64,
 ) -> JoinedAreas fails { UnionError } {
+    let global_segs = Vec.with_capacity<UnionSeg>(points.len())
+    union_append_areas(points, ring_ends, area_ends, grid_size, mut global_segs)?
+    union_finish(move global_segs, grid_size, UnionRule.Join)
+}
+
+priv fn union_append_areas(
+    points: [Point2],
+    ring_ends: [u64],
+    area_ends: [u64],
+    grid_size: f64,
+    mut global_segs: Vec<UnionSeg>,
+) fails { UnionError } {
     if !grid_size.is_finite() || grid_size <= 0.0 {
         fail UnionError.InvalidGridSize
     }
@@ -66,7 +78,7 @@ pub fn union_areas(
         if ring_ends.len() != 0u64 || points.len() != 0u64 {
             fail UnionError.InvalidRings
         }
-        return JoinedAreas { points: [], ring_ends: [], area_ends: [] }
+        return
     }
     if !union_ends_fit(ring_ends, 3u64, points.len()) || !union_ends_fit(area_ends, 1u64, ring_ends.len()) {
         fail UnionError.InvalidRings
@@ -89,7 +101,6 @@ pub fn union_areas(
 
     // Stage 1: Resolve each individual area's own odd-even parity into oriented segments
     // (delta = +1 when interior is to the left of lo -> hi, -1 when interior is to the right).
-    let global_segs = Vec.with_capacity<UnionSeg>(points.len())
     let r_idx = 0u64
     let p_start = 0u64
     for area_end in area_ends {
@@ -114,13 +125,15 @@ pub fn union_areas(
             union_resolve_single_area_oddeven(move area_raw, mut global_segs)
         }
     }
+}
 
+priv fn union_finish(move global_segs: Vec<UnionSeg>, grid_size: f64, rule: UnionRule) -> JoinedAreas {
     if global_segs.len() == 0u64 {
         return JoinedAreas { points: [], ring_ends: [], area_ends: [] }
     }
 
     // Stage 2: Fast cancellation of identical opposite edges + Iterated Snap Rounding + union sweep.
-    let boundary = union_resolve_union_winding(move global_segs)
+    let boundary = union_resolve_winding(move global_segs, rule)
     if boundary.len() == 0u64 {
         return JoinedAreas { points: [], ring_ends: [], area_ends: [] }
     }
@@ -141,12 +154,36 @@ priv struct UnionPt {
     y: i64
 }
 
+// Keep signed counts separate even when opposite edges coincide across sets.
+@derive(Copy, Eq)
+priv struct UnionWinding {
+    a: i64
+    b: i64
+}
+
+@derive(Copy, Eq)
+priv enum UnionRule {
+    OddEven
+    Join
+    Difference
+    Intersection
+}
+
+priv fn union_inside(w: UnionWinding, rule: UnionRule) -> bool {
+    match rule {
+        UnionRule.OddEven => w.a > 0i64,
+        UnionRule.Join => w.a > 0i64,
+        UnionRule.Difference => w.a > 0i64 && w.b <= 0i64,
+        UnionRule.Intersection => w.a > 0i64 && w.b > 0i64,
+    }
+}
+
 /// Canonical segment (`a < b` lexicographically) carrying a signed winding delta.
 @derive(Copy, Eq)
 priv struct UnionSeg {
     a: UnionPt
     b: UnionPt
-    delta: i64
+    delta: UnionWinding
 }
 
 /// Directed boundary edge from `from` to `to` with interior on its left.
@@ -373,10 +410,14 @@ priv fn union_pt_lt(a: UnionPt, b: UnionPt) -> bool {
 
 @inline
 priv fn union_make_seg(p: UnionPt, q: UnionPt, sign: i64) -> UnionSeg {
+    union_weighted_seg(p, q, UnionWinding { a: sign, b: 0i64 })
+}
+
+priv fn union_weighted_seg(p: UnionPt, q: UnionPt, sign: UnionWinding) -> UnionSeg {
     if union_pt_lt(p, q) {
         UnionSeg { a: p, b: q, delta: sign }
     } else {
-        UnionSeg { a: q, b: p, delta: -sign }
+        UnionSeg { a: q, b: p, delta: UnionWinding { a: -sign.a, b: -sign.b } }
     }
 }
 
@@ -634,7 +675,7 @@ priv struct UnionTreapNode {
     left: u32
     right: u32
     /// Cached winding (or parity 0/1) immediately above this segment in the planar sweep.
-    above_w: i64
+    above_w: UnionWinding
 }
 
 priv struct UnionTreap {
@@ -714,7 +755,7 @@ priv fn UnionTreap.insert(mut tr: UnionTreap, segs: [UnionSeg], seg_id: u32, x2:
         prio,
         left: UNION_NIL,
         right: UNION_NIL,
-        above_w: 0i64,
+        above_w: UnionWinding { a: 0i64, b: 0i64 },
     })
     let l = UNION_NIL
     let r = UNION_NIL
@@ -927,19 +968,20 @@ priv fn union_merge_identical_segs(move segs: Vec<UnionSeg>, odd_even: bool) -> 
     while i < segs.len() {
         let a = segs[i].a
         let b = segs[i].b
-        let sum = 0i64
+        let sum = UnionWinding { a: 0i64, b: 0i64 }
         let cnt = 0u64
         while i < segs.len() && segs[i].a == a && segs[i].b == b {
-            sum += segs[i].delta
+            sum.a += segs[i].delta.a
+            sum.b += segs[i].delta.b
             cnt += 1u64
             i += 1u64
         }
         if odd_even {
             if (cnt % 2u64) == 1u64 {
-                out.push(UnionSeg { a, b, delta: 1i64 })
+                out.push(UnionSeg { a, b, delta: UnionWinding { a: 1i64, b: 0i64 } })
             }
         } else {
-            if sum != 0i64 {
+            if sum.a != 0i64 || sum.b != 0i64 {
                 out.push(UnionSeg { a, b, delta: sum })
             }
         }
@@ -1084,12 +1126,12 @@ priv fn union_snap_round_arrangement(move init_segs: Vec<UnionSeg>, odd_even: bo
             let prev = s.a
             for mp in mid_pts {
                 if prev != mp {
-                    next_segs.push(union_make_seg(prev, mp, s.delta))
+                    next_segs.push(union_weighted_seg(prev, mp, s.delta))
                     prev = mp
                 }
             }
             if prev != s.b {
-                next_segs.push(union_make_seg(prev, s.b, s.delta))
+                next_segs.push(union_weighted_seg(prev, s.b, s.delta))
             }
         }
 
@@ -1149,11 +1191,12 @@ priv fn union_sort_planar_events(mut events: Vec<UnionSweepEv>, segs: [UnionSeg]
     })
 }
 
-/// Sweeps non-vertical segments of a clean planar arrangement to label boundary edges
-/// (either odd-even parity or positive union winding).
+/// Sweep the planar arrangement. In the rotated pass only horizontal segments
+/// (originally vertical) contribute edges, but all segments affect winding.
 priv fn union_sweep_nonvertical(
     segs: [UnionSeg],
-    odd_even: bool,
+    rule: UnionRule,
+    rotated: bool,
     mut out: Vec<UnionDirEdge>,
 ) {
     let n = segs.len()
@@ -1176,16 +1219,19 @@ priv fn union_sweep_nonvertical(
         if ev.kind == 1u8 {
             let node_idx = tr.insert(segs, ev.id, ev.x2)
             let pred = tr.predecessor(segs, ev.id, ev.x2)
-            let below_w = if pred != UNION_NIL { tr.nodes[pred.to_u64()].above_w } else { 0i64 }
+            let below_w = if pred != UNION_NIL { tr.nodes[pred.to_u64()].above_w } else { UnionWinding { a: 0i64, b: 0i64 } }
             let s = segs[ev.id.to_u64()]
-            let above_w = if odd_even {
-                if below_w == 0i64 { 1i64 } else { 0i64 }
+            let above_w = if rule == UnionRule.OddEven {
+                UnionWinding { a: 1i64 - below_w.a, b: 0i64 }
             } else {
-                below_w + s.delta
+                UnionWinding { a: below_w.a + s.delta.a, b: below_w.b + s.delta.b }
             }
             tr.nodes[node_idx.to_u64()].above_w = above_w
-            let below_in = below_w > 0i64
-            let above_in = above_w > 0i64
+            if rotated && s.a.y != s.b.y {
+                continue
+            }
+            let below_in = union_inside(below_w, rule)
+            let above_in = union_inside(above_w, rule)
             if !below_in && above_in {
                 out.push(UnionDirEdge { from: s.a, to: s.b })
             } else if below_in && !above_in {
@@ -1202,7 +1248,7 @@ priv fn union_sweep_nonvertical(
 /// running the identical sweep, and rotating surviving vertical edges back.
 priv fn union_sweep_vertical_via_rotation(
     segs: [UnionSeg],
-    odd_even: bool,
+    rule: UnionRule,
     mut out: Vec<UnionDirEdge>,
 ) {
     let has_vert = for s in segs {
@@ -1218,56 +1264,19 @@ priv fn union_sweep_vertical_via_rotation(
 
     let n = segs.len()
     let rot_segs = Vec.with_capacity<UnionSeg>(n)
-    let is_orig_vert = Vec.with_capacity<bool>(n)
     for s in segs {
         let ra = UnionPt { x: -s.a.y, y: s.a.x }
         let rb = UnionPt { x: -s.b.y, y: s.b.x }
-        rot_segs.push(union_make_seg(ra, rb, s.delta))
-        is_orig_vert.push(s.a.x == s.b.x)
+        rot_segs.push(union_weighted_seg(ra, rb, s.delta))
     }
 
-    let events = Vec.with_capacity<UnionSweepEv>(n * 2u64)
-    for i in 0u64..n {
-        let s = rot_segs[i]
-        if s.a.x < s.b.x {
-            let sid = i.to_u32()
-            events.push(UnionSweepEv { x2: 2i64 * s.a.x, kind: 1u8, y_key: s.a.y, id: sid })
-            events.push(UnionSweepEv { x2: 2i64 * s.b.x, kind: 0u8, y_key: s.b.y, id: sid })
-        }
-    }
-    union_sort_planar_events(mut events, rot_segs.view_of())
-
-    let tr = UnionTreap.new(n)
-    for ev in events {
-        if ev.kind == 1u8 {
-            let node_idx = tr.insert(rot_segs.view_of(), ev.id, ev.x2)
-            let pred = tr.predecessor(rot_segs.view_of(), ev.id, ev.x2)
-            let below_w = if pred != UNION_NIL { tr.nodes[pred.to_u64()].above_w } else { 0i64 }
-            let s = rot_segs[ev.id.to_u64()]
-            let above_w = if odd_even {
-                if below_w == 0i64 { 1i64 } else { 0i64 }
-            } else {
-                below_w + s.delta
-            }
-            tr.nodes[node_idx.to_u64()].above_w = above_w
-            if is_orig_vert[ev.id.to_u64()] {
-                let below_in = below_w > 0i64
-                let above_in = above_w > 0i64
-                if !below_in && above_in {
-                    // Rotate back 90° CW: `(rx, ry) -> (ry, -rx)`.
-                    out.push(UnionDirEdge {
-                        from: UnionPt { x: s.a.y, y: -s.a.x },
-                        to: UnionPt { x: s.b.y, y: -s.b.x },
-                    })
-                } else if below_in && !above_in {
-                    out.push(UnionDirEdge {
-                        from: UnionPt { x: s.b.y, y: -s.b.x },
-                        to: UnionPt { x: s.a.y, y: -s.a.x },
-                    })
-                }
-            }
-        } else {
-            tr.remove(rot_segs.view_of(), ev.id, ev.x2 - 1i64)
+    let start = out.len()
+    union_sweep_nonvertical(rot_segs.view_of(), rule, true, mut out)
+    for i in start..out.len() {
+        let e = out[i]
+        out[i] = UnionDirEdge {
+            from: UnionPt { x: e.from.y, y: -e.from.x },
+            to: UnionPt { x: e.to.y, y: -e.to.x },
         }
     }
 }
@@ -1281,21 +1290,21 @@ priv fn union_resolve_single_area_oddeven(move raw: Vec<UnionSeg>, mut out_segs:
         return
     }
     let edges: Vec<UnionDirEdge> = []
-    union_sweep_nonvertical(clean.view_of(), true, mut edges)
-    union_sweep_vertical_via_rotation(clean.view_of(), true, mut edges)
+    union_sweep_nonvertical(clean.view_of(), UnionRule.OddEven, false, mut edges)
+    union_sweep_vertical_via_rotation(clean.view_of(), UnionRule.OddEven, mut edges)
     for e in edges {
         out_segs.push(union_make_seg(e.from, e.to, 1i64))
     }
 }
 
-priv fn union_resolve_union_winding(move raw: Vec<UnionSeg>) -> Vec<UnionDirEdge> {
+priv fn union_resolve_winding(move raw: Vec<UnionSeg>, rule: UnionRule) -> Vec<UnionDirEdge> {
     let clean = union_snap_round_arrangement(move raw, false)
     if clean.len() == 0u64 {
         return []
     }
     let edges: Vec<UnionDirEdge> = []
-    union_sweep_nonvertical(clean.view_of(), false, mut edges)
-    union_sweep_vertical_via_rotation(clean.view_of(), false, mut edges)
+    union_sweep_nonvertical(clean.view_of(), rule, false, mut edges)
+    union_sweep_vertical_via_rotation(clean.view_of(), rule, mut edges)
     edges
 }
 
