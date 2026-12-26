@@ -427,6 +427,9 @@ priv fn cli_other_grid_text(crs_label: str, map_pos: plasma.IfcMapPosition) -> s
     text
 }
 
+// How far beyond an opening to look for the rooms of its door. Rooms mostly end at the wall's face.
+const CLI_DOOR_REACH_M: f64 = 0.05
+
 const CLI_NEVER_PLACED: str = "Its map conversion has eastings and northings of 0, so the building was probably never placed on that grid."
 
 /// Whether the map conversion puts the file's origin on the grid's own zero. Programs write that
@@ -622,9 +625,10 @@ priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { C
         .None => .None,
     }
     let pos_source = cli_resolve_position(args, crs, map_pos)?
+    let door_reach_m: Option<f64> = if args.doors { .Some(CLI_DOOR_REACH_M) } else { .None }
 
     let result = try {
-        atrium.ifc_to_geojson(step, args.sagitta_m, args.grid_m, pos_source, args.decimals, args.properties, args.doors)?
+        atrium.ifc_to_geojson(step, args.sagitta_m, args.grid_m, pos_source, args.decimals, args.properties, door_reach_m)?
     } catch {
         e => fail CliError.Export(e)
     }

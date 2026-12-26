@@ -86,7 +86,7 @@ priv fn DoorTestFile.rooms(mut file: DoorTestFile) -> [u64; 4] {
 }
 
 priv fn door_test_read(file: plasma.StepFile) -> Vec<Door> fails { RoomsError } {
-    read_doors(file, read_building_rooms(file, 0.01, 0.001)?, 0.01)?
+    read_doors(file, read_building_rooms(file, 0.01, 0.001)?, 0.01, 0.05)?
 }
 
 priv fn door_test_near(a: f64, b: f64) -> bool {
@@ -212,6 +212,104 @@ test "doors without an opening use their own shape, or say why they have no plac
     assert doors[3u64].position == DoorPosition.Missing { reason: "record_too_short" } && doors[3u64].width_m is .None
 }
 
+test "doors in a wall thicker than they are wide stand right if the file gives their width" {
+    // The wall runs up the page, with one room on each side.
+    for thick in [0.8f64, 1.0, 1.5] {
+        let file = door_test_file(DOOR_TEST_MILLI, 0.001)
+        let west = file.shape(0.0, 0.0, 4.0, 3.0, 0.0, 2.8, 30.0)
+        let east = file.shape(4.0 + thick, 0.0, 4.0, 3.0, 0.0, 2.8, 30.0)
+        file.room("West", 10u64, west)
+        file.room("East", 10u64, east)
+        let opening = file.shape(4.0, 1.0, thick, 0.95, 0.0, 2.1, 30.0)
+        file.door("given", opening, "2000.,900.")
+        file.door("not given", opening, "$,$")
+        // As wide as neither side, so it says nothing.
+        file.door("odd", opening, "2000.,300.")
+        let doors = door_test_read(file.step("IFC4")?)?
+        let c = 3.0f64.sqrt() / 2.0
+        let x = 4.0 + thick / 2.0
+        assert door_test_stands(doors[0u64], x * c - 1.475 / 2.0, x / 2.0 + 1.475 * c, 0.5, -c)
+        assert doors[0u64].position is DoorPosition.Known(p) && door_test_near(p.length_m, 0.95) && door_test_near(p.thickness_m, thick)
+        assert doors[0u64].rooms == ["West", "East"]
+        for i in [1u64, 2u64] {
+            assert doors[i].rooms.len() == (if thick < 0.95 { 2u64 } else { 0u64 })
+        }
+    }
+}
+
+test "doors find rooms that are drawn flat, on their own floor" {
+    let file = door_test_file(DOOR_TEST_METRE, 1.0)
+    // Halls next to each other on the ground, one above the left one, and a stage in it.
+    let flat: [(str, f64, f64, u64); 4] = [("Left", 0.0, 0.0, 10u64), ("Right", 10.2, 0.0, 10u64), ("Above", 0.0, 7.0, 11u64), ("Stage", 0.0, 1.0, 10u64)]
+    for (name, x, z, floor) in flat {
+        let corners = file.add("IFCPOLYLINE((#${file.next + 5u64},#${file.next + 6u64},#${file.next + 7u64},#${file.next + 8u64},#${file.next + 5u64}))")
+        let set = file.add("IFCGEOMETRICCURVESET((#${corners}))")
+        let print = file.add("IFCSHAPEREPRESENTATION(#5,'FootPrint','GeometricCurveSet',(#${set}))")
+        let shape = file.add("IFCPRODUCTDEFINITIONSHAPE($,$,(#${print}))")
+        file.add("IFCDIRECTION((1.,0.,0.))")
+        let far = x + (if name == "Stage" { 2.0 } else { 10.0 })
+        let around: [(f64, f64); 4] = [(x, 0.0), (far, 0.0), (far, 9.0), (x, 9.0)]
+        for (px, py) in around {
+            file.add("IFCCARTESIANPOINT((${px},${py},${z}))")
+        }
+        file.room(name, floor, shape)
+    }
+    // Six metres high, between the halls.
+    let gate = file.shape(10.0, 1.0, 0.2, 5.0, 0.0, 6.0, 0.0)
+    let d1 = file.door("gate", gate, "$,$")
+    // Out of the hall above, where nothing lies on the other side.
+    let above = file.shape(10.0, 1.0, 0.2, 1.0, 7.0, 2.1, 0.0)
+    let d2 = file.door("above", above, "$,$")
+    // From the stage, which stands in the left hall.
+    let stage = file.shape(0.0, -0.2, 1.0, 0.2, 1.0, 2.1, 0.0)
+    let d3 = file.door("stage", stage, "$,$")
+    file.tie(10u64, "#${d1},#${d3}")
+    file.tie(11u64, "#${d2}")
+    let doors = door_test_read(file.step("IFC4")?)?
+    assert doors[0u64].rooms == ["Left", "Right"]
+    assert doors[1u64].rooms == ["Above"]
+    assert doors[2u64].rooms == ["Stage"]
+}
+
+test "doors in a round opening with many corners stand in its middle" {
+    let ring: Vec<RoomPoint2D> = []
+    for i in 0u64..20000u64 {
+        let turn = std.f64.TAU * i.to_f64() / 20000.0
+        ring.push(RoomPoint2D { x_m: 5.0 + 2.0 * turn.cos(), y_m: 7.0 + turn.sin() })
+    }
+    let shape = RoomShape.Outline(RoomOutline {
+        source: OutlineSource.Body,
+        polygons: [RoomPolygon2D { outer: ring, holes: [] }],
+        lowest_height_m: 0.0,
+        highest_height_m: .Some(2.0),
+    })
+    let place = door_place(shape, .Opening, .None)
+    assert place is DoorPosition.Known(p) && door_test_near(p.length_m, 4.0) && door_test_near(p.thickness_m, 2.0)
+    assert place is DoorPosition.Known(p) && door_test_near(p.middle.x_m, 5.0) && door_test_near(p.middle.y_m, 7.0)
+}
+
+test "doors stop at a reach that is no distance" {
+    let file = door_test_file(DOOR_TEST_METRE, 1.0).step("IFC4")?
+    let rooms = read_building_rooms(file, 0.01, 0.001)?
+    for reach in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] {
+        assert (try read_doors(file, rooms, 0.01, reach)) is .Err(RoomsError.InvalidOptions { .. })
+    }
+}
+
+test "doors far off the map cost their place and not the file" {
+    let file = door_test_file(DOOR_TEST_METRE, 1.0)
+    file.rooms()
+    let far = file.shape(1.0e9, 1.0, 0.2, 1.0, 0.0, 2.1, 0.0)
+    let id = file.door("far", far, "$,$")
+    let place = PositionSource.Caller {
+        transform: transfuse.Similarity2D { tx: 500000.0, ty: 0.0, rotation_rad: 0.0, scale: 1.0 },
+        projection: transfuse.UtmZone.from_wgs84_epsg(32631u32)?.projection(),
+    }
+    let result = ifc_to_geojson(file.step("IFC4")?, 0.01, 0.001, place, 6u8, .Nothing, .Some(0.05))?
+    assert result.missing_doors == [MissingDoorReport { id, global_id: "far", name: .Some("far"), reason: "coordinates_out_of_range" }]
+    assert result.geojson.contains("\"id\":\"far\",\"geometry\":null,")
+}
+
 test "doors come behind the rooms of their floor in GeoJSON, as points" {
     let file = door_test_file(DOOR_TEST_METRE, 1.0)
     file.rooms()
@@ -225,9 +323,9 @@ test "doors come behind the rooms of their floor in GeoJSON, as points" {
         transform: transfuse.Similarity2D { tx: 499995.9, ty: 0.0, rotation_rad: 0.0, scale: 1.0 },
         projection: grid,
     }
-    let plain = ifc_to_geojson(step, 0.01, 0.001, place.clone(), 6u8, .Nothing, false)?
+    let plain = ifc_to_geojson(step, 0.01, 0.001, place.clone(), 6u8, .Nothing, .None)?
     assert !plain.geojson.contains("door") && plain.door_count == 0u64
-    let result = ifc_to_geojson(step, 0.01, 0.001, place, 6u8, .Nothing, true)?
+    let result = ifc_to_geojson(step, 0.01, 0.001, place, 6u8, .Nothing, .Some(0.05))?
     assert result.door_count == 2u64 && result.doors_from_shapes == 1u64 && result.doors_from_boundaries == 0u64
     assert result.missing_doors == [MissingDoorReport { id: bare, global_id: "bare", name: .None, reason: "no_representation" }]
     // The door's middle comes to lie on the central meridian of zone 31, 1.5 m north of the equator.
