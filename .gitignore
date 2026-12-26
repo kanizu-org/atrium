@@ -11,3 +11,9 @@
 *.o
 *.obj
 .DS_Store
+
+# Building models belong to other people. Tests use made-up ones, written in the test itself.
+*.ifc
+*.ifczip
+*.ifcZIP
+*.rvt

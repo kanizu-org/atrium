@@ -24,3 +24,5 @@ If the general form would cost a lot more work or speed than the narrow one, sto
 ## Pick up a job
 
 Jobs that are ready for an agent are in [`.agents/jobs/`](.agents/jobs/README.md). When Daniel names a job id such as `A-2`, read that folder's `README.md` and the job's file before you do anything else, and claim the job the way the README says.
+
+In Codex cloud, follow [In Codex cloud](.agents/jobs/README.md#in-codex-cloud) in that README, and take only jobs that say `status: codex`.
