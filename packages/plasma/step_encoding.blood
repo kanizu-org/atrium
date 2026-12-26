@@ -1,0 +1,429 @@
+namespace plasma
+
+// Texts of a STEP file that were written in the wrong encoding.
+//
+// The standard has `\X\E9` and `\S\i` for the character E9 of Latin-1, `é`. Some programs write each
+// byte of another encoding that way: `階` in Shift-JIS is the bytes 8A and 4B, and the file then
+// says `\X\8AK`. Others write such bytes as they are, without an escape. `read_step` can only give
+// what the file says. The functions here find out whether a whole file was written that way, and
+// put it right.
+//
+// Most texts in Latin-1 make sense in Shift-JIS too: `Väri` could be `V舐i`. So a single text shows
+// nothing. What shows it are the codes 80 to 9F. They are no letters in Latin-1, and Japanese in
+// Shift-JIS is full of them.
+
+/// What `check_step_encoding` found.
+@derive(Eq, Copy, Show)
+pub struct StepEncodingCheck {
+    /// Which of the candidates the file was written in, or `.None` if it's right as it is or if
+    /// it isn't clear.
+    pub found: Option<u64>
+    /// Texts with a code from 80 to 9F, which is no letter in Latin-1. If `found` is `.None` and
+    /// this isn't 0, these texts are garbled, and only a person can say what they were.
+    pub garbled_texts: u64
+}
+
+/// What `recode_step_texts` made of a file.
+@derive(Eq, Show)
+pub struct StepRecoding {
+    /// The file with its texts in UTF-8. Everything else is as it was.
+    pub bytes: Vec<u8>
+    /// How many texts changed.
+    pub recoded_texts: u64
+    /// How many texts have bytes that could be recoded but were left as they are.
+    pub kept_texts: u64
+}
+
+/// Looks for the encoding that the texts of a STEP file were written in, against the standard.
+///
+/// It takes a candidate only if the whole file speaks for it: every text with a doubtful byte can
+/// be read in it, at least one can't be anything else, and most of the garbled ones look like that
+/// script and not like a letter with an accent inside a word. If two code pages pass, neither is
+/// taken. UTF-8 goes first, because hardly any other text happens to be good UTF-8.
+///
+/// Doubtful bytes are those from 80 on in `\X\` and `\S\` escapes, and those without an escape in a
+/// text that isn't UTF-8. The header isn't looked at: programs often write it another way.
+pub fn check_step_encoding(bytes: [u8], candidates: [TextEncoding]) -> StepEncodingCheck {
+    let tallies = Vec.filled<EncodingTally>(candidates.len(), EncodingTally { misfits: 0u64, sure: 0u64, likely: 0u64 })
+    let garbled_texts = 0u64
+    let units: Vec<u32> = []
+    let at = data_start(bytes)
+    while next_text(bytes, mut at) {
+        if !read_units(bytes, mut at, mut units) {
+            continue
+        }
+        let garbled = units.any({ u => u >= 0x80u32 && u < 0xA0u32 })
+        if garbled {
+            garbled_texts += 1u64
+        }
+        for i in 0u64..candidates.len() {
+            let look = look_at(candidates[i], units)
+            if !look.fits {
+                tallies[i].misfits += 1u64
+            } else if garbled || candidates[i] is .Utf8 {
+                if look.sure {
+                    tallies[i].sure += 1u64
+                }
+                if look.likely {
+                    tallies[i].likely += 1u64
+                }
+            }
+        }
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..candidates.len() {
+        let tally = tallies[i]
+        if tally.misfits > 0u64 || tally.sure == 0u64 {
+            continue
+        }
+        if candidates[i] is .Utf8 {
+            return StepEncodingCheck { found: .Some(i), garbled_texts }
+        }
+        if tally.likely * 2u64 >= garbled_texts {
+            if found is .Some(_) {
+                return StepEncodingCheck { found: .None, garbled_texts }
+            }
+            found = .Some(i)
+        }
+    }
+    StepEncodingCheck { found, garbled_texts }
+}
+
+/// Reads the texts of a STEP file in `encoding` and writes them in UTF-8, which `read_step` takes.
+///
+/// A text stays as it is if it has no doubtful byte, or if it can't be read in `encoding`. With
+/// `keep_latin` it also stays if it makes sense as Latin-1 and has only single letters to recode,
+/// such as `m²` or `Straße`. Use that when `check_step_encoding` picked the encoding, and not when
+/// a person did. The header stays as it is.
+pub fn recode_step_texts(bytes: [u8], encoding: TextEncoding, keep_latin: bool) -> StepRecoding {
+    let out = Vec.with_capacity<u8>(bytes.len())
+    let recoded_texts = 0u64
+    let kept_texts = 0u64
+    let units: Vec<u32> = []
+    // Everything before `copied` is in `out`.
+    let copied = 0u64
+    let at = data_start(bytes)
+    while next_text(bytes, mut at) {
+        let from = at
+        if !read_units(bytes, mut at, mut units) {
+            continue
+        }
+        let look = look_at(encoding, units)
+        if !look.fits || (keep_latin && !look.sure && look.latin) {
+            kept_texts += 1u64
+            continue
+        }
+        repair_push(mut out, bytes[copied..from])
+        push_recoded(encoding, units, mut out)
+        copied = at
+        recoded_texts += 1u64
+    }
+    repair_push(mut out, bytes[copied..bytes.len()])
+    StepRecoding { bytes: out, recoded_texts, kept_texts }
+}
+
+@derive(Copy)
+priv struct EncodingTally {
+    misfits: u64
+    sure: u64
+    likely: u64
+}
+
+// How a text looks in an encoding.
+@derive(Copy)
+priv struct EncodingLook {
+    // Every byte is part of a character.
+    fits: bool
+    // It can't well be anything else.
+    sure: bool
+    // It looks like a text in that script.
+    likely: bool
+    // It makes sense as Latin-1, and it has no two recoded characters next to each other.
+    latin: bool
+}
+
+// A text is a list of units. Below 256 a unit is a byte that may be part of a character in another
+// encoding. From 256 on it is a character that is certain, plus 256.
+const UNIT_CHAR: u32 = 0x100u32
+// A `\` that starts no escape. Code pages have second bytes that look like it.
+const UNIT_LONE_BACKSLASH: u32 = 0x200000u32
+
+priv fn look_at(encoding: TextEncoding, units: [u32]) -> EncodingLook {
+    let garbled = false
+    // Characters from 80 on that follow each other.
+    let run = 0u64
+    let longest = 0u64
+    // The first character of the run that starts with a byte that Latin-1 has no letter for, or 0.
+    let marked = 0u32
+    // The run has another one that isn't the same: `————` from Windows is one kanji twice.
+    let varied = false
+    // One of them has a second byte that is no ASCII letter. The `égéné` of `régénération` from DOS
+    // is three wide letters in Shift-JIS, but it has only such letters as second bytes.
+    let beyond_letters = false
+    let mixed_run = false
+    let by_letter = false
+    // A form that Latin-1 text doesn't have: `Ã` or `Â` with a sign after it, or three bytes.
+    let plain_utf8 = false
+    let at = 0u64
+    while at < units.len() {
+        let unit = units[at]
+        if unit > 255u32 {
+            run = 0u64
+            marked = 0u32
+            varied = false
+            beyond_letters = false
+            at += 1u64
+            continue
+        }
+        let c = decode_at(encoding, units, at) ?? {
+            return EncodingLook { fits: false, sure: false, likely: false, latin: false }
+        }
+        if unit < 128u32 {
+            if run > 0u64 && is_ascii_letter(unit) {
+                by_letter = true
+            }
+            run = 0u64
+            marked = 0u32
+            varied = false
+            beyond_letters = false
+        } else {
+            if run == 0u64 && at > 0u64 && is_ascii_letter(units[at - 1u64]) {
+                by_letter = true
+            }
+            run += 1u64
+            longest = std.num.max(longest, run)
+            if unit < 0xA0u32 {
+                garbled = true
+                if marked == 0u32 {
+                    marked = c.code
+                }
+                varied = varied || c.code != marked
+                beyond_letters = beyond_letters || !is_ascii_letter(units[at + c.size - 1u64])
+                mixed_run = mixed_run || (varied && beyond_letters)
+            }
+            if unit == 0xC2u32 || unit == 0xC3u32 || c.size > 2u64 {
+                plain_utf8 = true
+            }
+            for i in 1u64..c.size {
+                if units[at + i] >= 0x80u32 && units[at + i] < 0xA0u32 {
+                    garbled = true
+                }
+            }
+        }
+        at += c.size
+    }
+    let latin = !garbled && longest < 2u64
+    if encoding is .Utf8 {
+        let sure = garbled || plain_utf8
+        return EncodingLook { fits: true, sure, likely: sure, latin }
+    }
+    // `élévation` in an old code page of DOS or the Mac fits Shift-JIS too, letter by letter.
+    let likely = garbled && (!by_letter || longest > 2u64)
+    EncodingLook { fits: true, sure: likely && mixed_run, likely, latin }
+}
+
+priv fn is_ascii_letter(unit: u32) -> bool {
+    (unit >= 65u32 && unit <= 90u32) || (unit >= 97u32 && unit <= 122u32)
+}
+
+// Where the header ends.
+priv fn data_start(bytes: [u8]) -> u64 {
+    let units: Vec<u32> = []
+    let at = 0u64
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b == 'E' && at + 6u64 <= bytes.len() && bytes[at..at + 6u64] == b"ENDSEC" {
+            break
+        }
+        if skip_comment(bytes, mut at) {
+            continue
+        }
+        at += 1u64
+        if b == '\'' {
+            read_units(bytes, mut at, mut units)
+        }
+    }
+    at
+}
+
+// Moves past the `'` that starts the next text. Answers `false` if there is none.
+priv fn next_text(bytes: [u8], mut at: u64) -> bool {
+    while at < bytes.len() {
+        // A `'` in a comment starts no text.
+        if skip_comment(bytes, mut at) {
+            continue
+        }
+        at += 1u64
+        if bytes[at - 1u64] == '\'' {
+            return true
+        }
+    }
+    false
+}
+
+// Moves past a comment that starts at `at`. Answers `false` if there is none.
+priv fn skip_comment(bytes: [u8], mut at: u64) -> bool {
+    if bytes[at] != '/' || at + 1u64 >= bytes.len() || bytes[at + 1u64] != '*' {
+        return false
+    }
+    at = std.num.min(std.bytes.find(bytes, at + 2u64, bytes.len(), b"*/") + 2u64, bytes.len())
+    true
+}
+
+// Reads a text from after its opening `'` past its closing one. Answers whether it has a doubtful
+// byte. If not, `units` is of no use.
+priv fn read_units(bytes: [u8], mut at: u64, mut units: Vec<u32>) -> bool {
+    let from = at
+    while at < bytes.len() && bytes[at] != '\'' && bytes[at] != '\\' && bytes[at] < 128u8 {
+        at += 1u64
+    }
+    if at + 1u64 < bytes.len() && bytes[at] == '\'' && bytes[at + 1u64] != '\'' {
+        // Nearly all texts end here.
+        at += 1u64
+        return false
+    }
+    at = from
+    if read_units_as(bytes, mut at, mut units, false) is .Some(doubtful) {
+        return doubtful
+    }
+    at = from
+    read_units_as(bytes, mut at, mut units, true) ?? false
+}
+
+// Bytes from 80 on without an escape are UTF-8 characters, or with `raw_doubtful` doubtful bytes.
+// Answers `.None` if they had to be UTF-8 and aren't.
+priv fn read_units_as(bytes: [u8], mut at: u64, mut units: Vec<u32>, raw_doubtful: bool) -> Option<bool> {
+    units.clear()
+    let doubtful = false
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b == '\'' {
+            at += 1u64
+            if at >= bytes.len() || bytes[at] != '\'' {
+                break
+            }
+            units.push(b.to_u32())
+            at += 1u64
+        } else if b == '\\' {
+            doubtful = read_unit_escape(bytes, mut at, mut units) || doubtful
+        } else if b == '\r' || b == '\n' {
+            // A text may go on in the next line.
+            at += 1u64
+        } else if b < 128u8 {
+            units.push(b.to_u32())
+            at += 1u64
+        } else if raw_doubtful {
+            units.push(b.to_u32())
+            at += 1u64
+            doubtful = true
+        } else {
+            let size = std.bytes.utf8_step(bytes, at) ?? { return .None }
+            // The first byte of n has n ones, a zero and the character's first bits.
+            let code = b.to_u32() & (0xFFu32 >> (size.to_u32() + 1u32))
+            for i in 1u64..size {
+                code = code * 64u32 + (bytes[at + i].to_u32() - 128u32)
+            }
+            units.push(code + UNIT_CHAR)
+            at += size
+        }
+    }
+    .Some(doubtful)
+}
+
+// Reads one of the forms that start with `\`. Answers whether it is a doubtful byte.
+priv fn read_unit_escape(bytes: [u8], mut at: u64, mut units: Vec<u32>) -> bool {
+    let form = repair_byte(bytes, at + 1u64)
+    let kind = repair_byte(bytes, at + 2u64)
+    if form == '\\' {
+        units.push(0x5Cu32)
+        at += 2u64
+        return false
+    }
+    if form == 'S' && kind == '\\' {
+        let letter = repair_byte(bytes, at + 3u64)
+        if letter >= ' ' && letter <= '~' {
+            units.push(letter.to_u32() + 128u32)
+            at += 4u64
+            return true
+        }
+    }
+    if form == 'P' && kind == 'A' && repair_byte(bytes, at + 3u64) == '\\' {
+        at += 4u64
+        return false
+    }
+    if form == 'X' && kind == '\\' && repair_hex(bytes, at + 3u64, 2u64) is .Some(code) {
+        units.push(code)
+        at += 5u64
+        return code >= 128u32
+    }
+    if form == 'X' && (kind == '2' || kind == '4') && repair_byte(bytes, at + 3u64) == '\\' {
+        if read_unit_long(bytes, mut at, mut units, if kind == '2' { 4u64 } else { 8u64 }) {
+            return false
+        }
+    }
+    units.push(UNIT_LONE_BACKSLASH)
+    at += 1u64
+    false
+}
+
+// `\X2\` or `\X4\`, and `\X0\`. Answers `false`, with nothing read, if it's damaged.
+priv fn read_unit_long(bytes: [u8], mut at: u64, mut units: Vec<u32>, digits: u64) -> bool {
+    let before = units.len()
+    let next = at + 4u64
+    while repair_hex(bytes, next, digits) is .Some(first) {
+        let code = first
+        next += digits
+        if digits == 4u64 && code >= 0xD800u32 && code <= 0xDBFFu32 {
+            let low = repair_hex(bytes, next, digits) ?? 0u32
+            next += digits
+            code = if low >= 0xDC00u32 && low <= 0xDFFFu32 {
+                0x10000u32 + (code - 0xD800u32) * 0x400u32 + (low - 0xDC00u32)
+            } else {
+                0xD800u32
+            }
+        }
+        if code > 0x10FFFFu32 || (code >= 0xD800u32 && code <= 0xDFFFu32) {
+            units.truncate(before)
+            return false
+        }
+        units.push(code + UNIT_CHAR)
+    }
+    if units.len() == before || next + 4u64 > bytes.len() || bytes[next..next + 4u64] != b"\\X0\\" {
+        units.truncate(before)
+        return false
+    }
+    at = next + 4u64
+    true
+}
+
+// Writes the units and the closing `'`, with everything from 80 on in UTF-8.
+priv fn push_recoded(encoding: TextEncoding, units: [u32], mut out: Vec<u8>) {
+    let at = 0u64
+    while at < units.len() {
+        let unit = units[at]
+        at += 1u64
+        let code = unit
+        if unit == UNIT_LONE_BACKSLASH {
+            // As damaged as before.
+            out.push('\\')
+            continue
+        }
+        if unit > 255u32 {
+            code = unit - UNIT_CHAR
+        } else if decode_at(encoding, units, at - 1u64) is .Some(c) {
+            code = c.code
+            at += c.size - 1u64
+        }
+        if code == 0x27u32 || code == 0x5Cu32 {
+            out.push(code.to_u8())
+            out.push(code.to_u8())
+        } else if code < 32u32 || code == 127u32 {
+            repair_push(mut out, b"\\X\\")
+            out.push(b"0123456789ABCDEF"[(code / 16u32).to_u64()])
+            out.push(b"0123456789ABCDEF"[(code % 16u32).to_u64()])
+        } else {
+            repair_push(mut out, std.bytes.of_str(std.text.from_scalar(code)))
+        }
+    }
+    out.push('\'')
+}

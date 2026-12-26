@@ -1,0 +1,161 @@
+namespace plasma
+
+// Tests for `step_encoding.blood` and `code_page.blood`, on made-up texts written the way that
+// real programs write them. The bytes were made with Python's codecs.
+
+priv fn step_encoding_test_file(texts: [[u8]]) -> Vec<u8> {
+    // The header has bytes in another encoding, a comment, and a word that ends no header.
+    let bytes = std.slice.to_vec(b"ISO-10303-21;HEADER;/* it's ENDSEC */FILE_NAME('ENDSEC \\X\\C3\\X\\BC');ENDSEC;DATA;/* it's */")
+    for i in 0u64..texts.len() {
+        repair_push(mut bytes, std.bytes.of_str("#${i + 1u64}=A('"))
+        repair_push(mut bytes, texts[i])
+        repair_push(mut bytes, b"',$);\r\n")
+    }
+    repair_push(mut bytes, b"ENDSEC;END-ISO-10303-21;")
+    bytes
+}
+
+// The file's texts, each with a `|` after it.
+priv fn step_encoding_test_texts(bytes: [u8]) -> str fails { StepError } {
+    let all = ""
+    let file = read_step(repair_step_texts(bytes).bytes)?
+    for entity in file.entities {
+        if entity.records[0u64].values[0u64] is .Text(text) {
+            all.push(text)
+            all.push("|")
+        }
+    }
+    all
+}
+
+priv fn step_encoding_test_candidates() -> Vec<TextEncoding> {
+    [TextEncoding.Utf8, TextEncoding.Page(shift_jis())]
+}
+
+// What the texts become if the program decides by itself: 0 for UTF-8, 1 for Shift-JIS, 9 for
+// neither.
+priv fn step_encoding_test_auto(texts: [[u8]], expected: u64) -> str fails { StepError } {
+    let file = step_encoding_test_file(texts)
+    let candidates = step_encoding_test_candidates()
+    let check = check_step_encoding(file, candidates)
+    assert (check.found ?? 9u64) == expected
+    if check.found is .Some(i) {
+        return step_encoding_test_texts(recode_step_texts(file, candidates[i], true).bytes)?
+    }
+    step_encoding_test_texts(file)?
+}
+
+test "code page Shift-JIS has the characters of its corners" {
+    let page = TextEncoding.Page(shift_jis())
+    let cases: Vec<(u32, u32, u32)> = [
+        (0x81u32, 0x40u32, 0x3000u32), (0x81u32, 0x7Eu32, 0xD7u32), (0x81u32, 0x80u32, 0xF7u32), (0x82u32, 0xA0u32, 0x3042u32),
+        (0x83u32, 0x5Cu32, 0x30BDu32), (0x88u32, 0x9Fu32, 0x4E9Cu32), (0x8Au32, 0x4Bu32, 0x968Eu32), (0x9Fu32, 0xFCu32, 0x6ECCu32),
+        (0xE0u32, 0x40u32, 0x6F3Eu32), (0xEAu32, 0xA4u32, 0x7199u32), (0x87u32, 0x40u32, 0x2460u32), (0xFCu32, 0x4Bu32, 0x9ED1u32),
+    ]
+    for case in cases {
+        let c = decode_at(page, [case.0, case.1], 0u64) ?? { assert false; return }
+        assert c.code == case.2 && c.size == 2u64
+    }
+    // One byte each: half-width `｡` and `ﾟ`, and ASCII.
+    for case in [(0xA1u32, 0xFF61u32), (0xDFu32, 0xFF9Fu32), (0x5Cu32, 0x5Cu32)] {
+        let c = decode_at(page, [case.0, 0x41u32], 0u64) ?? { assert false; return }
+        assert c.code == case.1 && c.size == 1u64
+    }
+    // No character, no second byte, private use, and a second byte that isn't one.
+    assert decode_at(page, [0x80u32], 0u64) is .None
+    assert decode_at(page, [0x8Au32], 0u64) is .None
+    assert decode_at(page, [0xF0u32, 0x40u32], 0u64) is .None
+    assert decode_at(page, [0x8Au32, 0x4Bu32 + UNIT_CHAR], 0u64) is .None
+}
+
+test "step_encoding reads Shift-JIS written as Latin-1" {
+    // `1階`, `未定義`, `壁材-下塗り`, `コンクリート-構造` with a `\` as second byte, `透明` with a `'` after
+    // `\S\`, and `ﾄﾞｱ`.
+    let texts = step_encoding_test_auto(
+        [
+            b"1\\X\\8AK", b"\\X\\96\\S\\\"\\X\\92\\S\\h\\X\\8B`", b"\\X\\95\\S\\G\\X\\8D\\S\\^-\\X\\89\\S\\:\\X\\93h\\X\\82\\S\\h",
+            b"\\X\\83R\\X\\83\\X\\93\\X\\83N\\X\\83\\X\\8A\\X\\81[\\X\\83g-\\X\\8D\\\\\\X\\91\\S\\\"", b"\\X\\93\\S\\'\\X\\96\\S\\>", b"\\S\\D\\S\\^\\S\\1", b"plain",
+        ],
+        1u64,
+    )?
+    assert texts == "1階|未定義|壁材-下塗り|コンクリート-構造|透明|ﾄﾞｱ|plain|"
+}
+
+test "step_encoding reads Shift-JIS without escapes" {
+    // `表示` with its `\` alone and doubled, and `it's` around it.
+    let texts = step_encoding_test_auto([b"\x95\\\x8E\xA6", b"it''s \x95\\\\\x8E\xA6", b"\x8A\x4B"], 1u64)?
+    assert texts == "表示|it's 表示|階|"
+}
+
+test "step_encoding reads UTF-8 written as Latin-1" {
+    // `Büro`, `Größe`, `日本`, and `Ø²`, which is good UTF-8 for an Arabic letter.
+    let texts = step_encoding_test_auto(
+        [b"B\\X\\C3\\X\\BCro", b"Gr\\S\\C\\S\\6\\X\\C3\\X\\9Fe", b"\\X\\E6\\X\\97\\X\\A5\\X\\E6\\X\\9C\\X\\AC", b"\\X\\D8\\X\\B2"],
+        0u64,
+    )?
+    assert texts == "Büro|Größe|日本|Ø²|"
+}
+
+test "step_encoding leaves Latin-1 alone" {
+    // All of these are good Shift-JIS, letter by letter.
+    assert step_encoding_test_auto([b"V\\X\\E4ri", b"Gulv p\\S\\e grunn", b"BOD\\X\\D8", b"90\\X\\B0", b"\\X\\A702", b"\\X\\C4\\X\\DE\\X\\B1"], 9u64)?
+        == "Väri|Gulv på grunn|BODØ|90°|§02|ÄÞ±|"
+    // And these are good UTF-8, but for one or two letters only.
+    assert step_encoding_test_auto([b"\\X\\D8\\X\\B2"], 9u64)? == "Ø²|"
+    // Escapes with the number of a character are never doubtful.
+    assert step_encoding_test_auto([b"\\X2\\008A004B0096\\X0\\"], 9u64)? == "\u{8A}K\u{96}|"
+    // No doubtful text at all, and no text.
+    assert step_encoding_test_auto([b"plain"], 9u64)? == "plain|"
+    assert check_step_encoding(b"", step_encoding_test_candidates()) == StepEncodingCheck { found: .None, garbled_texts: 0u64 }
+}
+
+test "step_encoding doesn't guess when the file isn't clear" {
+    // One name in Latin-1 that is no Shift-JIS, `Größe`, among Japanese ones.
+    let mixed: [[u8]; 2] = [b"\\X\\96\\S\\\"\\X\\92\\S\\h\\X\\8B`", b"Gr\\X\\F6\\X\\DFe"]
+    let candidates = step_encoding_test_candidates()
+    assert check_step_encoding(step_encoding_test_file(mixed), candidates) == StepEncodingCheck { found: .None, garbled_texts: 1u64 }
+    // `élévation`, `fenêtre` and `mètre` from a Mac, and `Owner’s` and `“Raum”` from Windows. Letter by
+    // letter each of them but the last is good Shift-JIS.
+    assert check_step_encoding(step_encoding_test_file([b"\x8El\x8Evation", b"fen\x90tre", b"m\x8Ftre"]), candidates)
+        == StepEncodingCheck { found: .None, garbled_texts: 3u64 }
+    assert check_step_encoding(step_encoding_test_file([b"Owner\\X\\92s"]), candidates).found is .None
+    assert check_step_encoding(step_encoding_test_file([b"\\X\\93Raum\\X\\94"]), candidates).found is .None
+    // A line of dashes from Windows is the same kanji twice, and the accents of `régénération` from DOS
+    // are wide letters.
+    assert check_step_encoding(step_encoding_test_file([b"\\X\\97\\X\\97\\X\\97\\X\\97"]), candidates)
+        == StepEncodingCheck { found: .None, garbled_texts: 1u64 }
+    assert check_step_encoding(step_encoding_test_file([b"r\x82g\x82n\x82ration"]), candidates)
+        == StepEncodingCheck { found: .None, garbled_texts: 1u64 }
+    // One kanji and a half-width sign: too little to go by.
+    assert check_step_encoding(step_encoding_test_file([b"\x8F\xAB\xA3 1"]), candidates).found is .None
+    // Two pages that both fit.
+    let twice: Vec<TextEncoding> = [TextEncoding.Page(shift_jis()), TextEncoding.Page(shift_jis())]
+    assert check_step_encoding(step_encoding_test_file([b"\x96\xA2\x92\xE8"]), twice).found is .None
+}
+
+test "step_encoding keeps single Latin letters unless a person chose" {
+    let file = step_encoding_test_file([b"\\X\\96\\S\\\"\\X\\92\\S\\h\\X\\8B`", b"m\\X\\B2", b"Stra\\X\\DFe"])
+    let page = TextEncoding.Page(shift_jis())
+    let sure = recode_step_texts(file, page, true)
+    assert sure.recoded_texts == 1u64 && sure.kept_texts == 2u64
+    assert step_encoding_test_texts(sure.bytes)? == "未定義|m²|Straße|"
+    let all = recode_step_texts(file, page, false)
+    assert all.recoded_texts == 3u64 && all.kept_texts == 0u64
+    assert step_encoding_test_texts(all.bytes)? == "未定義|mｲ|Straﾟe|"
+}
+
+test "step_encoding changes nothing else" {
+    let page = TextEncoding.Page(shift_jis())
+    // Not good Shift-JIS, damaged, or nothing doubtful: byte for byte the same.
+    let odd = step_encoding_test_file([b"Gr\\X\\F6\\X\\DFe", b"C:\\temp", b"\\X2\\12", b"\\PA\\\\X\\0A", b"\xE9\x9A\x8E"])
+    let same = recode_step_texts(odd, page, false)
+    assert same.bytes == odd && same.recoded_texts == 0u64 && same.kept_texts == 1u64
+    // In a recoded text, `'`, `\`, control characters and other escapes keep their meaning.
+    let file = step_encoding_test_file([b"\\X\\8AK''\\\\\\X\\0A\\X2\\00E9D83DDE00\\X0\\\\X4\\0001F600\\X0\\\\PA\\\r\n!"])
+    let recoded = recode_step_texts(file, page, false)
+    assert recoded.recoded_texts == 1u64
+    assert step_encoding_test_texts(recoded.bytes)? == "階'\\\né😀😀!|"
+    // A file that stops in a text.
+    let cut = b"HEADER;ENDSEC;DATA;#1=A('\x8A\x4B"
+    assert recode_step_texts(cut, page, false).recoded_texts <= 1u64
+}

@@ -59,3 +59,25 @@ test "ifc-to-geojson errors are sentences" {
     assert cli_error_text(CliError.Step(plasma.StepError { kind: .UnexpectedEnd, at: 7u64 }))
         == "the input is not a readable IFC (STEP) file: it ends too soon, at byte 7"
 }
+
+test "ifc-to-geojson says when it reads names in another encoding" {
+    assert cli_parse_args(["in.ifc"])?.encoding == CliEncoding.Auto
+    assert cli_parse_args(["in.ifc", "--encoding", "standard"])?.encoding == CliEncoding.Standard
+
+    // `未定義`, and `m²` in Latin-1.
+    let japanese = b"HEADER;ENDSEC;DATA;#1=A('\\X\\96\\S\\\"\\X\\92\\S\\h\\X\\8B`');#2=A('m\\X\\B2');ENDSEC;"
+    let auto = cli_recode(japanese, CliEncoding.Auto) ?? { assert false; return }
+    assert auto.note.contains("1 text(s) read as Shift-JIS")
+    assert auto.note.contains("--encoding standard")
+    assert auto.note.contains("1 more could also be Latin-1")
+    assert auto.bytes.len() > 0u64
+    assert cli_recode(japanese, CliEncoding.Standard) is .None
+    let chosen = cli_recode(japanese, CliEncoding.ShiftJis) ?? { assert false; return }
+    assert chosen.note == "encoding: 2 text(s) read as Shift-JIS"
+
+    // Nothing to say about Latin-1. A quote from Windows isn't clear, so the user has to choose.
+    assert cli_recode(b"HEADER;ENDSEC;DATA;#1=A('V\\X\\E4ri');ENDSEC;", CliEncoding.Auto) is .None
+    let quote = cli_recode(b"HEADER;ENDSEC;DATA;#1=A('Owner\\X\\92s');ENDSEC;", CliEncoding.Auto) ?? { assert false; return }
+    assert quote.note.contains("1 text(s) in the file have codes that are no letters")
+    assert quote.bytes.len() == 0u64
+}

@@ -1,0 +1,137 @@
+namespace plasma
+
+// Text in the code page of the computer that wrote it.
+
+/// How bytes from 80 on make characters. Bytes below 80 are ASCII in all of them.
+pub enum TextEncoding {
+    Utf8
+    /// One of the older encodings, with a table.
+    Page(CodePage)
+}
+
+/// An encoding in which a character is one or two bytes.
+///
+/// Shift-JIS, GBK, Big5 and the Korean code page 949 have this form, and so do the code pages of
+/// one byte. `shift_jis` is the only table in this package.
+pub struct CodePage {
+    pub name: str
+    // Characters by their byte minus 80, and by their first byte minus 80 and their second one.
+    // 0 where there is none.
+    priv single: Vec<u32>
+    priv double: Vec<u32>
+}
+
+/// A character and how many bytes it took.
+@derive(Copy)
+priv struct DecodedChar {
+    code: u32
+    size: u64
+}
+
+/// Makes a code page from tables in text, where a space stands for a code without a character.
+///
+/// `single` has the characters of one byte, starting with the one of the byte `single_from`, which
+/// is 80 or more. Each line of `double` starts with a first byte in two hexadecimal digits and a
+/// space. After them come the characters of the second bytes, from 40 on.
+pub fn CodePage.from_table(name: str, single_from: u8, single: str, double: str) -> CodePage
+    requires single_from >= 128u8
+{
+    let singles = Vec.filled<u32>(128u64, 0u32)
+    let at = single_from.to_u64() - 128u64
+    for c in single.chars() {
+        let code: u32 = c
+        if code != 32u32 && at < singles.len() {
+            singles[at] = code
+        }
+        at += 1u64
+    }
+    let doubles = Vec.filled<u32>(128u64 * 256u64, 0u32)
+    for line in double.lines() {
+        let place = 0u64
+        let lead = 0u32
+        for c in line.chars() {
+            let code: u32 = c
+            if place < 2u64 {
+                lead = lead * 16u32 + (hex_digit(code.to_u8()) ?? 0u32)
+            } else if place > 2u64 && code != 32u32 && lead >= 128u32 && lead < 256u32 && place + 61u64 < 256u64 {
+                // The character at place 3 belongs to the second byte 40.
+                doubles[(lead.to_u64() - 128u64) * 256u64 + place + 61u64] = code
+            }
+            place += 1u64
+        }
+    }
+    CodePage { name: name.clone(), single: singles, double: doubles }
+}
+
+/// The encoding's usual name.
+pub fn TextEncoding.name(encoding: TextEncoding) -> str {
+    match encoding {
+        .Utf8 => "UTF-8",
+        .Page(page) => page.name.clone(),
+    }
+}
+
+// The character that starts at `at`. A unit from 256 on is no byte, so no character goes across it.
+priv fn decode_at(encoding: TextEncoding, units: [u32], at: u64) -> Option<DecodedChar> {
+    let first = units[at]
+    if first < 128u32 {
+        return .Some(DecodedChar { code: first, size: 1u64 })
+    }
+    if first > 255u32 {
+        return .None
+    }
+    match encoding {
+        .Utf8 => decode_utf8_units(units, at),
+        .Page(page) => {
+            let lead = first.to_u64() - 128u64
+            let one = page.single[lead]
+            if one > 0u32 {
+                return .Some(DecodedChar { code: one, size: 1u64 })
+            }
+            let second = if at + 1u64 < units.len() { units[at + 1u64] } else { 256u32 }
+            if second == UNIT_LONE_BACKSLASH {
+                second = 0x5Cu32
+            }
+            if second > 255u32 {
+                return .None
+            }
+            let two = page.double[lead * 256u64 + second.to_u64()]
+            if two > 0u32 { .Some(DecodedChar { code: two, size: 2u64 }) } else { .None }
+        }
+    }
+}
+
+// A character of two to four bytes in UTF-8, by the rules of RFC 3629.
+priv fn decode_utf8_units(units: [u32], at: u64) -> Option<DecodedChar> {
+    let first = units[at]
+    let size = 0u64
+    let code = 0u32
+    let least = 0u32
+    if first >= 0xC2u32 && first <= 0xDFu32 {
+        size = 2u64
+        code = first - 0xC0u32
+        least = 0x80u32
+    } else if first >= 0xE0u32 && first <= 0xEFu32 {
+        size = 3u64
+        code = first - 0xE0u32
+        least = 0x800u32
+    } else if first >= 0xF0u32 && first <= 0xF4u32 {
+        size = 4u64
+        code = first - 0xF0u32
+        least = 0x10000u32
+    }
+    if size == 0u64 || at + size > units.len() {
+        return .None
+    }
+    for i in 1u64..size {
+        let next = units[at + i]
+        if next < 0x80u32 || next > 0xBFu32 {
+            return .None
+        }
+        code = code * 64u32 + (next - 0x80u32)
+    }
+    if code < least || code > 0x10FFFFu32 || (code >= 0xD800u32 && code <= 0xDFFFu32) {
+        return .None
+    }
+    .Some(DecodedChar { code, size })
+}

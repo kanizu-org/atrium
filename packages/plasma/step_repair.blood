@@ -5,7 +5,8 @@ namespace plasma
 // `read_step` refuses a file with a text that breaks the rules, and says where. Real files have
 // such texts: names in the code page of the author's computer, written without an escape, and
 // escapes that some program cut in the wrong place. This doesn't guess the code page. It keeps
-// what can be read and puts a mark where something can't.
+// what can be read and puts a mark where something can't. For texts in a known code page, see
+// `step_encoding.blood`; it goes first.
 
 /// What `repair_step_texts` made of a file.
 @derive(Eq, Show)
@@ -16,6 +17,9 @@ pub struct StepRepair {
     pub damaged_texts: u64
     /// Position in the input of the first damage, or `.None`. Counted in bytes from 0.
     pub first_at: Option<u64>
+    /// How many texts had characters in the odd form that old versions of BIMserver write, which
+    /// can be read without a loss. A text can count here and as damaged.
+    pub restored_texts: u64
 }
 
 /// Replaces what `read_step` can't read inside the texts of a STEP file with U+FFFD, the character
@@ -25,10 +29,15 @@ pub struct StepRepair {
 /// texts are affected: their names are incomplete. One mark stands for each byte that isn't UTF-8,
 /// each control character, and each escape or rest of an escape that is wrong. A file that is
 /// damaged outside its texts is still refused by `read_step`.
+///
+/// Old versions of BIMserver write `階` as `\X2\FEFF968E00\X0\`: with a byte order mark in front of
+/// it and half of a closing zero behind it. That is read as the `階` that it is, and doesn't count
+/// as damage.
 pub fn repair_step_texts(bytes: [u8]) -> StepRepair {
     let out = Vec.with_capacity<u8>(bytes.len())
     let damaged_texts = 0u64
     let first_at: Option<u64> = .None
+    let restored_texts = 0u64
     let at = 0u64
     while at < bytes.len() {
         let b = bytes[at]
@@ -43,7 +52,12 @@ pub fn repair_step_texts(bytes: [u8]) -> StepRepair {
         out.push(b)
         at += 1u64
         if b == '\'' {
-            if repair_text(bytes, mut at, mut out) is .Some(bad) {
+            let restored = false
+            let damage = repair_text(bytes, mut at, mut out, mut restored)
+            if restored {
+                restored_texts += 1u64
+            }
+            if damage is .Some(bad) {
                 damaged_texts += 1u64
                 if first_at is .None {
                     first_at = .Some(bad)
@@ -51,11 +65,12 @@ pub fn repair_step_texts(bytes: [u8]) -> StepRepair {
             }
         }
     }
-    StepRepair { bytes: out, damaged_texts, first_at }
+    StepRepair { bytes: out, damaged_texts, first_at, restored_texts }
 }
 
-// Copies a text from after its opening `'` past its closing one. Answers where its first damage is.
-priv fn repair_text(bytes: [u8], mut at: u64, mut out: Vec<u8>) -> Option<u64> {
+// Copies a text from after its opening `'` past its closing one. Answers where its first damage is,
+// and sets `restored` if it had characters with a byte order mark.
+priv fn repair_text(bytes: [u8], mut at: u64, mut out: Vec<u8>, mut restored: bool) -> Option<u64> {
     let bad: Option<u64> = .None
     while at < bytes.len() {
         let b = bytes[at]
@@ -71,6 +86,10 @@ priv fn repair_text(bytes: [u8], mut at: u64, mut out: Vec<u8>) -> Option<u64> {
         }
         let from = at
         if b == '\\' {
+            if repair_marked_escape(bytes, mut at, mut out) {
+                restored = true
+                continue
+            }
             if repair_escape(bytes, mut at, mut out) {
                 continue
             }
@@ -103,6 +122,27 @@ priv fn repair_push(mut out: Vec<u8>, bytes: [u8]) {
 
 // U+FFFD in UTF-8.
 const REPAIR_MARK: [u8] = b"\xEF\xBF\xBD"
+
+// `\X2\FEFF`, characters, `00\X0\`. Answers `false`, with nothing done, if it's something else.
+priv fn repair_marked_escape(bytes: [u8], mut at: u64, mut out: Vec<u8>) -> bool {
+    let from = at + 8u64
+    if from > bytes.len() || bytes[at..from] != b"\\X2\\FEFF" {
+        return false
+    }
+    let to = from
+    while repair_hex(bytes, to, 4u64) is .Some(code) && (code < 0xD800u32 || code > 0xDFFFu32) {
+        to += 4u64
+    }
+    let end = to + 6u64
+    if to == from || end > bytes.len() || bytes[to..end] != b"00\\X0\\" {
+        return false
+    }
+    repair_push(mut out, b"\\X2\\")
+    repair_push_hex(bytes[from..to], mut out)
+    repair_push(mut out, b"\\X0\\")
+    at = end
+    true
+}
 
 // Copies one of the forms that start with `\`. Answers `false` if it is damaged. Then what can be
 // read of it is copied, and `at` is past the rest.
