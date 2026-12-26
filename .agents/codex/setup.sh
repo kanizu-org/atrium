@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Sets up a cloud computer for work on Atrium. Written for Codex cloud, for x86-64 Linux.
 #
-# It needs the internet: GitHub, PyPI, and the system's package manager if Clang is missing. After
-# it, all of Atrium's checks run offline. In Codex cloud it is the environment's install script, or
-# in the older version its setup and maintenance script:
+# It needs the internet, for GitHub and PyPI, but not root. After it, all of Atrium's checks run
+# offline. In Codex cloud it is the environment's install script, or in the older version its
+# setup and maintenance script:
 #
 #   bash .agents/codex/setup.sh
 #
@@ -12,28 +12,6 @@
 # repository. Running it again changes nothing, unless the pin has moved.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
-
-# Blood links its programs and tests with Clang 16 or newer.
-as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
-find_clang() {
-  local name major
-  for name in clang $(compgen -c clang- | grep -E '^clang-[0-9]+$' | sort -t- -k2 -rnu); do
-    major=$("$name" -dumpversion 2>/dev/null | cut -d. -f1) || continue
-    if [ "${major:-0}" -ge 16 ] 2>/dev/null; then
-      command -v "$name"
-      return 0
-    fi
-  done
-  return 1
-}
-if ! clang=$(find_clang); then
-  as_root apt-get update -qq
-  as_root apt-get install -y -qq clang lld >/dev/null
-  clang=$(find_clang) || {
-    echo "setup: this system has no Clang 16 or newer, which Blood needs" >&2
-    exit 1
-  }
-fi
 
 # Blood's own installer, at the commit of v0.0.23. It checks the compiler against the SHA-256
 # list of its release. It can install other versions too, so a new pin needs no change here.
@@ -53,6 +31,53 @@ curl -fsSL --retry 3 --max-time 60 -o "$work/install.sh" \
 echo "$installer_sha256  $work/install.sh" | sha256sum --check --quiet
 sh "$work/install.sh" --root "$HOME/.blood" --version "$version" --repo anomalyco/blood
 
+# Only for checking results. Nothing in the repository may import or need them.
+checks="$HOME/atrium-checks"
+[ -x "$checks/bin/pip" ] || python3 -m venv --clear "$checks" >/dev/null 2>&1 || {
+  # Debian and Ubuntu keep the part of venv that brings pip in a package of its own.
+  python3 -m venv --clear --without-pip "$checks"
+  pip="$work/pip-26.3.1-py3-none-any.whl"
+  curl -fsSL --retry 3 --max-time 60 -o "$pip" "https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/pip-26.3.1-py3-none-any.whl"
+  echo "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb  $pip" | sha256sum --check --quiet
+  "$checks/bin/python" "$pip/pip" install --quiet --no-index "$pip"
+}
+# The jobs' reference values come from the first version of each. Python 3.10 and 3.11 get the
+# newest ones that still support them.
+"$checks/bin/python" -m pip install --quiet --disable-pip-version-check \
+  'shapely==2.2.0; python_version >= "3.11"' 'shapely==2.1.2; python_version < "3.11"' \
+  'pyproj==3.8.0; python_version >= "3.12"' 'pyproj==3.7.2; python_version == "3.11"' \
+  'pyproj==3.7.1; python_version < "3.11"' ifcopenshell==0.9.0 pyogrio==0.13.0
+
+# Blood links its programs and tests with Clang 16 or newer. Without one, the system's package
+# manager installs it. Codex cloud gives neither root nor sudo, so there it is the Clang inside
+# Zig's Python package, which links with the system's own linker.
+as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
+find_clang() {
+  local name major
+  for name in clang $(compgen -c clang- | grep -E '^clang-[0-9]+$' | sort -t- -k2 -rnu); do
+    major=$("$name" -dumpversion 2>/dev/null | cut -d. -f1) || continue
+    if [ "${major:-0}" -ge 16 ] 2>/dev/null; then
+      command -v "$name"
+      return 0
+    fi
+  done
+  return 1
+}
+install_clang() {
+  command -v apt-get && as_root true && as_root apt-get update -qq &&
+    as_root apt-get install -y -qq clang lld
+} >/dev/null 2>&1
+zig_clang() {
+  set -e
+  "$checks/bin/python" -m pip install --quiet --disable-pip-version-check ziglang==0.15.2
+  local zig
+  zig=$("$checks/bin/python" -c 'import os, ziglang; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')
+  printf '#!/bin/sh\nexec "%s" clang --target=x86_64-unknown-linux-gnu "$@"\n' "$zig" > "$checks/bin/zig-clang"
+  chmod +x "$checks/bin/zig-clang"
+  echo "$checks/bin/zig-clang"
+}
+clang=$(find_clang) || { install_clang && clang=$(find_clang); } || clang=$(zig_clang)
+
 # The agent gets a new shell, so its settings have to come from a file.
 {
   echo 'export PATH="$HOME/.blood/bin:$PATH"'
@@ -60,16 +85,6 @@ sh "$work/install.sh" --root "$HOME/.blood" --version "$version" --repo anomalyc
 } > "$HOME/.atrium-env"
 . "$HOME/.atrium-env"
 grep -qsF .atrium-env "$HOME/.bashrc" || printf '\n. "$HOME/.atrium-env"\n' >> "$HOME/.bashrc"
-
-# Only for checking results. Nothing in the repository may import or need them.
-checks="$HOME/atrium-checks"
-[ -x "$checks/bin/pip" ] || python3 -m venv --clear "$checks" || {
-  as_root apt-get update -qq
-  as_root apt-get install -y -qq python3-venv >/dev/null
-  python3 -m venv --clear "$checks"
-}
-"$checks/bin/python" -m pip install --quiet --disable-pip-version-check \
-  shapely==2.2.0 pyproj==3.8.0 ifcopenshell==0.9.0 pyogrio==0.13.0
 
 # Real buildings, from the sources that tools/ifc-to-geojson/REAL-FILES.md lists with their
 # licences. They never go into the repository. A job can be done without them, so a source that is
