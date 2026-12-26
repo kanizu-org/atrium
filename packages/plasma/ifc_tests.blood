@@ -1,0 +1,850 @@
+namespace plasma
+
+// Tests for `ifc.blood`: IFC2X3/IFC4/IFC4X3 schema versions, SI and conversion-based units,
+// spatial trees, Japanese/German text preservation, damaged-file error handling, and linear scaling.
+
+const IFC2X3_HOUSE_MM: str = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('house.ifc','2026-12-26T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('IFC2X3'));
+ENDSEC;
+DATA;
+#100=IFCPERSON($,'Test',$,$,$,$,$,$);
+#101=IFCORGANIZATION($,'Atrium',$,$,$);
+#102=IFCPERSONANDORGANIZATION(#100,#101,$);
+#103=IFCAPPLICATION(#101,'1.0','Atrium','Atrium');
+#104=IFCOWNERHISTORY(#102,#103,$,.ADDED.,$,$,$,0);
+#1=IFCDIMENSIONALEXPONENTS(0,0,0,0,0,0,0);
+#2=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#3=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#4=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);
+#5=IFCMEASUREWITHUNIT(IFCPLANEANGLEMEASURE(0.017453292519943295),#4);
+#6=IFCCONVERSIONBASEDUNIT(#1,.PLANEANGLEUNIT.,'DEGREE',#5);
+#7=IFCMONETARYUNIT(.JPY.);
+#80=IFCDERIVEDUNITELEMENT(#2,1);
+#8=IFCDERIVEDUNIT((#80),.USERDEFINED.,'CUSTOM');
+#9=IFCUNITASSIGNMENT((#2,#3,#6,#7,#8));
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#11,$);
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#13=IFCLOCALPLACEMENT($,#11);
+#14=IFCLOCALPLACEMENT(#13,#11);
+#16=IFCBOUNDINGBOX(#12,4000.,3000.,2600.);
+#17=IFCSHAPEREPRESENTATION(#10,'Box','BoundingBox',(#16));
+#15=IFCPRODUCTDEFINITIONSHAPE($,$,(#17));
+#20=IFCPROJECT('0P00000000000000000001',#104,'\X2\67714EAC4F4F5B85\X0\',$,$,'Wohnhaus M\X2\00FC\X0\ller',$,(#10),#9);
+#21=IFCSITE('0S00000000000000000001',#104,'\X2\65775730\X0\',$,$,#13,$,'Grundst\X2\00FC\X0\ck',.ELEMENT.,$,$,$,$,$);
+#22=IFCBUILDING('0B00000000000000000001',#104,'Haus',$,$,#13,$,'Hauptgeb\X2\00E4\X0\ude',.ELEMENT.,$,$,$);
+#23=IFCBUILDINGSTOREY('0F00000000000000000001',#104,'B1',$,$,#13,$,'Kellergescho\X2\00DF\X0\',.ELEMENT.,-2800.5);
+#24=IFCBUILDINGSTOREY('0F00000000000000000002',#104,'1\X2\968E\X0\',$,$,#13,$,'Erdgescho\X2\00DF\X0\',.ELEMENT.,0);
+#25=IFCBUILDINGSTOREY('0F00000000000000000003',#104,'2\X2\968E\X0\',$,$,$,$,'',.ELEMENT.,3000);
+#26=IFCSPACE('0R00000000000000000001',#104,'\X2\548C5BA4\X0\',$,$,#14,#15,'Tatami-Zimmer',.ELEMENT.,.INTERNAL.,$);
+#27=IFCSPACE('0R00000000000000000002',#104,'K\X2\00FC\X0\che',$,$,#14,$,$,.ELEMENT.,.INTERNAL.,$);
+#28=IFCSPACE('0R00000000000000000003',#104,'\X2\62BC5165\X0\',$,$,$,$,'Schrank',.ELEMENT.,.INTERNAL.,$);
+#29=IFCSPACE('0R00000000000000000004',#104,'Büro Öst',$,$,#14,#15,'会議室A',.ELEMENT.,.INTERNAL.,$);
+#40=IFCROOF('0X00000000000000000001',#104,'Roof',$,$,$,$,$,.GABLE_ROOF.);
+#41=IFCSLAB('0X00000000000000000002',#104,'RoofSlabA',$,$,$,$,$,.ROOF.);
+#42=IFCSLAB('0X00000000000000000003',#104,'RoofSlabB',$,$,$,$,$,.ROOF.);
+#43=IFCSTAIR('0X00000000000000000004',#104,'Stair',$,$,$,$,$,.STRAIGHT_RUN_STAIR.);
+#44=IFCSTAIRFLIGHT('0X00000000000000000005',#104,'Flight1',$,$,$,$,$,$,$,$,$);
+#50=IFCRELAGGREGATES('1A00000000000000000001',#104,$,$,#20,(#21));
+#51=IFCRELAGGREGATES('1A00000000000000000002',#104,$,$,#21,(#22));
+#52=IFCRELAGGREGATES('1A00000000000000000003',#104,$,$,#22,(#23,#24,#25));
+#53=IFCRELAGGREGATES('1A00000000000000000004',#104,$,$,#24,(#26,#27));
+#54=IFCRELAGGREGATES('1A00000000000000000005',#104,$,$,#26,(#28));
+#55=IFCRELAGGREGATES('1A00000000000000000006',#104,$,$,#25,(#29));
+#56=IFCRELAGGREGATES('1A00000000000000000007',#104,$,$,#40,(#41,#42));
+#57=IFCRELAGGREGATES('1A00000000000000000008',#104,$,$,#43,(#44));
+ENDSEC;
+END-ISO-10303-21;
+"#
+
+const IFC4_SCHOOL_FEET: str = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('school.ifc','2026-12-26T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);
+#2=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#3=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(25.4),#2);
+#4=IFCCONVERSIONBASEDUNIT(#1,.LENGTHUNIT.,'INCH',#3);
+#5=IFCMEASUREWITHUNIT(IFCRATIOMEASURE(12),#4);
+#6=IFCCONVERSIONBASEDUNIT(#1,.LENGTHUNIT.,'FOOT',#5);
+#7=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#8=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(0.3048006096012192),#7);
+#9=IFCCONVERSIONBASEDUNIT(#1,.LENGTHUNIT.,'US SURVEY FOOT',#8);
+#10=IFCUNITASSIGNMENT((#6));
+#11=IFCAXIS2PLACEMENT3D(#12,$,$);
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#13=IFCLOCALPLACEMENT($,#11);
+#15=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#11,$);
+#16=IFCBOUNDINGBOX(#12,20.,20.,10.);
+#17=IFCSHAPEREPRESENTATION(#15,'Box','BoundingBox',(#16));
+#14=IFCPRODUCTDEFINITIONSHAPE($,$,(#17));
+#20=IFCPROJECT('2P00000000000000000001',$,'School',$,$,$,$,(#15),#10);
+#21=IFCSITE('2S00000000000000000001',$,'',$,$,#13,$,$,.ELEMENT.,$,$,$,$,$);
+#22=IFCSPACE('2R00000000000000000001',$,'Playground',$,$,#13,#14,'Schulhof',.ELEMENT.,.EXTERNAL.,$);
+#23=IFCBUILDING('2B00000000000000000001',$,'Schulgeb\X2\00E4\X0\ude',$,$,#13,$,$,.ELEMENT.,$,$,$);
+#24=IFCBUILDINGSTOREY('2F00000000000000000001',$,'L1',$,$,#13,$,'Ground',.ELEMENT.,0.);
+#25=IFCBUILDINGSTOREY('2F00000000000000000002',$,'L1M',$,$,$,$,'Mezzanine',.ELEMENT.,$);
+#26=IFCSPACE('2R00000000000000000002',$,'Room 101',$,$,#13,#14,'H\X2\00F6\X0\rsaal S\X2\00FC\X0\d',.ELEMENT.,.INTERNAL.,$);
+#30=IFCRELAGGREGATES('2A00000000000000000001',$,$,$,#20,(#21));
+#31=IFCRELAGGREGATES('2A00000000000000000002',$,$,$,#21,(#22,#23));
+#32=IFCRELAGGREGATES('2A00000000000000000003',$,$,$,#23,(#24));
+#33=IFCRELAGGREGATES('2A00000000000000000004',$,$,$,#24,(#25,#26));
+ENDSEC;
+END-ISO-10303-21;
+"#
+
+const IFC4X3_BRIDGE_METRES: str = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [Alignment-basedReferenceView]'),'2;1');
+FILE_NAME('bridge.ifc','2026-12-26T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('IFC4X3_ADD2'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#2=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);
+#3=IFCUNITASSIGNMENT((#1,#2));
+#4=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#5,$);
+#5=IFCAXIS2PLACEMENT3D(#6,$,$);
+#6=IFCCARTESIANPOINT((0.,0.,0.));
+#7=IFCLOCALPLACEMENT($,#5);
+#8=IFCLOCALPLACEMENT(#7,#5);
+#16=IFCBOUNDINGBOX(#6,10.,5.,3.);
+#17=IFCSHAPEREPRESENTATION(#4,'Box','BoundingBox',(#16));
+#9=IFCPRODUCTDEFINITIONSHAPE($,$,(#17));
+#10=IFCPROJECT('3P00000000000000000001',$,'\X2\67714EAC59276A4B\X0\',$,$,'Stra\X2\00DF\X0\enbr\X2\00FC\X0\cke',$,(#4),#3);
+#11=IFCSITE('3S00000000000000000001',$,'River Crossing',$,$,#7,$,$,.ELEMENT.,$,$,$,$,$);
+#12=IFCBRIDGE('3B00000000000000000001',$,'Main Bridge',$,$,#7,$,'Hauptbr\X2\00FC\X0\cke',.ELEMENT.,.GIRDER.);
+#13=IFCBRIDGEPART('3D00000000000000000001',$,'North Abutment',$,$,#8,$,$,.ELEMENT.,.ABUTMENT.,.LONGITUDINAL.);
+#14=IFCBRIDGEPART('3D00000000000000000002',$,'Superstructure',$,$,#8,#9,'\X2\4E0A90E869CB9020\X0\',.ELEMENT.,.SUPERSTRUCTURE.,.VERTICAL.);
+#15=IFCSPACE('3R00000000000000000001',$,'Inspection Chamber',$,$,#7,#9,'Pr\X2\00FC\X0\fkammer',.ELEMENT.,.INTERNAL.,$);
+#20=IFCRELAGGREGATES('3A00000000000000000001',$,$,$,#10,(#11));
+#21=IFCRELAGGREGATES('3A00000000000000000002',$,$,$,#11,(#12));
+#22=IFCRELAGGREGATES('3A00000000000000000003',$,$,$,#12,(#13,#14));
+#23=IFCRELAGGREGATES('3A00000000000000000004',$,$,$,#14,(#15));
+ENDSEC;
+END-ISO-10303-21;
+"#
+
+priv fn ifc_test_close(a: f64, b: f64, tol: f64) -> bool {
+    let diff = a - b
+    let abs = if diff < 0.0 { -diff } else { diff }
+    abs <= tol
+}
+
+priv fn ifc_expect_err(text: str) -> IfcError {
+    let file = read_step(text) ?? {
+        assert false
+        return IfcError { kind: .MissingSchema, record_id: .None, target_id: .None, detail: "" }
+    }
+    let res = try read_ifc_structure(file)
+    match res {
+        .Ok(_) => {
+            assert false
+            IfcError { kind: .MissingSchema, record_id: .None, target_id: .None, detail: "" }
+        }
+        .Err(err) => err,
+    }
+}
+
+test "ifc2x3 house in millimetres with japanese and german names" {
+    let file = read_step(IFC2X3_HOUSE_MM)?
+    assert read_ifc_version(file)? == .Ifc2x3
+
+    let units = read_ifc_units(file)?
+    assert ifc_test_close(units.metres_per_length_unit, 0.001, 1.0e-15)
+    assert units.radians_per_angle_unit is .Some(rad)
+        && ifc_test_close(rad, 0.017453292519943295, 1.0e-15)
+
+    let model = read_ifc_structure(file)?
+    assert model.version == .Ifc2x3
+    assert model.schema_name == "IFC2X3"
+    assert model.project.id == 20u64
+    assert model.project.global_id == "0P00000000000000000001"
+    assert model.project.name == .Some("東京住宅")
+    assert model.project.long_name == .Some("Wohnhaus Müller")
+    assert model.project.representation_contexts == [10u64]
+    assert model.project.units_id == 9u64
+
+    // Roof/slabs and stair/flight aggregates must be skipped -> 9 spatial elements.
+    assert model.elements.len() == 9u64
+
+    assert model.elements[0u64] == IfcSpatialElement {
+        id: 21u64,
+        entity_name: "IFCSITE",
+        global_id: "0S00000000000000000001",
+        name: .Some("敷地"),
+        long_name: .Some("Grundstück"),
+        parent_id: 20u64,
+        placement_id: .Some(13u64),
+        representation_id: .None,
+        elevation: .None,
+    }
+    assert model.elements[1u64] == IfcSpatialElement {
+        id: 22u64,
+        entity_name: "IFCBUILDING",
+        global_id: "0B00000000000000000001",
+        name: .Some("Haus"),
+        long_name: .Some("Hauptgebäude"),
+        parent_id: 21u64,
+        placement_id: .Some(13u64),
+        representation_id: .None,
+        elevation: .None,
+    }
+    assert model.elements[2u64] == IfcSpatialElement {
+        id: 23u64,
+        entity_name: "IFCBUILDINGSTOREY",
+        global_id: "0F00000000000000000001",
+        name: .Some("B1"),
+        long_name: .Some("Kellergeschoß"),
+        parent_id: 22u64,
+        placement_id: .Some(13u64),
+        representation_id: .None,
+        elevation: .Some(-2800.5),
+    }
+    assert model.elements[3u64] == IfcSpatialElement {
+        id: 24u64,
+        entity_name: "IFCBUILDINGSTOREY",
+        global_id: "0F00000000000000000002",
+        name: .Some("1階"),
+        long_name: .Some("Erdgeschoß"),
+        parent_id: 22u64,
+        placement_id: .Some(13u64),
+        representation_id: .None,
+        elevation: .Some(0.0),
+    }
+    assert model.elements[4u64] == IfcSpatialElement {
+        id: 26u64,
+        entity_name: "IFCSPACE",
+        global_id: "0R00000000000000000001",
+        name: .Some("和室"),
+        long_name: .Some("Tatami-Zimmer"),
+        parent_id: 24u64,
+        placement_id: .Some(14u64),
+        representation_id: .Some(15u64),
+        elevation: .None,
+    }
+    // Space nested inside a space.
+    assert model.elements[5u64] == IfcSpatialElement {
+        id: 28u64,
+        entity_name: "IFCSPACE",
+        global_id: "0R00000000000000000003",
+        name: .Some("押入"),
+        long_name: .Some("Schrank"),
+        parent_id: 26u64,
+        placement_id: .None,
+        representation_id: .None,
+        elevation: .None,
+    }
+    assert model.elements[6u64] == IfcSpatialElement {
+        id: 27u64,
+        entity_name: "IFCSPACE",
+        global_id: "0R00000000000000000002",
+        name: .Some("Küche"),
+        long_name: .None,
+        parent_id: 24u64,
+        placement_id: .Some(14u64),
+        representation_id: .None,
+        elevation: .None,
+    }
+    // Empty text `''` is `.Some("")`, distinct from `$` (`.None`).
+    assert model.elements[7u64] == IfcSpatialElement {
+        id: 25u64,
+        entity_name: "IFCBUILDINGSTOREY",
+        global_id: "0F00000000000000000003",
+        name: .Some("2階"),
+        long_name: .Some(""),
+        parent_id: 22u64,
+        placement_id: .None,
+        representation_id: .None,
+        elevation: .Some(3000.0),
+    }
+    assert model.elements[8u64] == IfcSpatialElement {
+        id: 29u64,
+        entity_name: "IFCSPACE",
+        global_id: "0R00000000000000000004",
+        name: .Some("Büro Öst"),
+        long_name: .Some("会議室A"),
+        parent_id: 25u64,
+        placement_id: .Some(14u64),
+        representation_id: .Some(15u64),
+        elevation: .None,
+    }
+}
+
+test "ifc4 school in feet built on prefixed unit without angle unit" {
+    let file = read_step(IFC4_SCHOOL_FEET)?
+    let model = read_ifc_structure(file)?
+    assert model.version == .Ifc4
+    assert model.schema_name == "IFC4"
+
+    // International foot: 12 * 25.4 * 0.001 = 0.3048 m.
+    assert ifc_test_close(model.units.metres_per_length_unit, 0.3048, 1.0e-15)
+    assert model.units.radians_per_angle_unit is .None
+
+    // Public single-unit helper uses the numeric factor from the file, distinguishing US survey foot.
+    let intl_foot = ifc_unit_to_si(file, 6u64)?
+    assert intl_foot.kind == .Length && ifc_test_close(intl_foot.si_per_unit, 0.3048, 1.0e-15)
+    let us_survey_foot = ifc_unit_to_si(file, 9u64)?
+    assert us_survey_foot.kind == .Length
+        && ifc_test_close(us_survey_foot.si_per_unit, 0.3048006096012192, 1.0e-15)
+    assert us_survey_foot.si_per_unit != intl_foot.si_per_unit
+
+    // 6 spatial elements (site, courtyard space on site, building, ground storey, mezzanine storey, room).
+    assert model.elements.len() == 6u64
+    // Site has `''` Name and `$` LongName.
+    assert model.elements[0u64].id == 21u64
+    assert model.elements[0u64].name == .Some("")
+    assert model.elements[0u64].long_name is .None
+    // Space hanging straight on site.
+    assert model.elements[1u64].id == 22u64
+    assert model.elements[1u64].entity_name == "IFCSPACE"
+    assert model.elements[1u64].parent_id == 21u64
+    assert model.elements[1u64].long_name == .Some("Schulhof")
+    // Building -> storey (Elevation 0.0) -> nested storey (Elevation `$`) & space.
+    assert model.elements[2u64].id == 23u64
+    assert model.elements[2u64].name == .Some("Schulgebäude")
+    assert model.elements[3u64].id == 24u64
+    assert model.elements[3u64].elevation == .Some(0.0)
+    assert model.elements[4u64].id == 25u64
+    assert model.elements[4u64].parent_id == 24u64
+    assert model.elements[4u64].elevation is .None
+    assert model.elements[5u64].id == 26u64
+    assert model.elements[5u64].parent_id == 24u64
+    assert model.elements[5u64].long_name == .Some("Hörsaal Süd")
+}
+
+test "ifc4x3 bridge with parts in metres" {
+    let file = read_step(IFC4X3_BRIDGE_METRES)?
+    let model = read_ifc_structure(file)?
+    assert model.version == .Ifc4x3
+    assert model.schema_name == "IFC4X3_ADD2"
+    assert ifc_test_close(model.units.metres_per_length_unit, 1.0, 1.0e-15)
+    assert model.units.radians_per_angle_unit is .Some(rad) && ifc_test_close(rad, 1.0, 1.0e-15)
+
+    assert model.project.name == .Some("東京大橋")
+    assert model.project.long_name == .Some("Straßenbrücke")
+
+    assert model.elements.len() == 5u64
+    assert model.elements[0u64].entity_name == "IFCSITE" && model.elements[0u64].parent_id == 10u64
+    assert model.elements[1u64].entity_name == "IFCBRIDGE"
+        && model.elements[1u64].long_name == .Some("Hauptbrücke")
+        && model.elements[1u64].parent_id == 11u64
+    assert model.elements[2u64].entity_name == "IFCBRIDGEPART"
+        && model.elements[2u64].placement_id == .Some(8u64)
+        && model.elements[2u64].parent_id == 12u64
+    assert model.elements[3u64].entity_name == "IFCBRIDGEPART"
+        && model.elements[3u64].long_name == .Some("上部構造")
+        && model.elements[3u64].representation_id == .Some(9u64)
+        && model.elements[3u64].parent_id == 12u64
+    assert model.elements[4u64].entity_name == "IFCSPACE"
+        && model.elements[4u64].long_name == .Some("Prüfkammer")
+        && model.elements[4u64].parent_id == 14u64
+}
+
+test "ifc4x3 accepts all ten extra spatial types and schema variants" {
+    let text = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4X3_RC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#2=IFCUNITASSIGNMENT((#1));
+#10=IFCPROJECT('p',$,'P',$,$,$,$,$,#2);
+#11=IFCFACILITY('f1',$,'Facility',$,$,$,$,$);
+#12=IFCBRIDGE('f2',$,'Bridge',$,$,$,$,$);
+#13=IFCROAD('f3',$,'Road',$,$,$,$,$);
+#14=IFCRAILWAY('f4',$,'Railway',$,$,$,$,$);
+#15=IFCMARINEFACILITY('f5',$,'Marine',$,$,$,$,$);
+#16=IFCBRIDGEPART('p1',$,'BridgePart',$,$,$,$,$);
+#17=IFCROADPART('p2',$,'RoadPart',$,$,$,$,$);
+#18=IFCRAILWAYPART('p3',$,'RailPart',$,$,$,$,$);
+#19=IFCMARINEPART('p4',$,'MarinePart',$,$,$,$,$);
+#20=IFCFACILITYPARTCOMMON('p5',$,'CommonPart',$,$,$,$,$);
+#30=IFCRELAGGREGATES('r1',$,$,$,#10,(#11,#12,#13,#14,#15));
+#31=IFCRELAGGREGATES('r2',$,$,$,#12,(#16));
+#32=IFCRELAGGREGATES('r3',$,$,$,#13,(#17));
+#33=IFCRELAGGREGATES('r4',$,$,$,#14,(#18));
+#34=IFCRELAGGREGATES('r5',$,$,$,#15,(#19));
+#35=IFCRELAGGREGATES('r6',$,$,$,#11,(#20));
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let file = read_step(text)?
+    let model = read_ifc_structure(file)?
+    assert model.version == .Ifc4x3
+    assert model.schema_name == "IFC4X3_RC4"
+    assert model.elements.len() == 10u64
+    assert model.elements[0u64].entity_name == "IFCFACILITY"
+    assert model.elements[1u64].entity_name == "IFCFACILITYPARTCOMMON"
+    assert model.elements[2u64].entity_name == "IFCBRIDGE"
+    assert model.elements[3u64].entity_name == "IFCBRIDGEPART"
+    assert model.elements[4u64].entity_name == "IFCROAD"
+    assert model.elements[5u64].entity_name == "IFCROADPART"
+    assert model.elements[6u64].entity_name == "IFCRAILWAY"
+    assert model.elements[7u64].entity_name == "IFCRAILWAYPART"
+    assert model.elements[8u64].entity_name == "IFCMARINEFACILITY"
+    assert model.elements[9u64].entity_name == "IFCMARINEPART"
+}
+
+test "ifc_unit_to_si handles all si prefixes and bare integer factors" {
+    let text = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,.EXA.,.METRE.);
+#2=IFCSIUNIT(*,.LENGTHUNIT.,.PETA.,.METRE.);
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.TERA.,.METRE.);
+#4=IFCSIUNIT(*,.LENGTHUNIT.,.GIGA.,.METRE.);
+#5=IFCSIUNIT(*,.LENGTHUNIT.,.MEGA.,.METRE.);
+#6=IFCSIUNIT(*,.LENGTHUNIT.,.KILO.,.METRE.);
+#7=IFCSIUNIT(*,.LENGTHUNIT.,.HECTO.,.METRE.);
+#8=IFCSIUNIT(*,.LENGTHUNIT.,.DECA.,.METRE.);
+#9=IFCSIUNIT(*,.LENGTHUNIT.,.DECI.,.METRE.);
+#10=IFCSIUNIT(*,.LENGTHUNIT.,.CENTI.,.METRE.);
+#11=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#12=IFCSIUNIT(*,.LENGTHUNIT.,.MICRO.,.METRE.);
+#13=IFCSIUNIT(*,.LENGTHUNIT.,.NANO.,.METRE.);
+#14=IFCSIUNIT(*,.LENGTHUNIT.,.PICO.,.METRE.);
+#15=IFCSIUNIT(*,.LENGTHUNIT.,.FEMTO.,.METRE.);
+#16=IFCSIUNIT(*,.LENGTHUNIT.,.ATTO.,.METRE.);
+#17=IFCSIUNIT(*,.PLANEANGLEUNIT.,.MILLI.,.RADIAN.);
+#18=IFCMEASUREWITHUNIT(100,#10);
+#19=IFCCONVERSIONBASEDUNIT(*,.LENGTHUNIT.,'HUNDRED_CM',#18);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let file = read_step(text)?
+    let expected: [f64; 16] = [
+        1.0e18, 1.0e15, 1.0e12, 1.0e9, 1.0e6, 1.0e3, 1.0e2, 1.0e1,
+        1.0e-1, 1.0e-2, 1.0e-3, 1.0e-6, 1.0e-9, 1.0e-12, 1.0e-15, 1.0e-18,
+    ]
+    for i in 0u64..16u64 {
+        let u = ifc_unit_to_si(file, i + 1u64)?
+        assert u.kind == .Length
+        assert ifc_test_close(u.si_per_unit, expected[i], expected[i] * 1.0e-12)
+    }
+    let mrad = ifc_unit_to_si(file, 17u64)?
+    assert mrad.kind == .PlaneAngle && ifc_test_close(mrad.si_per_unit, 0.001, 1.0e-15)
+    let hundred_cm = ifc_unit_to_si(file, 19u64)?
+    assert hundred_cm.kind == .Length && ifc_test_close(hundred_cm.si_per_unit, 1.0, 1.0e-15)
+}
+
+test "ifc schema errors name unsupported schemas and reject missing header" {
+    let bad_schema = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4X1'));ENDSEC;DATA;#1=IFCPROJECT('a',$,$,$,$,$,$,$,#2);ENDSEC;END-ISO-10303-21;"
+    )
+    assert bad_schema.kind == .UnsupportedSchema
+    assert bad_schema.detail == "IFC4X1"
+
+    let ap214 = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('AP214'));ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
+    )
+    assert ap214.kind == .UnsupportedSchema
+    assert ap214.detail == "AP214"
+
+    let missing = ifc_expect_err(
+        "ISO-10303-21;HEADER;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
+    )
+    assert missing.kind == .MissingSchema
+
+    let dup = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));FILE_SCHEMA(('IFC4'));ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
+    )
+    assert dup.kind == .MissingSchema
+}
+
+test "ifc project and unit error cases report record numbers" {
+    // Missing IFCPROJECT.
+    let no_proj = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);ENDSEC;END-ISO-10303-21;"
+    )
+    assert no_proj.kind == .MissingProject
+
+    // Duplicate IFCPROJECT.
+    let dup_proj = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#11=IFCPROJECT('b',$,$,$,$,$,$,$,#2);ENDSEC;END-ISO-10303-21;"
+    )
+    assert dup_proj.kind == .DuplicateProject && dup_proj.record_id == .Some(11u64)
+
+    // Missing UnitsInContext (`$`).
+    let no_ctx = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#10=IFCPROJECT('a',$,$,$,$,$,$,$,$);ENDSEC;END-ISO-10303-21;"
+    )
+    assert no_ctx.kind == .MissingLengthUnit && no_ctx.record_id == .Some(10u64)
+
+    // UnitAssignment without LENGTHUNIT (only angle unit).
+    let no_len = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);ENDSEC;END-ISO-10303-21;"
+    )
+    assert no_len.kind == .MissingLengthUnit && no_len.record_id == .Some(2u64)
+
+    // Duplicate LENGTHUNIT.
+    let dup_len = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);#3=IFCUNITASSIGNMENT((#1,#2));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#3);ENDSEC;END-ISO-10303-21;"
+    )
+    assert dup_len.kind == .DuplicateUnit && dup_len.record_id == .Some(2u64)
+
+    // Unit conversion loop (A -> B -> A).
+    let unit_loop = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(12.),#4);#2=IFCCONVERSIONBASEDUNIT(*,.LENGTHUNIT.,'A',#1);#3=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(2.),#2);#4=IFCCONVERSIONBASEDUNIT(*,.LENGTHUNIT.,'B',#3);#5=IFCUNITASSIGNMENT((#2));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#5);ENDSEC;END-ISO-10303-21;"
+    )
+    assert unit_loop.kind == .Cycle && unit_loop.target_id == .Some(2u64)
+
+    // Unit conversion missing ref.
+    let unit_missing = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(12.),#999);#2=IFCCONVERSIONBASEDUNIT(*,.LENGTHUNIT.,'A',#1);#5=IFCUNITASSIGNMENT((#2));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#5);ENDSEC;END-ISO-10303-21;"
+    )
+    assert unit_missing.kind == .MissingRef && unit_missing.record_id == .Some(1u64) && unit_missing.target_id == .Some(999u64)
+
+    // Unit conversion wrong target entity.
+    let unit_wrong = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#9=IFCWALL('w',$,$,$,$,$,$,$);#1=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(12.),#9);#2=IFCCONVERSIONBASEDUNIT(*,.LENGTHUNIT.,'A',#1);#5=IFCUNITASSIGNMENT((#2));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#5);ENDSEC;END-ISO-10303-21;"
+    )
+    assert unit_wrong.kind == .WrongEntity && unit_wrong.record_id == .Some(1u64) && unit_wrong.target_id == .Some(9u64)
+
+    // Non-positive conversion factor.
+    let bad_factor = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(0.),#1);#3=IFCCONVERSIONBASEDUNIT(*,.LENGTHUNIT.,'ZERO',#2);#5=IFCUNITASSIGNMENT((#3));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#5);ENDSEC;END-ISO-10303-21;"
+    )
+    assert bad_factor.kind == .InvalidUnit && bad_factor.record_id == .Some(2u64)
+
+    // Unit type mismatch in chain (length -> angle).
+    let mismatch = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);#2=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(2.),#1);#3=IFCCONVERSIONBASEDUNIT(*,.LENGTHUNIT.,'BAD',#2);#5=IFCUNITASSIGNMENT((#3));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#5);ENDSEC;END-ISO-10303-21;"
+    )
+    assert mismatch.kind == .InvalidUnit && mismatch.record_id == .Some(1u64)
+
+    // Unknown SI prefix and mismatched SI unit name.
+    let bad_prefix = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,.BOGUS.,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);ENDSEC;END-ISO-10303-21;"
+    )
+    assert bad_prefix.kind == .InvalidUnit && bad_prefix.record_id == .Some(1u64) && bad_prefix.detail == "BOGUS"
+
+    let bad_si_name = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.RADIAN.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);ENDSEC;END-ISO-10303-21;"
+    )
+    assert bad_si_name.kind == .InvalidUnit && bad_si_name.record_id == .Some(1u64)
+}
+
+test "ifc short records fail cleanly with record number" {
+    // Short IFCPROJECT (8 attrs instead of >=9).
+    let short_proj = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#10=IFCPROJECT('a',$,$,$,$,$,$,$);ENDSEC;END-ISO-10303-21;"
+    )
+    assert short_proj.kind == .RecordTooShort && short_proj.record_id == .Some(10u64)
+
+    // Short IFCRELAGGREGATES (5 attrs instead of >=6).
+    let short_rel = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#20=IFCRELAGGREGATES('r',$,$,$,#10);ENDSEC;END-ISO-10303-21;"
+    )
+    assert short_rel.kind == .RecordTooShort && short_rel.record_id == .Some(20u64)
+
+    // Short IFCUNITASSIGNMENT.
+    let short_ua = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#2=IFCUNITASSIGNMENT();#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);ENDSEC;END-ISO-10303-21;"
+    )
+    assert short_ua.kind == .RecordTooShort && short_ua.record_id == .Some(2u64)
+
+    // Short IFCSIUNIT.
+    let short_si = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);ENDSEC;END-ISO-10303-21;"
+    )
+    assert short_si.kind == .RecordTooShort && short_si.record_id == .Some(1u64)
+
+    // Short IFCCONVERSIONBASEDUNIT.
+    let short_conv = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCCONVERSIONBASEDUNIT(*,.LENGTHUNIT.,'FT');#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);ENDSEC;END-ISO-10303-21;"
+    )
+    assert short_conv.kind == .RecordTooShort && short_conv.record_id == .Some(1u64)
+
+    // Short IFCMEASUREWITHUNIT.
+    let short_mwu = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(1.));#2=IFCCONVERSIONBASEDUNIT(*,.LENGTHUNIT.,'FT',#1);#3=IFCUNITASSIGNMENT((#2));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#3);ENDSEC;END-ISO-10303-21;"
+    )
+    assert short_mwu.kind == .RecordTooShort && short_mwu.record_id == .Some(1u64)
+
+    // Short IFCSPACE (7 attrs instead of >=8).
+    let short_space = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#11=IFCSPACE('s',$,'S',$,$,$,$);#20=IFCRELAGGREGATES('r',$,$,$,#10,(#11));ENDSEC;END-ISO-10303-21;"
+    )
+    assert short_space.kind == .RecordTooShort && short_space.record_id == .Some(11u64)
+
+    // Short IFCBUILDINGSTOREY (9 attrs instead of >=10, missing Elevation).
+    let short_storey = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#11=IFCBUILDINGSTOREY('f',$,'F',$,$,$,$,$,.ELEMENT.);#20=IFCRELAGGREGATES('r',$,$,$,#10,(#11));ENDSEC;END-ISO-10303-21;"
+    )
+    assert short_storey.kind == .RecordTooShort && short_storey.record_id == .Some(11u64)
+}
+
+test "ifc spatial tree damaged refs cycles and two parents" {
+    // Missing RelatingObject ref.
+    let miss_rel = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#20=IFCRELAGGREGATES('r',$,$,$,#999,());ENDSEC;END-ISO-10303-21;"
+    )
+    assert miss_rel.kind == .MissingRef && miss_rel.record_id == .Some(20u64) && miss_rel.target_id == .Some(999u64)
+
+    // Missing RelatedObjects ref.
+    let miss_child = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#20=IFCRELAGGREGATES('r',$,$,$,#10,(#998));ENDSEC;END-ISO-10303-21;"
+    )
+    assert miss_child.kind == .MissingRef && miss_child.record_id == .Some(20u64) && miss_child.target_id == .Some(998u64)
+
+    // Missing ObjectPlacement ref.
+    let miss_place = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#11=IFCSITE('s',$,'S',$,$,#997,$,$);#20=IFCRELAGGREGATES('r',$,$,$,#10,(#11));ENDSEC;END-ISO-10303-21;"
+    )
+    assert miss_place.kind == .MissingRef && miss_place.record_id == .Some(11u64) && miss_place.target_id == .Some(997u64)
+
+    // Wrong entity for ObjectPlacement.
+    let wrong_place = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#11=IFCSITE('s',$,'S',$,$,#1,$,$);#20=IFCRELAGGREGATES('r',$,$,$,#10,(#11));ENDSEC;END-ISO-10303-21;"
+    )
+    assert wrong_place.kind == .WrongEntity && wrong_place.record_id == .Some(11u64) && wrong_place.target_id == .Some(1u64)
+
+    // Wrong entity for Representation.
+    let wrong_rep = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#11=IFCSITE('s',$,'S',$,$,$,#1,$);#20=IFCRELAGGREGATES('r',$,$,$,#10,(#11));ENDSEC;END-ISO-10303-21;"
+    )
+    assert wrong_rep.kind == .WrongEntity && wrong_rep.record_id == .Some(11u64) && wrong_rep.target_id == .Some(1u64)
+
+    // Non-spatial entity aggregating a spatial element.
+    let wall_parent = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#11=IFCWALL('w',$,'W',$,$,$,$,$);#12=IFCSPACE('s',$,'S',$,$,$,$,$);#20=IFCRELAGGREGATES('r',$,$,$,#11,(#12));ENDSEC;END-ISO-10303-21;"
+    )
+    assert wall_parent.kind == .WrongEntity && wall_parent.record_id == .Some(20u64) && wall_parent.target_id == .Some(11u64)
+
+    // Direct self-cycle on spatial element.
+    let self_cycle = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#11=IFCSITE('s',$,'S',$,$,$,$,$);#20=IFCRELAGGREGATES('r',$,$,$,#11,(#11));ENDSEC;END-ISO-10303-21;"
+    )
+    assert self_cycle.kind == .Cycle && self_cycle.record_id == .Some(20u64) && self_cycle.target_id == .Some(11u64)
+
+    // Detached 2-node spatial cycle (building <-> storey).
+    let detached_cycle = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#11=IFCBUILDING('b',$,'B',$,$,$,$,$);#12=IFCBUILDINGSTOREY('f',$,'F',$,$,$,$,$,.ELEMENT.,0.);#20=IFCRELAGGREGATES('r1',$,$,$,#11,(#12));#21=IFCRELAGGREGATES('r2',$,$,$,#12,(#11));ENDSEC;END-ISO-10303-21;"
+    )
+    assert detached_cycle.kind == .Cycle
+
+    // Cycle back to IFCPROJECT.
+    let proj_cycle = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#11=IFCSITE('s',$,'S',$,$,$,$,$);#20=IFCRELAGGREGATES('r1',$,$,$,#10,(#11));#21=IFCRELAGGREGATES('r2',$,$,$,#11,(#10));ENDSEC;END-ISO-10303-21;"
+    )
+    assert proj_cycle.kind == .Cycle && proj_cycle.record_id == .Some(21u64) && proj_cycle.target_id == .Some(10u64)
+
+    // Two parents across two IFCRELAGGREGATES.
+    let two_parents = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#11=IFCBUILDINGSTOREY('f1',$,'F1',$,$,$,$,$,.ELEMENT.,0.);#12=IFCBUILDINGSTOREY('f2',$,'F2',$,$,$,$,$,.ELEMENT.,3.);#13=IFCSPACE('s',$,'Room',$,$,$,$,$);#20=IFCRELAGGREGATES('r1',$,$,$,#10,(#11,#12));#21=IFCRELAGGREGATES('r2',$,$,$,#11,(#13));#22=IFCRELAGGREGATES('r3',$,$,$,#12,(#13));ENDSEC;END-ISO-10303-21;"
+    )
+    assert two_parents.kind == .MultipleParents && two_parents.record_id == .Some(13u64) && two_parents.target_id == .Some(12u64)
+
+    // Duplicate child in the same RelatedObjects list.
+    let dup_child = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#11=IFCSITE('s',$,'S',$,$,$,$,$);#20=IFCRELAGGREGATES('r1',$,$,$,#10,(#11,#11));ENDSEC;END-ISO-10303-21;"
+    )
+    assert dup_child.kind == .MultipleParents && dup_child.record_id == .Some(11u64)
+
+    // Unexpected value type (text Elevation).
+    let bad_elev = ifc_expect_err(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#2=IFCUNITASSIGNMENT((#1));#10=IFCPROJECT('a',$,$,$,$,$,$,$,#2);#11=IFCBUILDINGSTOREY('f',$,'F',$,$,$,$,$,.ELEMENT.,'high');#20=IFCRELAGGREGATES('r',$,$,$,#10,(#11));ENDSEC;END-ISO-10303-21;"
+    )
+    assert bad_elev.kind == .UnexpectedValue && bad_elev.record_id == .Some(11u64)
+}
+
+test "ifc sparse large record numbers use binary search lookup cleanly" {
+    let text = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1000000001=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#1000000002=IFCUNITASSIGNMENT((#1000000001));
+#2000000010=IFCPROJECT('p',$,'Sparse',$,$,$,$,$,#1000000002);
+#3000000020=IFCSITE('s',$,'Site',$,$,$,$,$);
+#4000000030=IFCRELAGGREGATES('r',$,$,$,#2000000010,(#3000000020));
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let file = read_step(text)?
+    let model = read_ifc_structure(file)?
+    assert model.project.id == 2000000010u64
+    assert model.elements.len() == 1u64
+    assert model.elements[0u64].id == 3000000020u64
+    assert model.elements[0u64].parent_id == 2000000010u64
+}
+
+priv fn ifc_make_large_building(floors: u64, rooms_per_floor: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity((floors * rooms_per_floor + floors + 10u64) * 80u64)
+    out.push_str("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n")
+    out.push_str("#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n")
+    out.push_str("#2=IFCUNITASSIGNMENT((#1));\n")
+    out.push_str("#3=IFCPROJECT('p',$,'Large',$,$,$,$,$,#2);\n")
+    out.push_str("#4=IFCSITE('s',$,'Site',$,$,$,$,$);\n")
+    out.push_str("#5=IFCBUILDING('b',$,'Building',$,$,$,$,$);\n")
+    out.push_str("#6=IFCRELAGGREGATES('rp',$,$,$,#3,(#4));\n")
+    out.push_str("#7=IFCRELAGGREGATES('rs',$,$,$,#4,(#5));\n")
+
+    let next_id: u64 = 10u64
+    let floor_ids: Vec<u64> = Vec.with_capacity<u64>(floors)
+    for f in 0u64..floors {
+        let fid = next_id
+        next_id += 1u64
+        floor_ids.push(fid)
+        out.push_str("#")
+        out.push_u64(fid)
+        out.push_str("=IFCBUILDINGSTOREY('f")
+        out.push_u64(f)
+        out.push_str("',$,'F")
+        out.push_u64(f)
+        out.push_str("',$,$,$,$,$,.ELEMENT.,")
+        out.push_u64(f * 3u64)
+        out.push_str(");\n")
+
+        let first_room = next_id
+        for r in 0u64..rooms_per_floor {
+            let rid = next_id
+            next_id += 1u64
+            out.push_str("#")
+            out.push_u64(rid)
+            out.push_str("=IFCSPACE('r")
+            out.push_u64(f)
+            out.push_str("_")
+            out.push_u64(r)
+            out.push_str("',$,'R")
+            out.push_u64(r)
+            out.push_str("',$,$,$,$,$);\n")
+        }
+
+        let rel_id = next_id
+        next_id += 1u64
+        out.push_str("#")
+        out.push_u64(rel_id)
+        out.push_str("=IFCRELAGGREGATES('rf")
+        out.push_u64(f)
+        out.push_str("',$,$,$,#")
+        out.push_u64(fid)
+        out.push_str(",(")
+        for r in 0u64..rooms_per_floor {
+            if r > 0u64 {
+                out.push_str(",")
+            }
+            out.push_str("#")
+            out.push_u64(first_room + r)
+        }
+        out.push_str("));\n")
+    }
+
+    let bldg_rel_id = next_id
+    out.push_str("#")
+    out.push_u64(bldg_rel_id)
+    out.push_str("=IFCRELAGGREGATES('rb',$,$,$,#5,(")
+    for f in 0u64..floors {
+        if f > 0u64 {
+            out.push_str(",")
+        }
+        out.push_str("#")
+        out.push_u64(floor_ids[f])
+    }
+    out.push_str("));\nENDSEC;\nEND-ISO-10303-21;\n")
+    out.to_str() ?? ""
+}
+
+test "ifc spatial tree scales linearly from 10000 to 100000 rooms" {
+    let text_10k = ifc_make_large_building(10u64, 1000u64)
+    let file_10k = read_step(text_10k)?
+    let text_100k = ifc_make_large_building(100u64, 1000u64)
+    let file_100k = read_step(text_100k)?
+
+    // Warm up once so both sizes use faulted heap pages instead of measuring one-time OS page faults.
+    let warm_10 = read_ifc_structure(file_10k)?
+    let warm_100 = read_ifc_structure(file_100k)?
+    assert warm_10.elements.len() == 2u64 + 10u64 + 10000u64
+    assert warm_100.elements.len() == 2u64 + 100u64 + 100000u64
+
+    let dt_10k: u64 = 0u64
+    let dt_100k: u64 = 0u64
+    for _ in 0u64..3u64 {
+        let t0 = std.perf.now_ns()
+        let m10 = read_ifc_structure(file_10k)?
+        let t1 = std.perf.now_ns()
+        assert m10.elements.len() == 10012u64
+        dt_10k += if t1 > t0 { t1 - t0 } else { 1u64 }
+
+        let t2 = std.perf.now_ns()
+        let m100 = read_ifc_structure(file_100k)?
+        let t3 = std.perf.now_ns()
+        assert m100.elements.len() == 100102u64
+        dt_100k += if t3 > t2 { t3 - t2 } else { 1u64 }
+    }
+
+    assert dt_100k <= dt_10k * 12u64
+}
+
+test "ifc4 skips ifc4x3-only spatial types and accepts grid or linear placements" {
+    let text = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#2=IFCUNITASSIGNMENT((#1));
+#3=IFCGRIDPLACEMENT($,$);
+#4=IFCLINEARPLACEMENT($,$,$);
+#10=IFCPROJECT('p',$,'P',$,$,$,$,$,#2);
+#11=IFCSITE('s',$,'Site',$,$,#3,$,$);
+#12=IFCSPACE('r',$,'Space',$,$,#4,$,$);
+#13=IFCBRIDGE('b',$,'BridgeInIfc4',$,$,$,$,$);
+#20=IFCRELAGGREGATES('r1',$,$,$,#10,(#11));
+#21=IFCRELAGGREGATES('r2',$,$,$,#11,(#12,#13));
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let file = read_step(text)?
+    let model = read_ifc_structure(file)?
+    assert model.elements.len() == 2u64
+    assert model.elements[0u64].id == 11u64 && model.elements[0u64].placement_id == .Some(3u64)
+    assert model.elements[1u64].id == 12u64 && model.elements[1u64].placement_id == .Some(4u64)
+}
+
+test "ifc deeply nested spaces do not overflow the stack" {
+    let depth: u64 = 2000u64
+    let out = std.bytes.Bytes.with_capacity(depth * 96u64)
+    out.push_str("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n")
+    out.push_str("#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n")
+    out.push_str("#2=IFCUNITASSIGNMENT((#1));\n")
+    out.push_str("#3=IFCPROJECT('p',$,'Deep',$,$,$,$,$,#2);\n")
+    for i in 0u64..depth {
+        let sid = 10u64 + i
+        let parent = if i == 0u64 { 3u64 } else { sid - 1u64 }
+        let rid = 100000u64 + i
+        out.push_str("#")
+        out.push_u64(sid)
+        out.push_str("=IFCSPACE('s")
+        out.push_u64(i)
+        out.push_str("',$,'S")
+        out.push_u64(i)
+        out.push_str("',$,$,$,$,$);\n#")
+        out.push_u64(rid)
+        out.push_str("=IFCRELAGGREGATES('r")
+        out.push_u64(i)
+        out.push_str("',$,$,$,#")
+        out.push_u64(parent)
+        out.push_str(",(#")
+        out.push_u64(sid)
+        out.push_str("));\n")
+    }
+    out.push_str("ENDSEC;\nEND-ISO-10303-21;\n")
+    let text = out.to_str() ?? ""
+    let file = read_step(text)?
+    let model = read_ifc_structure(file)?
+    assert model.elements.len() == depth
+    assert model.elements[0u64].parent_id == 3u64
+    assert model.elements[depth - 1u64].id == 10u64 + depth - 1u64
+    assert model.elements[depth - 1u64].parent_id == 10u64 + depth - 2u64
+}

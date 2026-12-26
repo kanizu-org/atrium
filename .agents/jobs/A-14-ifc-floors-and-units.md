@@ -1,9 +1,9 @@
 ---
 id: A-14
 title: plasma finds the floors, rooms and units in an IFC file
-status: open
+status: done
 waits_on:
-agent:
+agent: Antigravity, 2026-12-26T03:03:02Z
 ---
 
 # A-14: Find the floors, rooms and units in an IFC file
