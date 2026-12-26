@@ -54,7 +54,7 @@ priv fn properties_test_export(schema: str, length: str, area: str, choice: Prop
     let text = PROPERTIES_TEST_FILE.replace("SCHEMA'", "${schema}'").replace("(LENGTH,AREA,", "(${length},${area},")
     let file = plasma.read_step(std.bytes.of_str(text).view_of())?
     let place = PositionSource.RoughSite { site_id: .None, ifc2x3_longitude: .Some(.EastPositive) }
-    ifc_to_geojson(file, 0.01, 0.001, place, 9u8, choice)?
+    ifc_to_geojson(file, 0.01, 0.001, place, 9u8, choice, false)?
 }
 
 test "property sets come out by set and name, in metres and square metres" {

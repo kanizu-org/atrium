@@ -1,0 +1,245 @@
+namespace atrium
+
+// Made-up buildings, with numbers worked out by hand. Walls are 0.2 m thick:
+//
+//      +-------+
+//      |   C   |      E and F stand apart, turned by 30 degrees.
+//      +---+===+==+
+//      | A || B  |    D lies above A.
+//      +=+-+-----+
+
+// A file in the making, in metres that are written in the unit of the file.
+priv struct DoorTestFile {
+    records: str
+    next: u64
+    metres_per_unit: f64
+}
+
+const DOOR_TEST_METRE: str = "#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);"
+const DOOR_TEST_MILLI: str = "#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);"
+const DOOR_TEST_FOOT: str = "#1=IFCCONVERSIONBASEDUNIT(#18,.LENGTHUNIT.,'FOOT',#17);\n#17=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(0.3048),#16);\n#18=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);\n#16=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);"
+
+// Two floors in a project: `#10` at height 0 and `#11` at 3 m.
+priv fn door_test_file(unit: str, metres_per_unit: f64) -> DoorTestFile {
+    let file = DoorTestFile { records: "", next: 100u64, metres_per_unit }
+    let upper = 3.0 / metres_per_unit
+    file.records.push("${unit}\n#2=IFCUNITASSIGNMENT((#1));\n#3=IFCCARTESIANPOINT((0.,0.,0.));\n#4=IFCAXIS2PLACEMENT3D(#3,$,$);\n")
+    file.records.push("#5=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n#6=IFCLOCALPLACEMENT($,#4);\n#7=IFCDIRECTION((0.,0.,1.));\n")
+    file.records.push("#8=IFCPROJECT('P',$,'P',$,$,$,$,(#5),#2);\n#10=IFCBUILDINGSTOREY('L1',$,'L1',$,$,#6,$,$,.ELEMENT.,0.);\n#11=IFCBUILDINGSTOREY('L2',$,'L2',$,$,#6,$,$,.ELEMENT.,${upper});\n")
+    file.records.push("#12=IFCRELAGGREGATES('R1',$,$,$,#8,(#10,#11));\n")
+    file
+}
+
+// Adds a record and answers its number.
+priv fn DoorTestFile.add(mut file: DoorTestFile, record: str) -> u64 {
+    let id = file.next
+    file.next += 1u64
+    file.records.push("#${id}=${record};\n")
+    id
+}
+
+// A box from `(x, y)` with its sides turned by `turn` degrees around the origin, as a shape.
+priv fn DoorTestFile.shape(mut file: DoorTestFile, x: f64, y: f64, width: f64, depth: f64, low: f64, height: f64, turn: f64) -> u64 {
+    let u = file.metres_per_unit
+    let c = (turn * std.f64.PI / 180.0).cos()
+    let s = (turn * std.f64.PI / 180.0).sin()
+    let mx = x + width / 2.0
+    let my = y + depth / 2.0
+    let middle = file.add("IFCCARTESIANPOINT((${(mx * c - my * s) / u},${(mx * s + my * c) / u},${low / u}))")
+    let along = file.add("IFCDIRECTION((${c},${s},0.))")
+    let axes = file.add("IFCAXIS2PLACEMENT3D(#${middle},#7,#${along})")
+    let profile = file.add("IFCRECTANGLEPROFILEDEF(.AREA.,$,$,${width / u},${depth / u})")
+    let solid = file.add("IFCEXTRUDEDAREASOLID(#${profile},#${axes},#7,${height / u})")
+    let body = file.add("IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#${solid}))")
+    file.add("IFCPRODUCTDEFINITIONSHAPE($,$,(#${body}))")
+}
+
+priv fn DoorTestFile.room(mut file: DoorTestFile, name: str, floor: u64, shape: u64) -> u64 {
+    let room = file.add("IFCSPACE('${name}',$,'${name}',$,$,#6,#${shape},$,.ELEMENT.,.INTERNAL.,$)")
+    file.add("IFCRELAGGREGATES('R${room}',$,$,$,#${floor},(#${room}))")
+    room
+}
+
+// A door that fills an opening of this shape. `sizes` are its height and width as in the file.
+priv fn DoorTestFile.door(mut file: DoorTestFile, name: str, opening: u64, sizes: str) -> u64 {
+    let hole = file.add("IFCOPENINGELEMENT('O${name}',$,$,$,$,#6,#${opening},$)")
+    let door = file.add("IFCDOOR('${name}',$,'${name}',$,$,#6,$,$,${sizes})")
+    file.add("IFCRELFILLSELEMENT('F${name}',$,$,$,#${hole},#${door})")
+    door
+}
+
+priv fn DoorTestFile.tie(mut file: DoorTestFile, floor: u64, elements: str) {
+    let _ = file.add("IFCRELCONTAINEDINSPATIALSTRUCTURE('T${file.next}',$,$,$,(${elements}),#${floor})")
+}
+
+priv fn DoorTestFile.step(file: DoorTestFile, schema: str) -> plasma.StepFile fails { plasma.StepError } {
+    plasma.read_step(std.bytes.of_str("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('${schema}'));\nENDSEC;\nDATA;\n${file.records}ENDSEC;\nEND-ISO-10303-21;\n"))?
+}
+
+// The rooms A to D.
+priv fn DoorTestFile.rooms(mut file: DoorTestFile) -> [u64; 4] {
+    let a = file.shape(0.0, 0.0, 4.0, 3.0, 0.0, 2.8, 0.0)
+    let b = file.shape(4.2, 0.0, 3.8, 3.0, 0.0, 2.8, 0.0)
+    let c = file.shape(0.0, 3.2, 4.0, 2.8, 0.0, 2.8, 0.0)
+    let d = file.shape(0.0, 0.0, 4.0, 3.0, 3.0, 2.8, 0.0)
+    [file.room("A", 10u64, a), file.room("B", 10u64, b), file.room("C", 10u64, c), file.room("D", 11u64, d)]
+}
+
+priv fn door_test_read(file: plasma.StepFile) -> Vec<Door> fails { RoomsError } {
+    read_doors(file, read_building_rooms(file, 0.01, 0.001)?, 0.01)?
+}
+
+priv fn door_test_near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0e-6
+}
+
+priv fn door_test_stands(door: Door, x: f64, y: f64, along_x: f64, along_y: f64) -> bool {
+    door.position is DoorPosition.Known(p) && door_test_near(p.middle.x_m, x) && door_test_near(p.middle.y_m, y)
+        && door_test_near(p.along_x, along_x) && door_test_near(p.along_y, along_y)
+}
+
+test "doors find their rooms from the shapes beside them" {
+    let kinds: [(str, str, f64); 3] = [
+        ("IFC2X3", DOOR_TEST_MILLI, 0.001),
+        ("IFC4", DOOR_TEST_METRE, 1.0),
+        ("IFC4X3_ADD2", DOOR_TEST_FOOT, 0.3048),
+    ]
+    for kind in kinds {
+        let file = door_test_file(kind.1, kind.2)
+        file.rooms()
+        // Between A and B, narrower than its opening.
+        let between = file.shape(4.0, 1.0, 0.2, 1.0, 0.0, 2.1, 0.0)
+        let d1 = file.door("between", between, "${2.0 / kind.2},${0.9 / kind.2}")
+        // From A to the outside. The file leaves the sizes out.
+        let front = file.shape(1.0, -0.2, 1.2, 0.2, 0.0, 2.1, 0.0)
+        let d2 = file.door("front", front, "$,$")
+        // C on one side, A and B on the other.
+        let corner = file.shape(3.5, 3.0, 1.2, 0.2, 0.0, 2.1, 0.0)
+        let d3 = file.door("corner", corner, "$,0.")
+        // On the floor above, into the open air on both sides but for D.
+        let above = file.shape(1.0, 3.0, 1.0, 0.2, 3.0, 2.1, 0.0)
+        let d4 = file.door("above", above, "$,$")
+        file.tie(10u64, "#${d1},#${d2},#${d3}")
+        file.tie(11u64, "#${d4}")
+
+        let doors = door_test_read(file.step(kind.0)?)?
+        assert doors.len() == 4u64
+        for door in doors {
+            assert door.rooms_from == DoorRoomsSource.Shapes
+        }
+        assert doors[0u64].rooms == ["A", "B"] && doors[0u64].floor == .Some(0u64)
+        assert door_test_stands(doors[0u64], 4.1, 1.5, 0.0, 1.0)
+        assert doors[0u64].width_m is .Some(w) && door_test_near(w, 0.9)
+        assert doors[0u64].height_m is .Some(h) && door_test_near(h, 2.0)
+        assert doors[0u64].position is DoorPosition.Known(p) && p.source == .Opening && door_test_near(p.thickness_m, 0.2)
+
+        assert doors[1u64].rooms == ["A"]
+        assert door_test_stands(doors[1u64], 1.6, -0.1, 1.0, 0.0)
+        assert doors[1u64].width_m is .Some(w) && door_test_near(w, 1.2)
+        assert doors[1u64].height_m is .Some(h) && door_test_near(h, 2.1)
+
+        assert doors[2u64].rooms == ["A", "B", "C"]
+        assert doors[2u64].width_m is .Some(w) && door_test_near(w, 1.2)
+
+        assert doors[3u64].rooms == ["D"] && doors[3u64].floor == .Some(1u64)
+        assert doors[3u64].position is DoorPosition.Known(p) && door_test_near(p.lowest_height_m, 3.0)
+    }
+}
+
+test "doors stand right in a slanted wall" {
+    let file = door_test_file(DOOR_TEST_MILLI, 0.001)
+    let e = file.shape(20.0, 0.0, 4.0, 3.0, 0.0, 2.8, 30.0)
+    let f = file.shape(24.2, 0.0, 4.0, 3.0, 0.0, 2.8, 30.0)
+    file.room("E", 10u64, e)
+    file.room("F", 10u64, f)
+    let opening = file.shape(24.0, 1.0, 0.2, 1.0, 0.0, 2.1, 30.0)
+    file.door("slanted", opening, "$,$")
+    let doors = door_test_read(file.step("IFC4")?)?
+    assert doors[0u64].rooms == ["E", "F"] && doors[0u64].floor is .None
+    // (24.1, 1.5) turned by 30 degrees. The wall runs across that direction.
+    let c = 3.0f64.sqrt() / 2.0
+    assert door_test_stands(doors[0u64], 24.1 * c - 0.75, 12.05 + 1.5 * c, 0.5, -c)
+}
+
+test "doors take their rooms from space boundaries first" {
+    let file = door_test_file(DOOR_TEST_METRE, 1.0)
+    let rooms = file.rooms()
+    let shape = file.shape(4.0, 1.0, 0.2, 1.0, 0.0, 2.1, 0.0)
+    let first = file.door("first", shape, "$,$")
+    let second = file.door("second", shape, "$,$")
+    let third = file.door("third", shape, "$,$")
+    // The same room twice, and in another order than the rooms.
+    for name in ["IFCRELSPACEBOUNDARY", "IFCRELSPACEBOUNDARY1STLEVEL", "IFCRELSPACEBOUNDARY2NDLEVEL"] {
+        file.add("${name}('B${file.next}',$,$,$,#${rooms[2u64]},#${first},$,.PHYSICAL.,.INTERNAL.)")
+    }
+    file.add("IFCRELSPACEBOUNDARY('B1',$,$,$,#${rooms[0u64]},#${first},$,.PHYSICAL.,.INTERNAL.)")
+    file.add("IFCRELSPACEBOUNDARY('B2',$,$,$,#${rooms[3u64]},#${second},$,.PHYSICAL.,.INTERNAL.)")
+    // A boundary with something that is no room, and one with nothing.
+    file.add("IFCRELSPACEBOUNDARY('B3',$,$,$,#10,#${third},$,.PHYSICAL.,.INTERNAL.)")
+    file.add("IFCRELSPACEBOUNDARY('B4',$,$,$,#${rooms[3u64]},$,$,.VIRTUAL.,.INTERNAL.)")
+    let doors = door_test_read(file.step("IFC4")?)?
+    assert doors[0u64].rooms == ["A", "C"] && doors[0u64].rooms_from == .Boundaries
+    assert doors[1u64].rooms == ["D"] && doors[1u64].rooms_from == .Boundaries
+    assert doors[2u64].rooms == ["A", "B"] && doors[2u64].rooms_from == .Shapes
+}
+
+test "doors without an opening use their own shape, or say why they have no place" {
+    let file = door_test_file(DOOR_TEST_FOOT, 0.3048)
+    file.rooms()
+    // Part of a curtain wall on the first floor.
+    let leaf = file.shape(4.02, 1.0, 0.16, 1.0, 0.0, 2.1, 0.0)
+    let glass = file.add("IFCDOOR('glass',$,$,$,$,#6,#${leaf},$,$,$)")
+    let wall = file.add("IFCCURTAINWALL('W',$,$,$,$,#6,$,$)")
+    file.add("IFCRELAGGREGATES('RW',$,$,$,#${wall},(#${glass}))")
+    file.tie(10u64, "#${wall}")
+    file.add("IFCDOOR('bare',$,$,$,$,#6,$,$,${2.0f64 / 0.3048},${1.0f64 / 0.3048})")
+    // Its opening has no shape, but it has one.
+    let hole = file.add("IFCOPENINGELEMENT('O',$,$,$,$,#6,$,$)")
+    let own = file.add("IFCDOORSTANDARDCASE('own',$,$,$,$,#6,#${leaf},$,$,$)")
+    file.add("IFCRELFILLSELEMENT('F',$,$,$,#${hole},#${own})")
+    // A record that ends too soon.
+    file.add("IFCDOOR('short',$,'short')")
+
+    let doors = door_test_read(file.step("IFC4")?)?
+    assert doors.len() == 4u64
+    assert doors[0u64].floor == .Some(0u64) && doors[0u64].rooms == ["A", "B"]
+    assert door_test_stands(doors[0u64], 4.1, 1.5, 0.0, 1.0)
+    assert doors[0u64].position is DoorPosition.Known(p) && p.source == .Shape
+    assert doors[1u64].position == DoorPosition.Missing { reason: "no_representation" }
+    assert doors[1u64].width_m is .Some(w) && door_test_near(w, 1.0)
+    assert doors[1u64].rooms.is_empty() && doors[1u64].rooms_from == .Nothing
+    assert doors[2u64].position is DoorPosition.Known(p) && p.source == .Shape
+    assert doors[3u64].position == DoorPosition.Missing { reason: "record_too_short" } && doors[3u64].width_m is .None
+}
+
+test "doors come behind the rooms of their floor in GeoJSON, as points" {
+    let file = door_test_file(DOOR_TEST_METRE, 1.0)
+    file.rooms()
+    let shape = file.shape(4.0, 1.0, 0.2, 1.0, 0.0, 2.1, 0.0)
+    let first = file.door("first", shape, "2.,0.9")
+    let bare = file.add("IFCDOOR('bare',$,$,$,$,#6,$,$,$,$)")
+    file.tie(11u64, "#${first}")
+    let step = file.step("IFC4")?
+    let grid = transfuse.UtmZone.from_wgs84_epsg(32631u32)?.projection()
+    let place = PositionSource.Caller {
+        transform: transfuse.Similarity2D { tx: 499995.9, ty: 0.0, rotation_rad: 0.0, scale: 1.0 },
+        projection: grid,
+    }
+    let plain = ifc_to_geojson(step, 0.01, 0.001, place.clone(), 6u8, .Nothing, false)?
+    assert !plain.geojson.contains("door") && plain.door_count == 0u64
+    let result = ifc_to_geojson(step, 0.01, 0.001, place, 6u8, .Nothing, true)?
+    assert result.door_count == 2u64 && result.doors_from_shapes == 1u64 && result.doors_from_boundaries == 0u64
+    assert result.missing_doors == [MissingDoorReport { id: bare, global_id: "bare", name: .None, reason: "no_representation" }]
+    // The door's middle comes to lie on the central meridian of zone 31, 1.5 m north of the equator.
+    let point = "{\"type\":\"Feature\",\"id\":\"first\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[3,0.000014]},\"properties\":{\"kind\":\"door\",\"name\":\"first\",\"elevation_m\":0,\"floor_id\":\"L2\",\"width_m\":0.9,\"height_m\":2.0,\"rooms\":[\"A\",\"B\"],\"rooms_from\":\"shapes\",\"place_from\":\"opening\",\"position\":\"caller\"}}"
+    assert result.geojson.contains(point)
+    let none = "\"id\":\"bare\",\"geometry\":null,\"properties\":{\"kind\":\"door\",\"name\":null,\"elevation_m\":null,\"floor_id\":null,\"width_m\":null,\"height_m\":null,\"rooms\":[],\"rooms_from\":\"none\",\"place_from\":\"no_representation\",\"position\":\"caller\"}"
+    assert result.geojson.contains(none)
+    let order = ["\"id\":\"L1\"", "\"id\":\"C\"", "\"id\":\"L2\"", "\"id\":\"D\"", "\"id\":\"first\"", "\"id\":\"bare\""]
+    let last = 0u64
+    for id in order {
+        let at = result.geojson.find(id) ?? 0u64
+        assert at > last
+        last = at
+    }
+}

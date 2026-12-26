@@ -1,0 +1,478 @@
+namespace atrium
+
+// Doors, and the rooms that they connect.
+//
+// A door mostly fills an opening in a wall, and the opening's shape seen from above says where the
+// door is, which way the wall runs and how thick it is. Which rooms a door connects stands in the file
+// as space boundaries, or else comes from the rooms' shapes on both sides of the opening.
+
+/// Where the rooms of a door come from.
+@derive(Copy, Eq, Show)
+pub enum DoorRoomsSource {
+    /// The file's space boundaries that name the door.
+    Boundaries
+    /// The rooms that hold a point just beyond the opening.
+    Shapes
+    /// Neither names a room.
+    Nothing
+}
+
+/// What a door's place was taken from.
+@derive(Copy, Eq, Show)
+pub enum DoorPlaceSource {
+    /// The opening that the door fills.
+    Opening
+    /// The door's own shape: it fills no opening, or one whose shape can't be read.
+    Shape
+}
+
+/// Where a door stands, in project coordinates in metres.
+@derive(Eq, Show)
+pub struct DoorPlace {
+    pub source: DoorPlaceSource
+    /// The middle of the opening, seen from above.
+    pub middle: RoomPoint2D
+    /// The direction in which the wall runs, 1 long, with `along_x` above 0, or 0 and `along_y` 1.
+    pub along_x: f64
+    pub along_y: f64
+    /// Size of the opening along the wall and across it, seen from above.
+    pub length_m: f64
+    pub thickness_m: f64
+    /// Height of the opening's lower edge.
+    pub lowest_height_m: f64
+    /// Height of its upper edge, or `.None` if the shape has no height.
+    pub highest_height_m: Option<f64>
+}
+
+/// Either where a door stands or the reason why that can't be told.
+@derive(Eq, Show)
+pub enum DoorPosition {
+    Known(DoorPlace)
+    /// `reason` is a tag as in `RoomShape.Missing`.
+    Missing { reason: str }
+}
+
+/// One door (`IFCDOOR` or `IFCDOORSTANDARDCASE`).
+@derive(Eq, Show)
+pub struct Door {
+    /// STEP record number (`#id`).
+    pub id: u64
+    /// `GlobalId` (attribute 1), or empty if it isn't a text.
+    pub global_id: str
+    /// `Name` (attribute 3), or `.None`.
+    pub name: Option<str>
+    /// Position in `BuildingRooms.floors` of the floor that the file ties the door to, or that it ties
+    /// the curtain wall around the door to.
+    pub floor: Option<u64>
+    pub position: DoorPosition
+    /// `OverallWidth`, or else the length of the opening.
+    pub width_m: Option<f64>
+    /// `OverallHeight`, or else the height of the opening.
+    pub height_m: Option<f64>
+    /// `GlobalId`s of the rooms that the door connects, in the order of `BuildingRooms`. One room means
+    /// that the door leads outside or to a space that isn't in the file. There can be more than two.
+    pub rooms: Vec<str>
+    pub rooms_from: DoorRoomsSource
+}
+
+/// How far beyond each face of an opening `read_doors` looks for a room.
+pub const DOOR_REACH_M: f64 = 0.05
+
+/// Up to this height above its lowest point, a room without a known height counts as being there.
+pub const DOOR_ROOM_HEIGHT_M: f64 = 2.5
+
+// At which parts of an opening's length to look for rooms. The outer ones find a room that has only a
+// corner at the door.
+const DOOR_LOOK_AT: [f64; 3] = [0.1, 0.5, 0.9]
+
+// Height above the lower edge at which to look for rooms, if nothing says how high a door is.
+const DOOR_LOOK_HEIGHT_M: f64 = 1.0
+
+/// Reads all doors of a file, in file order, and finds the rooms that each connects.
+///
+/// - `rooms`: what `read_building_rooms` made of the same file.
+/// - `max_arc_sagitta_m`: as for `read_building_rooms`.
+///
+/// A record that doesn't have the form of the standard costs a detail and not the file: a door without
+/// a readable shape is there with `DoorPosition.Missing`.
+pub fn read_doors(file: plasma.StepFile, rooms: BuildingRooms, max_arc_sagitta_m: f64) -> Vec<Door> fails { RoomsError } {
+    if !max_arc_sagitta_m.is_finite() || max_arc_sagitta_m <= 0.0 {
+        fail RoomsError.InvalidOptions { detail: "max_arc_sagitta_m must be finite and > 0" }
+    }
+    let units = try { plasma.read_ifc_units(file)? } catch { e => fail RoomsError.Ifc(e) }
+    let options = OutlineOptions {
+        curves: plasma.IfcOutlineOptions {
+            max_arc_sagitta: max_arc_sagitta_m / units.metres_per_length_unit,
+            radians_per_angle_unit: units.radians_per_angle_unit,
+        },
+        metres_per_unit: units.metres_per_length_unit,
+        // Nothing is joined here.
+        grid_m: 0.0,
+    }
+
+    let list = door_room_list(rooms)
+    let ties = door_ties(file, rooms, list)
+    let index = door_room_index(rooms, list)
+    let placements = plasma.IfcPlacementCache.new()
+    let doors = Vec.with_capacity<Door>(ties.ids.len())
+    for i in 0u64..ties.ids.len() {
+        let id = ties.ids[i]
+        let entity = file.find(id) ?? { continue }
+        let values = entity.records[0u64].values.view_of()
+        let position = door_position(file, id, ties.openings[i], options, mut placements)
+        let height_m = door_size(values, 8u64, options.metres_per_unit)
+        let width_m = door_size(values, 9u64, options.metres_per_unit)
+        if position is DoorPosition.Known(place) {
+            if width_m is .None {
+                width_m = .Some(place.length_m)
+            }
+            if height_m is .None && place.highest_height_m is .Some(top) && top > place.lowest_height_m {
+                height_m = .Some(top - place.lowest_height_m)
+            }
+        }
+
+        let found = ties.rooms[i].clone()
+        let rooms_from = DoorRoomsSource.Boundaries
+        if found.is_empty() && position is DoorPosition.Known(place) {
+            found = door_rooms_beside(place, height_m, index)
+            rooms_from = DoorRoomsSource.Shapes
+        }
+        if found.is_empty() {
+            rooms_from = DoorRoomsSource.Nothing
+        }
+        found.sort_u64()
+        found.dedup()
+        doors.push(Door {
+            id,
+            global_id: door_text(values, 0u64) ?? "",
+            name: door_text(values, 2u64),
+            floor: ties.floors[i],
+            position,
+            width_m,
+            height_m,
+            rooms: found.map({ r => door_room(rooms, list[r]).global_id.clone() }),
+            rooms_from,
+        })
+    }
+    doors
+}
+
+// --- Rooms ---
+
+// Where a room stands in `BuildingRooms`. Those without a floor have `floor` after the last one.
+@derive(Copy)
+priv struct DoorRoomSpot {
+    floor: u64
+    room: u64
+}
+
+priv fn door_room_list(rooms: BuildingRooms) -> Vec<DoorRoomSpot> {
+    let list = Vec.with_capacity<DoorRoomSpot>(rooms.room_count())
+    for f in 0u64..rooms.floors.len() {
+        for r in 0u64..rooms.floors[f].rooms.len() {
+            list.push(DoorRoomSpot { floor: f, room: r })
+        }
+    }
+    for r in 0u64..rooms.unfloored_rooms.len() {
+        list.push(DoorRoomSpot { floor: rooms.floors.len(), room: r })
+    }
+    list
+}
+
+priv fn door_room(rooms: BuildingRooms, spot: DoorRoomSpot) -> view Room from { rooms } {
+    if spot.floor < rooms.floors.len() { rooms.floors[spot.floor].rooms[spot.room] } else { rooms.unfloored_rooms[spot.room] }
+}
+
+// The outlines of all rooms that have one, to find those at a point.
+priv struct DoorRoomIndex {
+    areas: Option<marrow.AreaIndex>
+    // For each area, the room's position in the list, and its heights.
+    rooms: Vec<u64>
+    lowest: Vec<f64>
+    highest: Vec<f64>
+}
+
+priv fn door_room_index(rooms: BuildingRooms, list: [DoorRoomSpot]) -> DoorRoomIndex {
+    let points: Vec<marrow.Point2> = []
+    let ring_ends: Vec<u64> = []
+    let area_ends: Vec<u64> = []
+    let numbers: Vec<u64> = []
+    let lowest: Vec<f64> = []
+    let highest: Vec<f64> = []
+    for i in 0u64..list.len() {
+        let before = ring_ends.len()
+        if door_room(rooms, list[i]).shape is RoomShape.Outline(o) {
+            for polygon in o.polygons {
+                if outline_push_ring(polygon.outer, mut points, mut ring_ends) {
+                    for hole in polygon.holes {
+                        outline_push_ring(hole, mut points, mut ring_ends)
+                    }
+                }
+            }
+            if ring_ends.len() > before {
+                area_ends.push(ring_ends.len())
+                numbers.push(i)
+                lowest.push(o.lowest_height_m)
+                highest.push(o.highest_height_m ?? o.lowest_height_m + DOOR_ROOM_HEIGHT_M)
+            }
+        }
+    }
+    // Joined outlines have only numbers that the index takes.
+    let areas = (try marrow.AreaIndex.build(points, ring_ends, area_ends)).ok()
+    DoorRoomIndex { areas, rooms: numbers, lowest, highest }
+}
+
+// The rooms that hold a point just beyond either face of an opening, at half the door's height.
+priv fn door_rooms_beside(place: DoorPlace, height_m: Option<f64>, index: DoorRoomIndex) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let z = place.lowest_height_m + match height_m {
+        .Some(h) => h / 2.0,
+        .None => DOOR_LOOK_HEIGHT_M,
+    }
+    let across = place.thickness_m / 2.0 + DOOR_REACH_M
+    for side in [-across, across] {
+        for part in DOOR_LOOK_AT {
+            let along = (part - 0.5) * place.length_m
+            let p = marrow.Point2 {
+                x: place.middle.x_m + place.along_x * along - place.along_y * side,
+                y: place.middle.y_m + place.along_y * along + place.along_x * side,
+            }
+            for area in door_areas_at(index, p) {
+                if index.lowest[area] <= z && z <= index.highest[area] {
+                    found.push(index.rooms[area])
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn door_areas_at(index: DoorRoomIndex, p: marrow.Point2) -> Vec<u64> {
+    if index.areas is .Some(areas) { areas.all_at(p) } else { [] }
+}
+
+// --- Records ---
+
+// What the file's relations say of each door, by the door's position in `ids`.
+priv struct DoorTies {
+    ids: Vec<u64>
+    openings: Vec<Option<u64>>
+    floors: Vec<Option<u64>>
+    // Positions in the list of rooms, from the space boundaries.
+    rooms: Vec<Vec<u64>>
+}
+
+priv fn door_ties(file: plasma.StepFile, rooms: BuildingRooms, list: [DoorRoomSpot]) -> DoorTies {
+    let ids: Vec<u64> = []
+    let position = Map.new<u64, u64>()
+    for entity in file.entities {
+        if entity.records.len() == 1u64 && (entity.records[0u64].name == "IFCDOOR" || entity.records[0u64].name == "IFCDOORSTANDARDCASE") {
+            position.insert(entity.id, ids.len())
+            ids.push(entity.id)
+        }
+    }
+    let room_position = Map.new<u64, u64>()
+    let floor_of = Map.new<u64, u64>()
+    for i in 0u64..rooms.floors.len() {
+        floor_of.insert(rooms.floors[i].id, i)
+    }
+    for i in 0u64..list.len() {
+        room_position.insert(door_room(rooms, list[i]).id, i)
+        if list[i].floor < rooms.floors.len() {
+            floor_of.insert(door_room(rooms, list[i]).id, list[i].floor)
+        }
+    }
+
+    let openings: Vec<Option<u64>> = ids.map({ _ => Option.None<u64> })
+    let found: Vec<Vec<u64>> = ids.map({ _ => Vec.new<u64>() })
+    // The floor that things are tied to, and the whole that they are part of.
+    let tied = Map.new<u64, u64>()
+    let whole_of = Map.new<u64, u64>()
+    for entity in file.entities {
+        if entity.records.len() != 1u64 || entity.records[0u64].values.len() < 6u64 {
+            continue
+        }
+        let name: view str = entity.records[0u64].name
+        let fifth = entity.records[0u64].values[4u64]
+        let sixth = entity.records[0u64].values[5u64]
+        if name == "IFCRELFILLSELEMENT" {
+            if fifth is .Ref(opening) && sixth is .Ref(door) && position.lookup(door) is .Some(i) {
+                openings[i] = .Some(opening)
+            }
+        } else if name == "IFCRELSPACEBOUNDARY" || name == "IFCRELSPACEBOUNDARY1STLEVEL" || name == "IFCRELSPACEBOUNDARY2NDLEVEL" {
+            if fifth is .Ref(space) && sixth is .Ref(door) && position.lookup(door) is .Some(i) && room_position.lookup(space) is .Some(room) {
+                found[i].push(room)
+            }
+        } else if name == "IFCRELCONTAINEDINSPATIALSTRUCTURE" {
+            if fifth is .List(items) && sixth is .Ref(place) && floor_of.lookup(place) is .Some(floor) {
+                for item in items {
+                    if item is .Ref(id) {
+                        tied.insert(id, floor)
+                    }
+                }
+            }
+        } else if name == "IFCRELAGGREGATES" {
+            if fifth is .Ref(whole) && sixth is .List(items) {
+                for item in items {
+                    if item is .Ref(id) {
+                        whole_of.insert(id, whole)
+                    }
+                }
+            }
+        }
+    }
+
+    let floors = ids.map({ id =>
+        let at = id
+        let floor = tied.lookup(at)
+        // A door in a curtain wall is a part of it. The limit ends a circle.
+        for _ in 0u64..plasma.STEP_MAX_DEPTH {
+            if floor is .Some(_) {
+                break
+            }
+            at = whole_of.lookup(at) ?? { break }
+            floor = tied.lookup(at)
+        }
+        floor
+    })
+    DoorTies { ids, openings, floors, rooms: found }
+}
+
+priv fn door_text(values: [plasma.StepValue], at: u64) -> Option<str> {
+    if values.len() > at && values[at] is .Text(text) { .Some(text.clone()) } else { .None }
+}
+
+// A width or height in metres. Zero and less is as good as none.
+priv fn door_size(values: [plasma.StepValue], at: u64, metres_per_unit: f64) -> Option<f64> {
+    if values.len() <= at {
+        return .None
+    }
+    let size = match values[at] {
+        .Real(size) => size * metres_per_unit,
+        .Integer(size) => size.to_f64() * metres_per_unit,
+        _ => return .None,
+    }
+    if size.is_finite() && size > 0.0 { .Some(size) } else { .None }
+}
+
+// --- Place ---
+
+priv fn door_position(
+    file: plasma.StepFile,
+    door: u64,
+    opening: Option<u64>,
+    options: OutlineOptions,
+    mut placements: plasma.IfcPlacementCache,
+) -> DoorPosition {
+    let why: Option<str> = .None
+    if opening is .Some(id) {
+        match door_place(read_product_shape(file, id, options, mut placements), .Opening) {
+            DoorPosition.Known(place) => return DoorPosition.Known(place),
+            DoorPosition.Missing { reason } => why = .Some(reason.clone()),
+        }
+    }
+    match door_place(read_product_shape(file, door, options, mut placements), .Shape) {
+        DoorPosition.Known(place) => DoorPosition.Known(place),
+        DoorPosition.Missing { reason } => DoorPosition.Missing { reason: why ?? reason.clone() },
+    }
+}
+
+// The place of a shape: the smallest rectangle around it, seen from above. Its long side runs along the
+// wall.
+priv fn door_place(shape: RoomShape, source: DoorPlaceSource) -> DoorPosition {
+    let outline = match shape {
+        RoomShape.Outline(o) => o,
+        RoomShape.Missing { reason } => return DoorPosition.Missing { reason: reason.clone() },
+    }
+    let points: Vec<RoomPoint2D> = []
+    for polygon in outline.polygons {
+        for p in polygon.outer {
+            if !p.x_m.is_finite() || !p.y_m.is_finite() {
+                return DoorPosition.Missing { reason: "coordinates_out_of_range" }
+            }
+            points.push(p)
+        }
+    }
+    let hull = door_hull(points)
+    let best: Option<DoorPlace> = .None
+    let best_size = std.f64.INFINITY
+    for i in 0u64..hull.len() {
+        let a = hull[i]
+        let b = hull[(i + 1u64) % hull.len()]
+        let side = (b.x_m - a.x_m).hypot(b.y_m - a.y_m)
+        if !(side > 0.0) {
+            continue
+        }
+        let ux = (b.x_m - a.x_m) / side
+        let uy = (b.y_m - a.y_m) / side
+        // How far the shape goes along this side and across it, from the corner `a`.
+        let low = 0.0
+        let high = 0.0
+        let depth = 0.0
+        for p in hull {
+            let along = (p.x_m - a.x_m) * ux + (p.y_m - a.y_m) * uy
+            low = std.num.min(low, along)
+            high = std.num.max(high, along)
+            depth = std.num.max(depth, (p.y_m - a.y_m) * ux - (p.x_m - a.x_m) * uy)
+        }
+        let length = high - low
+        if !(length * depth < best_size) {
+            continue
+        }
+        best_size = length * depth
+        let turned = length < depth
+        let (along_x, along_y) = if turned { (-uy, ux) } else { (ux, uy) }
+        let back = along_x < 0.0 || along_x == 0.0 && along_y < 0.0
+        best = .Some(DoorPlace {
+            source,
+            middle: RoomPoint2D {
+                x_m: a.x_m + ux * (low + high) / 2.0 - uy * depth / 2.0,
+                y_m: a.y_m + uy * (low + high) / 2.0 + ux * depth / 2.0,
+            },
+            along_x: if back { -along_x } else { along_x },
+            along_y: if back { -along_y } else { along_y },
+            length_m: std.num.max(length, depth),
+            thickness_m: std.num.min(length, depth),
+            lowest_height_m: outline.lowest_height_m,
+            highest_height_m: outline.highest_height_m,
+        })
+    }
+    match best {
+        .Some(place) => DoorPosition.Known(place),
+        .None => DoorPosition.Missing { reason: "degenerate_shape" },
+    }
+}
+
+// The corners of the convex shape around some points, counter-clockwise.
+priv fn door_hull(points: Vec<RoomPoint2D>) -> Vec<RoomPoint2D> {
+    let sorted = points.clone()
+    sorted.sort_by({ a, b =>
+        if a == b {
+            Ordering.Equal
+        } else if a.x_m < b.x_m || a.x_m == b.x_m && a.y_m < b.y_m {
+            Ordering.Less
+        } else {
+            Ordering.Greater
+        }
+    })
+    let hull: Vec<RoomPoint2D> = []
+    // The lower side from left to right, and then the upper one back.
+    for _ in 0u64..2u64 {
+        let start = hull.len()
+        for p in sorted {
+            while hull.len() >= start + 2u64 {
+                let a = hull[hull.len() - 2u64]
+                let b = hull[hull.len() - 1u64]
+                if (b.x_m - a.x_m) * (p.y_m - a.y_m) - (b.y_m - a.y_m) * (p.x_m - a.x_m) > 0.0 {
+                    break
+                }
+                hull.truncate(hull.len() - 1u64)
+            }
+            hull.push(p)
+        }
+        // The last corner is the first one of the other side.
+        hull.truncate(std.num.max(hull.len(), 1u64) - 1u64)
+        sorted.reverse()
+    }
+    hull
+}

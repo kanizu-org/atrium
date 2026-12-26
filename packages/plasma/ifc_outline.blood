@@ -68,6 +68,9 @@ pub struct IfcRoomOutline {
     pub polygons: Vec<IfcPolygon2D>
     /// Lowest project Z coordinate over the shape, in the file's own length unit.
     pub min_z: f64
+    /// Highest project Z coordinate over the shape, in the same unit, before any clipping. `.None` for a
+    /// `'FootPrint'`, which has no height.
+    pub max_z: Option<f64>
 }
 
 /// What went wrong when extracting a room outline from an IFC shape.
@@ -119,7 +122,9 @@ pub struct IfcOutlineError {
 /// at `shape_id`) seen from above, placed by `placement` (`IfcTransform` from `ifc_place.blood`).
 ///
 /// - Coordinates and `min_z` are in project X/Y/Z in the file's own length unit.
-/// - Prefers `'FootPrint'` if one is present and usable, otherwise falls back to `'Body'`.
+/// - Prefers `'FootPrint'` if one is present and usable, otherwise falls back to `'Body'`. A shape without
+///   a `'Body'` has its `'Reference'` read in its place: IFC4 files write openings that way, when they are
+///   cut out of the walls already.
 /// - Every returned polygon has a counter-clockwise `outer` ring and clockwise `holes`.
 /// - Multiple items produce multiple polygons (not joined, may overlap).
 /// - An upright profile that is pushed sideways gives the parallelogram that it covers from above.
@@ -156,6 +161,7 @@ pub fn read_ifc_room_outline(
 
     let footprint_reps: Vec<u64> = []
     let body_reps: Vec<u64> = []
+    let reference_reps: Vec<u64> = []
     for rid in rep_ids {
         let rep_ent = file.find(rid) ?? {
             fail ifc_outline_ref_err(.MissingRef, shape_id, rid, "Representations")
@@ -172,8 +178,13 @@ pub fn read_ifc_room_outline(
                 footprint_reps.push(rid)
             } else if ifc_outline_eq_ascii_ci(ident, "body") {
                 body_reps.push(rid)
+            } else if ifc_outline_eq_ascii_ci(ident, "reference") {
+                reference_reps.push(rid)
             }
         }
+    }
+    if body_reps.is_empty() {
+        body_reps = reference_reps
     }
 
     // 1. Try 'FootPrint' representations first.
@@ -222,6 +233,7 @@ priv struct IfcOutlineBodyAcc {
     polygons: Vec<IfcPolygon2D>
     has_z: bool
     min_z: f64
+    max_z: f64
     was_clipped: bool
 }
 
@@ -1303,6 +1315,7 @@ priv fn ifc_outline_read_footprint_rep(
         kind: .Footprint,
         polygons: move polygons,
         min_z: acc.min_z,
+        max_z: .None,
     }
 }
 
@@ -1404,6 +1417,7 @@ priv fn ifc_outline_read_body_rep(
         polygons: [],
         has_z: false,
         min_z: 0.0,
+        max_z: 0.0,
         was_clipped: false,
     }
     let visiting = Set.new<u64>()
@@ -1417,7 +1431,14 @@ priv fn ifc_outline_read_body_rep(
         kind: if acc.was_clipped { .Uncut } else { .Body },
         polygons: move acc.polygons,
         min_z: acc.min_z,
+        max_z: .Some(acc.max_z),
     }
+}
+
+priv fn ifc_outline_record_heights(mut acc: IfcOutlineBodyAcc, low: f64, high: f64) {
+    acc.min_z = if acc.has_z { std.num.min(acc.min_z, low) } else { low }
+    acc.max_z = if acc.has_z { std.num.max(acc.max_z, high) } else { high }
+    acc.has_z = true
 }
 
 priv fn ifc_outline_collect_body_item(
@@ -1550,14 +1571,10 @@ priv fn ifc_outline_read_extruded_solid(
         fail ifc_outline_err(.TiltedShape, id, "IFCEXTRUDEDAREASOLID extrusion is tilted")
     }
 
-    // 3. Lowest height over both caps of the extrusion.
+    // 3. Heights of both caps of the extrusion.
     let z0 = to_project.origin.z
     let z1 = z0 + offset_proj.z
-    let solid_min_z = if z0 < z1 { z0 } else { z1 }
-    if !acc.has_z || solid_min_z < acc.min_z {
-        acc.min_z = solid_min_z
-        acc.has_z = true
-    }
+    ifc_outline_record_heights(mut acc, std.num.min(z0, z1), std.num.max(z0, z1))
 
     // 4. Read profile into project XY polygon with holes (outer CCW, holes CW).
     let poly = ifc_outline_read_profile(file, profile_id, id, to_project, options)?
@@ -1716,6 +1733,7 @@ priv fn ifc_outline_read_upright_solid(
     let from = first
     let to = first
     let low = first.z
+    let high = first.z
     for local in profile.outer {
         let p = to_project.apply_point(local)
         // How far along the line that the profile's plane makes on the ground.
@@ -1726,9 +1744,8 @@ priv fn ifc_outline_read_upright_solid(
         if along > (to.y - first.y) * normal.x - (to.x - first.x) * normal.y {
             to = p
         }
-        if p.z < low {
-            low = p.z
-        }
+        low = std.num.min(low, p.z)
+        high = std.num.max(high, p.z)
     }
     let ring: Vec<IfcPoint2D> = [
         IfcPoint2D { x: from.x, y: from.y },
@@ -1740,10 +1757,6 @@ priv fn ifc_outline_read_upright_solid(
     if ifc_outline_abs(ifc_outline_signed_twice_area(ring.view_of())) <= IFC_OUTLINE_EPS {
         fail ifc_outline_err(.DegenerateShape, id, "upright profile covers no area from above")
     }
-    let solid_min_z = if offset.z < 0.0 { low + offset.z } else { low }
-    if !acc.has_z || solid_min_z < acc.min_z {
-        acc.min_z = solid_min_z
-        acc.has_z = true
-    }
+    ifc_outline_record_heights(mut acc, std.num.min(low, low + offset.z), std.num.max(high, high + offset.z))
     acc.polygons.push(IfcPolygon2D { outer: ifc_outline_orient_ring(move ring, true), holes: [] })
 }

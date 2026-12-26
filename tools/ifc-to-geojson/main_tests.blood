@@ -304,3 +304,17 @@ test "ifc-to-geojson takes names of property sets and says which ones no room ha
     assert notes.len() == 3u64
     assert notes[0u64] == "warning: no room or floor has a property set named 'Pset_X'"
 }
+
+test "ifc-to-geojson counts doors and names those without a place" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let ifc = CLI_TEST_ROOM_FILE
+            .replace("<MAPUNIT>", "#1").replace("<GRID>", "EPSG:32633").replace("<POSITION>", "500000.,5000000.,0.,1.,0.,1.")
+            .replace("#40=", "#50=IFCDOOR('3Jv0K0000000000000000F',$,'Way out',$,$,#13,$,$,2.,1.);\n#40=")
+        std.sys.write_text("in.ifc", ifc)?
+        cli_run(["in.ifc", "--doors"])?
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("doors: 1 (placed: 0), rooms from boundaries: 0, from shapes: 0, none: 1\n")
+        assert said.contains("  no place: #50 3Jv0K0000000000000000F (Way out): no_representation\n")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"door\"")
+    }
+}
