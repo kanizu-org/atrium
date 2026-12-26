@@ -5,6 +5,7 @@
     "package": "packages/plasma",
     "source": "wkb.blood",
     "tests": "wkb_tests.blood",
+    "keep": ["lib.blood", "wkb*.blood"],
     "acceptance": "packages/plasma/wkb_acceptance_tests.blood",
     "change_acceptance": "compare/wkb/change/read_options_tests.blood",
     "edit": [

@@ -43,3 +43,7 @@ No input may crash the program or keep it from finishing.
 ## Speed
 
 An outline with 100,000 corners is normal for a coastline or a lake, and takes a few seconds at most in an optimized build. So does one whose corners all lie on a grid, or nearly on a line.
+
+## Rings that touch
+
+This isn't part of the comparison. `triangulate_touching` takes the same input and also lets a ring touch itself and other rings in corners, as the border around a piece of a map does. They must not cross there, and it doesn't check that. A triangle then names the first of the corners in one place. `DuplicatePoint` never comes from it.

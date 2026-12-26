@@ -1,4 +1,7 @@
 Package {
     name: "marrow"
     version: "0.1.0"
+    deps: [
+        Dep { name: "fibrin", source: .Path { path: "../fibrin" } }
+    ]
 }

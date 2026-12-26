@@ -1,0 +1,67 @@
+// Step 5 of `cover_clean`: the outlines of everything that each area got.
+namespace marrow
+
+// The rings of all areas, as nodes, in the form of the input.
+priv struct CoverOutlines {
+    nodes: Vec<u64>
+    ring_ends: Vec<u64>
+    area_ends: Vec<u64>
+}
+
+// A ring from its lowest node on.
+@derive(Eq, Ord)
+priv struct CoverRing {
+    area: u64
+    nodes: Vec<u64>
+}
+
+// Takes faces that are inside of one area at most, and never on both sides of a border.
+priv fn cover_trace_outlines(net: CoverNet, faces: CoverFaces, areas: u64) -> CoverOutlines {
+    let rings: Vec<CoverRing> = Vec.with_capacity(areas)
+    let path: Vec<u64> = []
+    // For each node, its place on the path, or `COVER_NONE`.
+    let place = Vec.filled(net.nodes.len(), COVER_NONE)
+    let arrows: Vec<u64> = []
+    for number in 0..faces.loops.len() {
+        let owner = cover_list(faces.inside, faces.loops[number].face)
+        if owner.len() == 0 { continue }
+        let area = owner[0]
+        arrows.clear()
+        cover_push_arrows(faces, number, mut arrows)
+        for arrow in arrows {
+            let node = cover_tail(net, arrow)
+            if place[node] != COVER_NONE {
+                // Back at a node of the path: what lies between is a ring of its own.
+                let start = place[node]
+                rings.push(CoverRing { area, nodes: cover_cut_ring(mut path, start, mut place) })
+            }
+            place[node] = path.len()
+            path.push(node)
+        }
+        rings.push(CoverRing { area, nodes: cover_cut_ring(mut path, 0, mut place) })
+    }
+
+    rings.sort_unstable()
+    let outlines = CoverOutlines { nodes: [], ring_ends: [], area_ends: Vec.with_capacity(areas) }
+    for ring in rings {
+        while outlines.area_ends.len() < ring.area { outlines.area_ends.push(outlines.ring_ends.len()) }
+        outlines.nodes.append_copy(ring.nodes)
+        outlines.ring_ends.push(outlines.nodes.len())
+    }
+    while outlines.area_ends.len() < areas { outlines.area_ends.push(outlines.ring_ends.len()) }
+    outlines
+}
+
+// Takes the path from `start` on as a ring, which then starts at its lowest node.
+priv fn cover_cut_ring(mut path: Vec<u64>, start: u64, mut place: Vec<u64>) -> Vec<u64> {
+    let lowest = start
+    for i in start..path.len() {
+        place[path[i]] = COVER_NONE
+        if path[i] < path[lowest] { lowest = i }
+    }
+    let ring: Vec<u64> = Vec.with_capacity(path.len() - start)
+    for node in path[lowest..path.len()] { ring.push(node) }
+    for node in path[start..lowest] { ring.push(node) }
+    path.truncate(start)
+    ring
+}

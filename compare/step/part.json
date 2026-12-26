@@ -11,9 +11,7 @@
       "        code = code * 16u32 + digit\n",
       "        code = code * 16u32 + digit + 0u32\n"
     ],
-    "leave_out": [
-      "wkb*.blood"
-    ],
+    "keep": ["lib.blood", "step*.blood", "code_page.blood", "shift_jis.blood", "iso_8859_1.blood", "windows_1252.blood"],
     "words": {
       "signature": "read_step_only(bytes: [u8], names: [str]) -> StepFile fails { StepError }",
       "count": "skipped(file: StepFile) -> u64",

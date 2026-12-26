@@ -5,7 +5,7 @@ This is a Blood `0.0.23` workspace (`workspace.blood` lists member packages unde
 - Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 - Run `blood check`, `blood test`, and `blood lint` after edits.
 - Keep core packages (`transfuse`, `marrow`, `capillary`, `fibrin`) pure Blood with minimal capabilities; keep C-ABI shims cleanly separated.
-- Use only synthetic fixtures and public reference values in tests and benchmarks.
+- Use only synthetic fixtures and public reference values in tests and benchmarks. A comparison may also download a real map with an open licence. Never check in the map or anything cut from it, pin its version, and name its source and licence where it is used.
 
 ## Who Atrium is for
 

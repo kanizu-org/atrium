@@ -85,3 +85,31 @@ test "what is wrong" {
     assert error_of(grid([(0, 0), (5, 0), (5, 5), (0, 0)]), [4u64]) == .Some(.DuplicatePoint)
     assert error_of(grid([(0, 0), (10, 10), (10, 0), (0, 10)]), [4u64]) == .Some(.CrossingEdges)
 }
+
+priv fn touching_error_of(points: [GridPoint], ends: [u64]) -> Option<MeshError> {
+    try {
+        let _ = triangulate_touching(points, ends)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+}
+
+test "rings may touch when asked" {
+    // A square with a hole that shares its lowest corner, as one ring and as two.
+    let points = grid([(0, 0), (10, 0), (10, 10), (0, 10), (0, 0), (2, 6), (6, 2)])
+    let ways: [Vec<u64>; 2] = [[7], [4, 7]]
+    for ends in ways {
+        assert error_of(points, ends) == .Some(.DuplicatePoint)
+        let triangles = triangulate_touching(points, ends)?
+        assert triangles.len() == 5
+        let sum = 0i64
+        for t in triangles {
+            assert twice(points, t) > 0i64 && !has(t, 4)
+            sum += twice(points, t)
+        }
+        assert sum == 168
+    }
+    assert touching_error_of(grid([(0, 0), (5, 5), (0, 0), (5, 5)]), [4]) == .Some(.CrossingEdges)
+    assert touching_error_of(grid([(0, 0), (9, 0), (9, 9), (12, 12), (9, 9)]), [5]) == .Some(.CrossingEdges)
+}

@@ -42,6 +42,19 @@ pub const MAX_GRID: i32 = 500000000i32
 /// ring edges in one by one in a random order, and collect the triangles between the rings. Each
 /// step takes about `n log n` time whatever the shape, and every sum in it is exact.
 pub fn triangulate(points: [GridPoint], ring_ends: [u64]) -> Vec<Triangle> fails { MeshError } {
+    cut_rings(points, ring_ends, false)?
+}
+
+/// Like `triangulate`, for rings that may touch themselves and each other in corners, as the border
+/// around a piece of a map does. They must not cross there, which isn't checked.
+///
+/// Where corners are in the same place, a triangle names the first of them. Never fails with
+/// `DuplicatePoint`.
+pub fn triangulate_touching(points: [GridPoint], ring_ends: [u64]) -> Vec<Triangle> fails { MeshError } {
+    cut_rings(points, ring_ends, true)?
+}
+
+priv fn cut_rings(points: [GridPoint], ring_ends: [u64], may_touch: bool) -> Vec<Triangle> fails { MeshError } {
     check_ring_ends(points.len(), ring_ends)?
     for p in points {
         if p.x < -MAX_GRID || p.x > MAX_GRID || p.y < -MAX_GRID || p.y > MAX_GRID {
@@ -56,16 +69,23 @@ pub fn triangulate(points: [GridPoint], ring_ends: [u64]) -> Vec<Triangle> fails
     }
     corners.sort_unstable()
     let place: Vec<u64> = Vec.filled<u64>(corners.len(), 0)
+    let places = 0u64
     for i in 0..corners.len() {
         let c = corners[i]
-        if i > 0 && corners[i - 1].x == c.x && corners[i - 1].y == c.y {
-            fail MeshError.DuplicatePoint
+        if places > 0 && corners[places - 1].x == c.x && corners[places - 1].y == c.y {
+            if !may_touch { fail MeshError.DuplicatePoint }
+        } else {
+            corners[places] = c
+            places += 1
         }
-        place[c.source] = i
+        place[c.source] = places - 1
     }
+    corners.truncate(places)
+    // Two of them can't hold a triangle, and `join_all` needs that many.
+    if places < 3 { fail MeshError.CrossingEdges }
 
     let web = EdgeWeb.new(move corners)
-    let _ = web.join_all(0, points.len())
+    let _ = web.join_all(0, places)
 
     let sides = ring_sides(place, ring_ends)
     let rng = std.rand.seeded(20251225)
@@ -393,6 +413,8 @@ priv fn EdgeWeb.add_side(mut w: EdgeWeb, side: RingSide) fails { MeshError } {
     while true {
         let c = w.head(start)
         if c == b {
+            // Only a ring that goes back the way it came has the same side twice.
+            if w.ring[start >> 1] != NO_RING { fail MeshError.CrossingEdges }
             w.ring[start >> 1] = side.ring
             return
         }

@@ -1,6 +1,6 @@
 namespace marrow
 
-const SQRT_2: f64 = 1.414213562373095
+const SQRT_2: f64 = 1.4142135623730951
 
 // Products of three coordinates up to this size still fit in an f64.
 const MAX_COORDINATE: f64 = 1.0e100
