@@ -1,0 +1,111 @@
+namespace transfuse
+
+// Four entries of the EPSG dataset, with its numbers, areas of use and accuracies. EPSG gives them
+// for latitude and longitude, so the accuracy says nothing about heights.
+
+/// The area that a shift is meant for, as a box in decimal degrees (north and east positive). The box
+/// is EPSG's, and holds sea and neighbouring countries that the shift isn't meant for.
+@derive(Copy)
+pub struct AreaOfUse {
+    pub west_deg: f64
+    pub south_deg: f64
+    pub east_deg: f64
+    pub north_deg: f64
+}
+
+/// A published transformation between two datums, ready to use.
+///
+/// Its accuracy is in `transformation.shift().accuracy_m()`, and holds inside the area only.
+pub struct DatumPreset {
+    /// Code of the coordinate transformation in the EPSG dataset.
+    pub epsg: u32
+    pub area: AreaOfUse
+    pub transformation: DatumTransformation
+}
+
+/// EPSG:1314, OSGB36 to WGS 84 (6): Great Britain (onshore, and the sea off western Scotland) and the
+/// Isle of Man, to 2 m. A position vector transformation from Airy 1830 to WGS 84.
+pub fn DatumPreset.epsg_1314() -> DatumPreset {
+    let shift = datum_shift_unchecked(SevenParams {
+        x_m: 446.448,
+        y_m: -125.157,
+        z_m: 542.06,
+        rotation_x_arcsec: 0.15,
+        rotation_y_arcsec: 0.247,
+        rotation_z_arcsec: 0.842,
+        scale_ppm: -20.489,
+        accuracy_m: .Some(2.0),
+    }, ARCSEC_TO_RAD)
+    DatumPreset {
+        epsg: 1314u32,
+        area: AreaOfUse { west_deg: -8.82, south_deg: 49.79, east_deg: 1.92, north_deg: 60.94 },
+        transformation: DatumTransformation.new(Ellipsoid.airy_1830(), Ellipsoid.wgs84(), shift),
+    }
+}
+
+/// EPSG:8048, GDA94 to GDA2020 (1): Australia with its islands, onshore and offshore, to 0.01 m. A
+/// coordinate frame rotation, with GRS 1980 on both sides.
+pub fn DatumPreset.epsg_8048() -> DatumPreset {
+    let shift = datum_shift_unchecked(SevenParams {
+        x_m: 0.06155,
+        y_m: -0.01087,
+        z_m: -0.04019,
+        rotation_x_arcsec: -0.0394924,
+        rotation_y_arcsec: -0.0327221,
+        rotation_z_arcsec: -0.0328979,
+        scale_ppm: -0.009994,
+        accuracy_m: .Some(0.01),
+    }, -ARCSEC_TO_RAD)
+    DatumPreset {
+        epsg: 8048u32,
+        area: AreaOfUse { west_deg: 93.41, south_deg: -60.55, east_deg: 173.34, north_deg: -8.47 },
+        transformation: DatumTransformation.new(Ellipsoid.grs80(), Ellipsoid.grs80(), shift),
+    }
+}
+
+/// EPSG:15483, Tokyo to JGD2000 (1): Japan, onshore, to 9 m on the main islands. Three translations
+/// from Bessel 1841 to GRS 1980.
+///
+/// EPSG's area holds remote islands too, where the shift is far worse: 793 m on Io-To, 642 m on
+/// Kitadaito and Minamidaito, 560 m on Tarama and Minna, 251 m on Ishigaki and Taketomi, and 248 m on
+/// Yonaguni.
+pub fn DatumPreset.epsg_15483() -> DatumPreset {
+    DatumPreset {
+        epsg: 15483u32,
+        area: AreaOfUse { west_deg: 122.83, south_deg: 20.37, east_deg: 154.05, north_deg: 45.54 },
+        transformation: DatumTransformation.new(
+            Ellipsoid.bessel_1841(),
+            Ellipsoid.grs80(),
+            datum_translations_unchecked(-146.414, 507.337, 680.507, 9.0),
+        ),
+    }
+}
+
+/// EPSG:1173, NAD27 to WGS 84 (4): the 48 contiguous states of the United States, onshore, to 10 m.
+/// Three translations from Clarke 1866 to WGS 84.
+pub fn DatumPreset.epsg_1173() -> DatumPreset {
+    // EPSG defines Clarke 1866 by its two axes, 6,378,206.4 m and 6,356,583.8 m.
+    let clarke_1866 = Ellipsoid { a_m: 6378206.4, inv_f: 294.9786982138982 }
+    DatumPreset {
+        epsg: 1173u32,
+        area: AreaOfUse { west_deg: -124.79, south_deg: 24.41, east_deg: -66.91, north_deg: 49.38 },
+        transformation: DatumTransformation.new(
+            clarke_1866,
+            Ellipsoid.wgs84(),
+            datum_translations_unchecked(-8.0, 160.0, 176.0, 10.0),
+        ),
+    }
+}
+
+priv fn datum_translations_unchecked(x_m: f64, y_m: f64, z_m: f64, accuracy_m: f64) -> DatumShift {
+    datum_shift_unchecked(SevenParams {
+        x_m,
+        y_m,
+        z_m,
+        rotation_x_arcsec: 0.0,
+        rotation_y_arcsec: 0.0,
+        rotation_z_arcsec: 0.0,
+        scale_ppm: 0.0,
+        accuracy_m: .Some(accuracy_m),
+    }, ARCSEC_TO_RAD)
+}
