@@ -1,9 +1,9 @@
 ---
 id: A-35
 title: plasma reads and writes geometry as text (WKT)
-status: claimed
+status: done
 waits_on:
-agent: Claude Code, 2026-12-26T10:43Z
+agent: Claude Code, 2026-12-26T10:57Z
 ---
 
 # A-35: Read and write WKT geometry

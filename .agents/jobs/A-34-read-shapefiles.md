@@ -1,9 +1,9 @@
 ---
 id: A-34
 title: plasma reads Shapefiles
-status: claimed
+status: done
 waits_on:
-agent: Claude Code, 2026-12-26T10:43Z
+agent: Claude Code, 2026-12-26T11:15Z
 ---
 
 # A-34: Read Shapefiles

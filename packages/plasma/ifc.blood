@@ -24,13 +24,17 @@ pub enum IfcUnitKind {
     Length
     /// Plane angle unit; `si_per_unit` is radians per unit.
     PlaneAngle
+    /// Area unit; `si_per_unit` is square metres per unit.
+    Area
+    /// Volume unit; `si_per_unit` is cubic metres per unit.
+    Volume
 }
 
-/// SI scale factor for a single IFC length or plane-angle unit record.
+/// SI scale factor for a single IFC unit record of a kind in `IfcUnitKind`.
 @derive(Copy, Eq, Show)
 pub struct IfcUnitSize {
     pub kind: IfcUnitKind
-    /// Metres per unit when `kind` is `.Length`, or radians per unit when `kind` is `.PlaneAngle`.
+    /// Metres, radians, square metres or cubic metres per unit, as `kind` says.
     pub si_per_unit: f64
 }
 
@@ -156,11 +160,13 @@ pub fn read_ifc_version(file: StepFile) -> IfcVersion fails { IfcError } {
     parsed.version
 }
 
-/// Turns one IFC length or plane-angle unit record (`IFCSIUNIT` or `IFCCONVERSIONBASEDUNIT`)
-/// into its SI scale factor.
+/// Turns one IFC length, plane-angle, area or volume unit record (`IFCSIUNIT` or
+/// `IFCCONVERSIONBASEDUNIT`) into its SI scale factor.
 ///
 /// For a `LENGTHUNIT`, returns `IfcUnitKind.Length` and metres per unit.
 /// For a `PLANEANGLEUNIT`, returns `IfcUnitKind.PlaneAngle` and radians per unit.
+/// For an `AREAUNIT` or `VOLUMEUNIT`, returns square or cubic metres per unit. A prefix belongs to the
+/// metre, as in SI: `.MILLI.` with `.SQUARE_METRE.` is a square millimetre, 1e-6 m2.
 /// Follows chained `IFCCONVERSIONBASEDUNIT` -> `IFCMEASUREWITHUNIT` links using the numeric
 /// factors written in the file (never guessing from unit names), accepts integer or real factors,
 /// and fails with `IfcErrorKind.Cycle` on loops. Runs in O(depth * log N) time using `StepFile.find`.
@@ -724,7 +730,7 @@ priv fn ifc_resolve_unit_to_si(
             if expected_kind is .Some(ek) && ek != kind {
                 fail ifc_err(.InvalidUnit, .Some(cur_id), "unit type mismatch in conversion chain")
             }
-            let prefix_mult = match rec.values[2u64] {
+            let metre_mult = match rec.values[2u64] {
                 .Null => 1.0,
                 .Enum(p) => ifc_si_prefix_factor(p) ?? {
                     fail IfcError {
@@ -740,6 +746,13 @@ priv fn ifc_resolve_unit_to_si(
             let base_ok = match kind {
                 .Length => si_name == "METRE",
                 .PlaneAngle => si_name == "RADIAN",
+                .Area => si_name == "SQUARE_METRE",
+                .Volume => si_name == "CUBIC_METRE",
+            }
+            let prefix_mult = match kind {
+                .Length | .PlaneAngle => metre_mult,
+                .Area => ifc_si_power(metre_mult, 2u64),
+                .Volume => ifc_si_power(metre_mult, 3u64),
             }
             if !base_ok {
                 fail ifc_err(.InvalidUnit, .Some(cur_id), si_name)
@@ -815,7 +828,24 @@ priv fn ifc_parse_unit_kind(unit_type: str, record_id: u64) -> IfcUnitKind fails
     if unit_type == "PLANEANGLEUNIT" {
         return .PlaneAngle
     }
+    if unit_type == "AREAUNIT" {
+        return .Area
+    }
+    if unit_type == "VOLUMEUNIT" {
+        return .Volume
+    }
     fail ifc_err(.InvalidUnit, .Some(record_id), unit_type)
+}
+
+// A power of ten to the given power. Below one it is worked out from its inverse, which is a whole
+// number, so that 1e-3 to the third is 1e-9 and not the number next to it.
+priv fn ifc_si_power(factor: f64, power: u64) -> f64 {
+    let base = if factor < 1.0 { (1.0 / factor).round() } else { factor }
+    let total: f64 = 1.0
+    for _ in 0u64..power {
+        total = total * base
+    }
+    if factor < 1.0 { 1.0 / total } else { total }
 }
 
 priv fn ifc_si_prefix_factor(prefix: str) -> Option<f64> {

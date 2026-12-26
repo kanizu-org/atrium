@@ -1,0 +1,40 @@
+namespace atrium
+
+// A sphere and an ellipsoid with the same numbers otherwise.
+const MAP_GRID_TEXT: str = r#"PROJCS["Test",GEOGCS["Base",DATUM["Some datum",SPHEROID["Ball",6378137,FLATTENING]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["METHOD"],PARAMETER["latitude_of_origin",46.5],PARAMETER["central_meridian",3],PARAMETERS,PARAMETER["false_easting",700000],PARAMETER["false_northing",6600000],UNIT["metre",1]]"#
+
+priv fn map_grid_test_crs(flattening: str, method: str, parameters: str) -> plasma.ProjectedCrs fails { plasma.CrsWktError } {
+    let text = MAP_GRID_TEXT.replace("PARAMETERS", parameters).replace("FLATTENING", flattening).replace("METHOD", method)
+    plasma.read_crs_wkt(text)?
+}
+
+const MAP_GRID_ONE: str = "PARAMETER[\"scale_factor\",0.9996]"
+const MAP_GRID_TWO: str = "PARAMETER[\"standard_parallel_1\",49],PARAMETER[\"standard_parallel_2\",44]"
+
+test "map_grid makes each projection from its text" {
+    // Expected values from PROJ 9.8.1.
+    let cases: [(str, str, str, f64, f64); 6] = [
+        ("298.257222101", "Transverse_Mercator", MAP_GRID_ONE, 652314.891233, 6861381.525947),
+        ("298.257222101", "Lambert_Conformal_Conic_1SP", MAP_GRID_ONE, 652274.680677, 6861448.072758),
+        ("298.257222101", "Lambert_Conformal_Conic_2SP", MAP_GRID_TWO, 652301.564831, 6861302.725900),
+        ("0", "Transverse_Mercator", MAP_GRID_ONE, 652405.476964, 6861699.452700),
+        ("0", "Lambert_Conformal_Conic_1SP", MAP_GRID_ONE, 652365.219462, 6861766.322260),
+        ("0", "Lambert_Conformal_Conic_2SP", MAP_GRID_TWO, 652392.190680, 6861620.021015),
+    ]
+    for c in cases {
+        let place = transfuse.GeoCoord { lat_deg: 48.85, lon_deg: 2.35, height_m: 0.0 }
+        let got = match map_grid_from_crs(map_grid_test_crs(c.0, c.1, c.2)?)? {
+            .Tmerc(tm) => tm.forward(place)?,
+            .Lcc(lcc) => lcc.forward(place)?,
+        }
+        assert (got.x - c.3).hypot(got.y - c.4) < 0.0001
+    }
+}
+
+test "map_grid refuses numbers that make no grid" {
+    let no_cone = "PARAMETER[\"standard_parallel_1\",-30],PARAMETER[\"standard_parallel_2\",30]"
+    assert (try map_grid_from_crs(map_grid_test_crs("298.257222101", "Lambert_Conformal_Conic_2SP", no_cone)?)).err() is .Some(.Lcc(e)) && e == .NoCone
+    let negative = "PARAMETER[\"scale_factor\",-1]"
+    assert (try map_grid_from_crs(map_grid_test_crs("298.257222101", "Transverse_Mercator", negative)?)).err() is .Some(.Tmerc(e)) && e == .InvalidScale
+    assert (try map_grid_from_crs(map_grid_test_crs("1.5", "Transverse_Mercator", MAP_GRID_ONE)?)).err() is .Some(.Tmerc(e)) && e == .InvalidEllipsoid
+}

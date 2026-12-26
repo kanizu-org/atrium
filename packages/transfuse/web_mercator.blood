@@ -1,0 +1,458 @@
+namespace transfuse
+
+// Web Mercator (EPSG:3857) and the map tiles that are cut from it.
+//
+// Formulas: IOGP Publication 373-7-2 (EPSG Guidance Note 7-2), "Popular Visualisation Pseudo
+// Mercator", EPSG method 1024. It uses WGS 84 latitudes as if they were on a sphere with the
+// semi-major axis of WGS 84 as its radius.
+//
+// Tiles: zoom `z` cuts the square map into `2^z` columns and `2^z` rows. The lines between columns
+// are exact in degrees as `f64`, and those between rows are not. So each row's edge has one function,
+// `web_row_north_deg`, and both a tile's bounds and the search for a place's tile use it.
+
+const WEB_RADIUS_M: f64 = 6378137.0
+/// Easting of longitude 180, and northing of the square map's northern edge.
+const WEB_HALF_WIDTH_M: f64 = std.f64.PI * WEB_RADIUS_M
+// How far past longitude 180 the inverse takes an easting: enough for one rounded to millimetres.
+const WEB_EDGE_M: f64 = 0.001
+
+/// Latitude in degrees where the square map of the tiles ends, to the north and to the south.
+pub const WEB_MERCATOR_MAX_LAT_DEG: f64 = 85.0511287798066
+
+/// The highest zoom that `MapTile` takes. The lowest is 0.
+pub const MAP_TILE_MAX_ZOOM: u8 = 30u8
+
+/// Errors returned by Web Mercator conversions and map tile operations.
+@derive(Copy, Eq, Show)
+pub enum WebMercatorError {
+    /// An input coordinate contains `NaN` or infinity.
+    NonFiniteInput
+    /// Latitude is outside `[-90.0, 90.0]` or longitude is outside `[-180.0, 180.0]`.
+    InvalidGeographicCoord
+    /// The place isn't on the map: a pole, an easting past longitude 180, a northing so large that
+    /// its latitude rounds to a pole, or, for tiles, a latitude beyond `WEB_MERCATOR_MAX_LAT_DEG`.
+    OutOfRange
+    /// Zoom is above `MAP_TILE_MAX_ZOOM`.
+    InvalidZoom { zoom: u8 }
+    /// Column or row, as the caller gave them, isn't below `2^zoom`.
+    InvalidTile { zoom: u8, column: u32, row: u32 }
+    /// The box's south is greater than its north.
+    InvalidBox
+    /// A tile must be at least one pixel wide.
+    InvalidTileSize
+    /// Output buffer length does not match input slice length in a batch conversion.
+    BufferLengthMismatch { input_len: u64, output_len: u64 }
+}
+
+/// The Web Mercator projection, WGS 84 / Pseudo-Mercator (EPSG:3857).
+///
+/// Projects WGS 84 geographic coordinates (`lat_deg`, `lon_deg` in decimal degrees) to planar
+/// coordinates (`x = easting`, `y = northing` in metres) and back. It has no parameters, so its
+/// functions are called on the type, as in `WebMercator.forward(place)`.
+///
+/// Projected metres are not metres on the ground: they are stretched by `grid_scale`.
+@derive(Copy)
+pub struct WebMercator {}
+
+/// Converts WGS 84 geographic coordinates (decimal degrees) to Web Mercator coordinates in metres
+/// (`x = easting`, `y = northing`). `height_m` passes through into `z`.
+///
+/// Longitude -180 is the map's western edge and 180 its eastern edge. Fails on non-finite values,
+/// invalid geographic angles, and the poles (`OutOfRange`). Every other latitude has a northing, also
+/// beyond the square map that the tiles cover.
+pub fn WebMercator.forward(coord: GeoCoord) -> ProjectedCoord fails { WebMercatorError } {
+    web_validate_geo(coord)?
+    ProjectedCoord {
+        x: WEB_HALF_WIDTH_M * (coord.lon_deg / 180.0),
+        y: WEB_RADIUS_M * web_psi(coord.lat_deg),
+        z: coord.height_m,
+    }
+}
+
+/// Converts Web Mercator coordinates in metres (`x = easting`, `y = northing`) back to WGS 84
+/// geographic coordinates in decimal degrees. `z` passes through into `height_m`.
+///
+/// Fails on non-finite values, on an easting more than a millimetre past longitude 180 or -180
+/// (`OutOfRange`; it doesn't wrap around), and on a northing whose latitude rounds to a pole
+/// (`OutOfRange`).
+pub fn WebMercator.inverse(coord: ProjectedCoord) -> GeoCoord fails { WebMercatorError } {
+    if !coord.x.is_finite() || !coord.y.is_finite() || !coord.z.is_finite() {
+        fail WebMercatorError.NonFiniteInput
+    }
+    if coord.x.abs() > WEB_HALF_WIDTH_M + WEB_EDGE_M {
+        fail WebMercatorError.OutOfRange
+    }
+    let lat_deg = web_latitude_deg(coord.y / WEB_RADIUS_M)
+    if lat_deg.abs() >= 90.0 {
+        fail WebMercatorError.OutOfRange
+    }
+    GeoCoord {
+        lat_deg,
+        lon_deg: (coord.x / WEB_HALF_WIDTH_M * 180.0).clamp(-180.0, 180.0),
+        height_m: coord.z,
+    }
+}
+
+/// Returns the grid scale factor `k` at `coord`: projected metres for each metre on the sphere, the
+/// same in every direction. It is 1 on the equator and grows to the north and to the south.
+///
+/// This is the scale of the sphere, `1 / cos(latitude)`, which PROJ gives too. The Earth is an
+/// ellipsoid, so the real scale differs a little and depends on the direction: from north to south it
+/// is between 0.34% smaller (at the poles) and 0.67% larger (at the equator), and from west to east
+/// between 0.34% smaller (at the poles) and equal (at the equator). So Web Mercator isn't quite
+/// conformal.
+pub fn WebMercator.grid_scale(coord: GeoCoord) -> f64 fails { WebMercatorError } {
+    web_validate_geo(coord)?
+    1.0 / lcc_parallel(coord.lat_deg, 0.0).m
+}
+
+/// Returns the area scale factor at `coord`: projected square metres for each square metre on the
+/// sphere, which is `grid_scale` squared. On the ellipsoid the real one is between 0.67% smaller (at
+/// the poles) and 0.67% larger (at the equator).
+pub fn WebMercator.area_scale(coord: GeoCoord) -> f64 fails { WebMercatorError } {
+    let k = WebMercator.grid_scale(coord)?
+    k * k
+}
+
+/// Returns how many metres on the ground one pixel covers, at a WGS 84 latitude in decimal degrees,
+/// on tiles of `zoom` that are `tile_pixels` wide and high (usually 256 or 512).
+///
+/// These are metres on the sphere, as `grid_scale` has it, so within 0.7% of those on the ellipsoid.
+/// Fails with `OutOfRange` beyond `WEB_MERCATOR_MAX_LAT_DEG`, where there are no tiles.
+pub fn WebMercator.ground_resolution_m(
+    lat_deg: f64,
+    zoom: u8,
+    tile_pixels: u32,
+) -> f64 fails { WebMercatorError } {
+    web_validate_tile_place(geo_2d(lat_deg, 0.0))?
+    let tiles = web_tiles_across(zoom)?
+    if tile_pixels == 0u32 {
+        fail WebMercatorError.InvalidTileSize
+    }
+    let map_pixels = tiles.to_f64() * tile_pixels.to_f64()
+    2.0 * WEB_HALF_WIDTH_M / map_pixels * lcc_parallel(lat_deg, 0.0).m
+}
+
+/// Converts a slice of WGS 84 geographic coordinates into `output` (metres) without heap allocation.
+pub fn WebMercator.forward_batch(
+    input: [GeoCoord],
+    mut output: [ProjectedCoord],
+) -> () fails { WebMercatorError } {
+    let n = input.len()
+    if n != output.len() {
+        fail WebMercatorError.BufferLengthMismatch { input_len: n, output_len: output.len() }
+    }
+    for i in 0u64..n {
+        output[i] = WebMercator.forward(input[i])?
+    }
+}
+
+/// Converts a slice of projected coordinates (metres) into `output` (degrees) without heap allocation.
+pub fn WebMercator.inverse_batch(
+    input: [ProjectedCoord],
+    mut output: [GeoCoord],
+) -> () fails { WebMercatorError } {
+    let n = input.len()
+    if n != output.len() {
+        fail WebMercatorError.BufferLengthMismatch { input_len: n, output_len: output.len() }
+    }
+    for i in 0u64..n {
+        output[i] = WebMercator.inverse(input[i])?
+    }
+}
+
+/// A box of WGS 84 longitude and latitude in decimal degrees, edges included.
+///
+/// When `west_deg` is greater than `east_deg`, the box crosses the antimeridian: it goes east from
+/// `west_deg` over longitude 180 to `east_deg`.
+@derive(Copy, Eq, Show)
+pub struct GeoBox {
+    pub west_deg: f64
+    pub south_deg: f64
+    pub east_deg: f64
+    pub north_deg: f64
+}
+
+/// A box of projected coordinates in metres (`x = easting`, `y = northing`).
+@derive(Copy, Eq, Show)
+pub struct ProjectedBox {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
+/// A map tile: one of the `2^zoom` by `2^zoom` squares that the Web Mercator map is cut into.
+///
+/// Columns count from longitude -180 to the east. Rows count from the northern edge to the south, as
+/// OpenStreetMap, Google and most others have it (often called XYZ). `tms_row` counts from the south.
+@derive(Copy, Eq, Show)
+pub struct MapTile {
+    priv zoom: u8
+    priv column: u32
+    priv row: u32
+}
+
+/// A place in a tile. `x` goes from 0 at the tile's western edge to 1 at its eastern edge, and `y`
+/// from 0 at its northern edge to 1 at its southern edge, both evenly in projected metres.
+///
+/// Multiply both by the tile's width in pixels to get the pixel, counted from the north-west.
+@derive(Copy, Eq, Show)
+pub struct TilePosition {
+    pub tile: MapTile
+    pub x: f64
+    pub y: f64
+}
+
+/// Makes a tile from its zoom (0 to 30), column (from the west) and row (from the north).
+pub fn MapTile.new(zoom: u8, column: u32, row: u32) -> MapTile fails { WebMercatorError } {
+    let tiles = web_tiles_across(zoom)?
+    if column >= tiles || row >= tiles {
+        fail WebMercatorError.InvalidTile { zoom, column, row }
+    }
+    MapTile { zoom, column, row }
+}
+
+/// Makes a tile from its zoom (0 to 30), column (from the west) and TMS row (from the south).
+pub fn MapTile.from_tms(zoom: u8, column: u32, tms_row: u32) -> MapTile fails { WebMercatorError } {
+    let tile = MapTile.new(zoom, column, tms_row)?
+    MapTile { zoom, column, row: tile.tms_row() }
+}
+
+/// Finds the tile of `zoom` (0 to 30) that holds a WGS 84 place in decimal degrees, and where in the
+/// tile the place is. The height isn't used.
+///
+/// A place on the line between two tiles belongs to the one to the east or south. The map's eastern
+/// edge (longitude 180) and its southern edge belong to the last column and row, because there is no
+/// tile behind them. Fails like `WebMercator.forward`, and with `OutOfRange` beyond
+/// `WEB_MERCATOR_MAX_LAT_DEG`.
+pub fn MapTile.at(coord: GeoCoord, zoom: u8) -> TilePosition fails { WebMercatorError } {
+    web_validate_tile_place(coord)?
+    let tiles = web_tiles_across(zoom)?
+    let column = web_column(coord.lon_deg, tiles)
+    let row = web_row(coord.lat_deg, tiles)
+    let west_deg = web_column_west_deg(column, tiles)
+    let width_deg = web_column_west_deg(column + 1u32, tiles) - west_deg
+    TilePosition {
+        tile: MapTile { zoom, column, row },
+        x: (coord.lon_deg - west_deg) / width_deg,
+        y: (web_rows_from_north(coord.lat_deg, tiles) - row.to_f64()).clamp(0.0, 1.0),
+    }
+}
+
+/// Returns the zoom, 0 to 30.
+pub fn MapTile.zoom(t: MapTile) -> u8 {
+    t.zoom
+}
+
+/// Returns the column, counted from longitude -180 to the east.
+pub fn MapTile.column(t: MapTile) -> u32 {
+    t.column
+}
+
+/// Returns the row, counted from the north.
+pub fn MapTile.row(t: MapTile) -> u32 {
+    t.row
+}
+
+/// Returns the row counted from the south, as the Tile Map Service (TMS) has it.
+pub fn MapTile.tms_row(t: MapTile) -> u32 {
+    (1u32 << t.zoom.to_u32()) - 1u32 - t.row
+}
+
+/// Returns the tile's bounds in Web Mercator metres.
+pub fn MapTile.bounds_m(t: MapTile) -> ProjectedBox {
+    let tiles = 1u32 << t.zoom.to_u32()
+    ProjectedBox {
+        min_x: WEB_HALF_WIDTH_M * web_line(t.column, tiles),
+        min_y: -WEB_HALF_WIDTH_M * web_line(t.row + 1u32, tiles),
+        max_x: WEB_HALF_WIDTH_M * web_line(t.column + 1u32, tiles),
+        max_y: -WEB_HALF_WIDTH_M * web_line(t.row, tiles),
+    }
+}
+
+/// Returns the tile's bounds in WGS 84 decimal degrees.
+///
+/// Places on the eastern and southern edge belong to the next tile, except at the map's own edge. So
+/// `TileRange.covering` gives those tiles too when it gets these bounds.
+pub fn MapTile.bounds_deg(t: MapTile) -> GeoBox {
+    let tiles = 1u32 << t.zoom.to_u32()
+    GeoBox {
+        west_deg: web_column_west_deg(t.column, tiles),
+        south_deg: web_row_north_deg(t.row + 1u32, tiles),
+        east_deg: web_column_west_deg(t.column + 1u32, tiles),
+        north_deg: web_row_north_deg(t.row, tiles),
+    }
+}
+
+/// Neighbouring columns or rows of tiles, from `first` to `last`, both included.
+@derive(Copy, Eq, Show)
+pub struct TileRun {
+    pub first: u32
+    pub last: u32
+}
+
+/// The tiles of one zoom that cover a box: every one of its columns with every one of its rows.
+@derive(Copy, Eq, Show)
+pub struct TileRange {
+    priv zoom: u8
+    priv columns: TileRun
+    priv columns_past_antimeridian: Option<TileRun>
+    priv rows: TileRun
+}
+
+/// Finds the tiles of `zoom` (0 to 30) that hold the places of a box, edges included.
+///
+/// A box that crosses the antimeridian gives two runs of columns, or one run of all columns when
+/// both would share a column. Longitude 180 belongs to the last column, and -180 to the first.
+///
+/// Fails on non-finite values, invalid geographic angles, a south that is greater than the north
+/// (`InvalidBox`), and a latitude beyond `WEB_MERCATOR_MAX_LAT_DEG` (`OutOfRange`). To cover what
+/// there is of a box that reaches further, clamp its latitudes first.
+pub fn TileRange.covering(area: GeoBox, zoom: u8) -> TileRange fails { WebMercatorError } {
+    web_validate_tile_place(geo_2d(area.south_deg, area.west_deg))?
+    web_validate_tile_place(geo_2d(area.north_deg, area.east_deg))?
+    if area.south_deg > area.north_deg {
+        fail WebMercatorError.InvalidBox
+    }
+    let tiles = web_tiles_across(zoom)?
+    let first = web_column(area.west_deg, tiles)
+    let last = web_column(area.east_deg, tiles)
+    let rows = TileRun { first: web_row(area.north_deg, tiles), last: web_row(area.south_deg, tiles) }
+
+    if area.west_deg <= area.east_deg {
+        return TileRange { zoom, columns: TileRun { first, last }, columns_past_antimeridian: .None, rows }
+    }
+    if last >= first {
+        let all = TileRun { first: 0u32, last: tiles - 1u32 }
+        return TileRange { zoom, columns: all, columns_past_antimeridian: .None, rows }
+    }
+    TileRange {
+        zoom,
+        columns: TileRun { first, last: tiles - 1u32 },
+        columns_past_antimeridian: .Some(TileRun { first: 0u32, last }),
+        rows,
+    }
+}
+
+/// Returns the zoom, 0 to 30.
+pub fn TileRange.zoom(r: TileRange) -> u8 {
+    r.zoom
+}
+
+/// Returns the columns, or the western run of them when there are two.
+pub fn TileRange.columns(r: TileRange) -> TileRun {
+    r.columns
+}
+
+/// Returns the second run of columns, east of the antimeridian, when the box crosses it. It starts at
+/// column 0.
+pub fn TileRange.columns_past_antimeridian(r: TileRange) -> Option<TileRun> {
+    r.columns_past_antimeridian
+}
+
+/// Returns the rows, counted from the north.
+pub fn TileRange.rows(r: TileRange) -> TileRun {
+    r.rows
+}
+
+/// Returns how many tiles there are. The most is `2^60`, for the whole map at zoom 30.
+pub fn TileRange.count(r: TileRange) -> u64 {
+    let columns = web_run_len(r.columns)
+    if r.columns_past_antimeridian is .Some(more) {
+        columns += web_run_len(more)
+    }
+    columns * web_run_len(r.rows)
+}
+
+priv fn web_run_len(run: TileRun) -> u64 {
+    run.last.to_u64() - run.first.to_u64() + 1u64
+}
+
+/// The northing on a sphere of radius 1, for a latitude between the poles.
+priv fn web_psi(lat_deg: f64) -> f64 {
+    lcc_parallel(lat_deg, 0.0).psi
+}
+
+/// The latitude for a northing on a sphere of radius 1.
+priv fn web_latitude_deg(psi: f64) -> f64 {
+    psi.sinh().atan() * RAD_TO_DEG
+}
+
+priv fn web_validate_geo(coord: GeoCoord) -> () fails { WebMercatorError } {
+    if !coord.lat_deg.is_finite() || !coord.lon_deg.is_finite() || !coord.height_m.is_finite() {
+        fail WebMercatorError.NonFiniteInput
+    }
+    if coord.lat_deg.abs() > 90.0 || coord.lon_deg.abs() > 180.0 {
+        fail WebMercatorError.InvalidGeographicCoord
+    }
+    if coord.lat_deg.abs() == 90.0 {
+        fail WebMercatorError.OutOfRange
+    }
+}
+
+priv fn web_validate_tile_place(coord: GeoCoord) -> () fails { WebMercatorError } {
+    web_validate_geo(coord)?
+    if coord.lat_deg.abs() > WEB_MERCATOR_MAX_LAT_DEG {
+        fail WebMercatorError.OutOfRange
+    }
+}
+
+/// The number of columns, and of rows, at a zoom.
+priv fn web_tiles_across(zoom: u8) -> u32 fails { WebMercatorError } {
+    if zoom > MAP_TILE_MAX_ZOOM {
+        fail WebMercatorError.InvalidZoom { zoom }
+    }
+    1u32 << zoom.to_u32()
+}
+
+/// Where the line before a column or row is, from -1 at the map's first edge to 1 at its last. Exact,
+/// because `tiles` is a power of two.
+priv fn web_line(index: u32, tiles: u32) -> f64 {
+    2.0 * index.to_f64() / tiles.to_f64() - 1.0
+}
+
+/// Longitude of a column's western edge, exact. `column == tiles` gives the map's eastern edge.
+priv fn web_column_west_deg(column: u32, tiles: u32) -> f64 {
+    180.0 * web_line(column, tiles)
+}
+
+/// Latitude of a row's northern edge. `row == tiles` gives the map's southern edge.
+priv fn web_row_north_deg(row: u32, tiles: u32) -> f64 {
+    if row == 0u32 {
+        WEB_MERCATOR_MAX_LAT_DEG
+    } else if row == tiles {
+        -WEB_MERCATOR_MAX_LAT_DEG
+    } else {
+        web_latitude_deg(-std.f64.PI * web_line(row, tiles))
+    }
+}
+
+/// Rows, with their fraction, from the map's northern edge to a latitude.
+priv fn web_rows_from_north(lat_deg: f64, tiles: u32) -> f64 {
+    (0.5 - web_psi(lat_deg) / std.f64.TAU) * tiles.to_f64()
+}
+
+/// The column that holds a longitude in `[-180, 180]`.
+priv fn web_column(lon_deg: f64, tiles: u32) -> u32 {
+    let column = std.num.min(((lon_deg + 180.0) * tiles.to_f64() / 360.0).to_u32(), tiles - 1u32)
+    // The sum above rounds a longitude just west of a line onto the line.
+    if lon_deg < web_column_west_deg(column, tiles) {
+        column - 1u32
+    } else {
+        column
+    }
+}
+
+/// The row that holds a latitude on the square map.
+priv fn web_row(lat_deg: f64, tiles: u32) -> u32 {
+    let row = std.num.min(web_rows_from_north(lat_deg, tiles).to_u32(), tiles - 1u32)
+    // Rounding can put a latitude next to a line on its other side.
+    if lat_deg > web_row_north_deg(row, tiles) {
+        row - 1u32
+    } else if row + 1u32 < tiles && lat_deg <= web_row_north_deg(row + 1u32, tiles) {
+        row + 1u32
+    } else {
+        row
+    }
+}

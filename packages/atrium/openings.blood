@@ -1,0 +1,196 @@
+namespace atrium
+
+// Stairwells and shafts, cut out of floors that are made of slabs.
+//
+// An IFC file has a hole in a slab as a record of its own, an opening that voids the slab. A storey can
+// hold several layers with openings of their own: the raw slab, a screed on it, and sometimes the next
+// ceiling. A hole that one can fall through goes through all layers that lie on each other.
+
+/// How far an opening may stay away from the top or underside of its slab and still go right through.
+const OPENING_THROUGH_M: f64 = 0.001
+
+// Areas as `marrow` takes them.
+priv struct FlatAreas {
+    points: Vec<marrow.Point2>
+    ring_ends: Vec<u64>
+    area_ends: Vec<u64>
+}
+
+priv fn flat_areas() -> FlatAreas {
+    FlatAreas { points: [], ring_ends: [], area_ends: [] }
+}
+
+priv fn flat_push(mut areas: FlatAreas, polygons: [RoomPolygon2D]) {
+    for polygon in polygons {
+        if !outline_push_ring(polygon.outer, mut areas.points, mut areas.ring_ends) {
+            continue
+        }
+        for hole in polygon.holes {
+            outline_push_ring(hole, mut areas.points, mut areas.ring_ends)
+        }
+        areas.area_ends.push(areas.ring_ends.len())
+    }
+}
+
+// The polygons that `marrow` made, with the closed rings of `RoomPolygon2D`.
+priv fn joined_polygons(joined: marrow.JoinedAreas) -> Vec<RoomPolygon2D> {
+    let out = Vec.with_capacity<RoomPolygon2D>(joined.area_ends.len())
+    let ring = 0u64
+    let start = 0u64
+    for area_end in joined.area_ends {
+        let outer: Vec<RoomPoint2D> = []
+        let holes: Vec<Vec<RoomPoint2D>> = []
+        while ring < area_end {
+            let end = joined.ring_ends[ring]
+            let closed = Vec.with_capacity<RoomPoint2D>(end - start + 1u64)
+            for p in joined.points[start..end] {
+                closed.push(RoomPoint2D { x_m: p.x, y_m: p.y })
+            }
+            closed.push(closed[0u64])
+            if outer.is_empty() {
+                outer = closed
+            } else {
+                holes.push(closed)
+            }
+            start = end
+            ring += 1u64
+        }
+        out.push(RoomPolygon2D { outer, holes })
+    }
+    out
+}
+
+// The first polygons without the second ones.
+priv fn cut_polygons(from: [RoomPolygon2D], away: [RoomPolygon2D], grid_m: f64) -> Vec<RoomPolygon2D> fails { marrow.OverlayError } {
+    let a = flat_areas()
+    flat_push(mut a, from)
+    let b = flat_areas()
+    flat_push(mut b, away)
+    joined_polygons(marrow.difference_areas(a.points, a.ring_ends, a.area_ends, b.points, b.ring_ends, b.area_ends, grid_m)?)
+}
+
+// What the first polygons share with the second ones.
+priv fn shared_polygons(one: [RoomPolygon2D], other: [RoomPolygon2D], grid_m: f64) -> Vec<RoomPolygon2D> fails { marrow.OverlayError } {
+    let a = flat_areas()
+    flat_push(mut a, one)
+    let b = flat_areas()
+    flat_push(mut b, other)
+    joined_polygons(marrow.intersect_areas(a.points, a.ring_ends, a.area_ends, b.points, b.ring_ends, b.area_ends, grid_m)?)
+}
+
+// --- Slabs and their openings ---
+
+// A slab, or a part of one, with the openings that go right through it.
+priv struct FloorLayer {
+    polygons: Vec<RoomPolygon2D>
+    around: marrow.Box2
+    // Height of its top.
+    top_m: f64
+    openings: Vec<LayerOpening>
+}
+
+priv struct LayerOpening {
+    id: u64
+    polygons: Vec<RoomPolygon2D>
+    around: marrow.Box2
+}
+
+// The polygons that a floor loses to its openings.
+priv struct FloorCut {
+    polygons: Vec<RoomPolygon2D>
+    // The openings that take something away.
+    openings: Vec<u64>
+}
+
+priv fn polygons_box(polygons: [RoomPolygon2D]) -> marrow.Box2 {
+    let around = marrow.Box2 {
+        min_x: std.f64.INFINITY, min_y: std.f64.INFINITY, max_x: -std.f64.INFINITY, max_y: -std.f64.INFINITY,
+    }
+    for polygon in polygons {
+        for p in polygon.outer {
+            around = marrow.Box2 {
+                min_x: std.num.min(around.min_x, p.x_m),
+                min_y: std.num.min(around.min_y, p.y_m),
+                max_x: std.num.max(around.max_x, p.x_m),
+                max_y: std.num.max(around.max_y, p.y_m),
+            }
+        }
+    }
+    around
+}
+
+// Adds the polygons that lie near an opening. A slab can be a mesh of thousands.
+priv fn push_near(polygons: [RoomPolygon2D], around: marrow.Box2, mut out: Vec<RoomPolygon2D>) {
+    for i in 0u64..polygons.len() {
+        if boxes_meet(polygons_box(polygons[i..i + 1u64]), around) {
+            out.push(polygons[i].clone())
+        }
+    }
+}
+
+priv fn boxes_meet(a: marrow.Box2, b: marrow.Box2) -> bool {
+    a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y
+}
+
+// Finds what the openings of all layers take away. An opening is a hole unless another layer covers the
+// place, with its top at most `layer_step_m` above the top of the opening's own slab. That other layer can
+// lie any distance below, so an opening in a ceiling leaves the floor under it whole.
+priv fn find_floor_cut(layers: [FloorLayer], layer_step_m: f64, grid_m: f64) -> FloorCut fails { marrow.OverlayError } {
+    let cut = FloorCut { polygons: [], openings: [] }
+    // The openings of each layer, and the layer without them, made when it is needed.
+    let holes: Vec<Vec<RoomPolygon2D>> = []
+    let solid: Vec<Option<Vec<RoomPolygon2D>>> = []
+    for layer in layers {
+        let own: Vec<RoomPolygon2D> = []
+        for opening in layer.openings {
+            for polygon in opening.polygons {
+                own.push(polygon.clone())
+            }
+        }
+        holes.push(own)
+        solid.push(.None)
+    }
+    for i in 0u64..layers.len() {
+        if holes[i].is_empty() {
+            continue
+        }
+        let around = polygons_box(holes[i])
+        let covers: Vec<RoomPolygon2D> = []
+        let floor: Vec<RoomPolygon2D> = []
+        for k in 0u64..layers.len() {
+            if !boxes_meet(layers[k].around, around) {
+                continue
+            }
+            push_near(layers[k].polygons, around, mut floor)
+            if k == i || layers[k].top_m > layers[i].top_m + layer_step_m {
+                continue
+            }
+            if holes[k].is_empty() {
+                push_near(layers[k].polygons, around, mut covers)
+                continue
+            }
+            if solid[k] is .None {
+                solid[k] = .Some(cut_polygons(layers[k].polygons, holes[k], grid_m)?)
+            }
+            if solid[k] is .Some(polygons) {
+                push_near(polygons, around, mut covers)
+            }
+        }
+        let open = shared_polygons(cut_polygons(holes[i], covers, grid_m)?, floor, grid_m)?
+        for opening in layers[i].openings {
+            // An opening of a slab in parts can go through several of them.
+            if cut.openings.contains(opening.id) {
+                continue
+            }
+            let near: Vec<RoomPolygon2D> = []
+            push_near(open, opening.around, mut near)
+            if !near.is_empty() && !shared_polygons(opening.polygons, near, grid_m)?.is_empty() {
+                cut.openings.push(opening.id)
+            }
+        }
+        for polygon in open {
+            cut.polygons.push(polygon.clone())
+        }
+    }
+    cut
+}

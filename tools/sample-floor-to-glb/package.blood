@@ -1,0 +1,8 @@
+Package {
+    name: "sample_floor_to_glb"
+    version: "0.1.0"
+    entry: "sample_floor_to_glb.main"
+    deps: [
+        Dep { name: "fibrin", source: .Path { path: "../../packages/fibrin" } }
+    ]
+}

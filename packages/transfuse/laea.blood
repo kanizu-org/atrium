@@ -1,0 +1,318 @@
+namespace transfuse
+
+// Lambert azimuthal equal-area projection: EPSG method 9820.
+//
+// Formulas: IOGP Publication 373-7-2 (EPSG Guidance Note 7-2), "Lambert Azimuthal Equal Area". The
+// point goes to the authalic sphere (radius `Rq`), and from there to the plane that touches it at
+// the origin. EPSG has a separate set for an origin at a pole. It is the general set with `D = 1`,
+// and `D` goes to 1 towards a pole, so the code needs only one.
+
+// 1 + cos(c) at an angle `c` of 1e-12 radians (6 micrometres on the Earth) short of the point
+// opposite the origin. There the rounding of the degrees alone turns the result by kilometres.
+const LAEA_OPPOSITE: f64 = 0.5e-24
+
+/// Errors returned by Lambert azimuthal equal-area construction and projection operations.
+///
+/// `Ellipsoid.new` checks the ellipsoid itself and fails with `TmercError.InvalidEllipsoid`.
+@derive(Copy, Eq, Show)
+pub enum LaeaError {
+    /// An input coordinate or projection parameter contains `NaN` or infinity.
+    NonFiniteInput
+    /// Latitude is outside `[-90.0, 90.0]` or longitude is outside `[-180.0, 180.0]`.
+    InvalidGeographicCoord
+    /// The point has no single place on the map: the one opposite the origin, which is the whole
+    /// edge of the map. Or a grid position lies outside that edge. For `factors`, the poles too.
+    OutOfRange
+    /// Output buffer length does not match input slice length in a batch conversion.
+    BufferLengthMismatch { input_len: u64, output_len: u64 }
+}
+
+/// Parameters of a Lambert azimuthal equal-area grid (EPSG method 9820).
+///
+/// All angles are in decimal degrees (north and east positive) and all distances are in metres.
+/// The origin may be anywhere, a pole and the equator included.
+@derive(Copy)
+pub struct LaeaParams {
+    pub ellipsoid: Ellipsoid
+    /// Latitude of natural origin (EPSG 8801).
+    pub natural_origin_lat_deg: f64
+    /// Longitude of natural origin (EPSG 8802). With a pole as the origin, this meridian points to
+    /// grid south from the north pole, and to grid north from the south pole.
+    pub natural_origin_lon_deg: f64
+    /// False easting (EPSG 8806), in metres also for a grid in feet.
+    pub false_easting_m: f64
+    /// False northing (EPSG 8807), in metres also for a grid in feet.
+    pub false_northing_m: f64
+}
+
+/// A validated Lambert azimuthal equal-area projection, with its origin computed once.
+///
+/// Projects geographic coordinates (`lat_deg`, `lon_deg` in decimal degrees on the caller's datum)
+/// to planar coordinates (`x = easting`, `y = northing` in metres) and back without shifting datums.
+///
+/// The map holds the whole ellipsoid except the point opposite the origin. Towards that point it is
+/// stretched along its edge without limit, and rounding with it. When the last digit of a longitude
+/// changes, the result moves by up to 1e-7 m at 5 degrees from that point, 0.01 mm at 5 km from it,
+/// and 0.5 mm at 100 m.
+pub struct LambertAzimuthalEqualArea {
+    priv ellipsoid: Ellipsoid
+    priv origin_lat_deg: f64
+    priv origin_lon_deg: f64
+    priv false_easting_m: f64
+    priv false_northing_m: f64
+    priv authalic: Authalic
+    priv origin_parallel: AuthalicParallel
+    /// `Rq D` and `Rq / D` in EPSG's terms.
+    priv east_radius_m: f64
+    priv north_radius_m: f64
+}
+
+/// Makes a projection from its parameters (EPSG method 9820).
+///
+/// Fails on non-finite values (`NonFiniteInput`) and an invalid origin (`InvalidGeographicCoord`).
+pub fn LambertAzimuthalEqualArea.new(params: LaeaParams) -> LambertAzimuthalEqualArea fails { LaeaError } {
+    let lat0 = params.natural_origin_lat_deg
+    let lon0 = params.natural_origin_lon_deg
+    if !lat0.is_finite()
+        || !lon0.is_finite()
+        || !params.false_easting_m.is_finite()
+        || !params.false_northing_m.is_finite()
+    {
+        fail LaeaError.NonFiniteInput
+    }
+    if lat0.abs() > 90.0 || lon0.abs() > 180.0 {
+        fail LaeaError.InvalidGeographicCoord
+    }
+    let authalic = authalic_of(params.ellipsoid)
+    let origin = authalic_parallel(authalic, lat0)
+    let radius_m = authalic_radius_m(authalic, params.ellipsoid)
+    let d = authalic_stretch(authalic, origin)
+    LambertAzimuthalEqualArea {
+        ellipsoid: params.ellipsoid,
+        origin_lat_deg: lat0,
+        origin_lon_deg: lon0,
+        false_easting_m: params.false_easting_m,
+        false_northing_m: params.false_northing_m,
+        authalic,
+        origin_parallel: origin,
+        east_radius_m: radius_m * d,
+        north_radius_m: radius_m / d,
+    }
+}
+
+/// Returns the projection's reference ellipsoid.
+pub fn LambertAzimuthalEqualArea.ellipsoid(laea: LambertAzimuthalEqualArea) -> Ellipsoid {
+    laea.ellipsoid
+}
+
+/// Returns the natural origin (`origin_lat_deg`, `origin_lon_deg`, `height_m = 0.0`).
+pub fn LambertAzimuthalEqualArea.origin(laea: LambertAzimuthalEqualArea) -> GeoCoord {
+    GeoCoord {
+        lat_deg: laea.origin_lat_deg,
+        lon_deg: laea.origin_lon_deg,
+        height_m: 0.0,
+    }
+}
+
+/// Returns the easting at the origin in metres.
+pub fn LambertAzimuthalEqualArea.false_easting_m(laea: LambertAzimuthalEqualArea) -> f64 {
+    laea.false_easting_m
+}
+
+/// Returns the northing at the origin in metres.
+pub fn LambertAzimuthalEqualArea.false_northing_m(laea: LambertAzimuthalEqualArea) -> f64 {
+    laea.false_northing_m
+}
+
+/// Converts geographic coordinates (decimal degrees, caller's datum) to projected grid
+/// coordinates in metres (`x = easting`, `y = northing`). `height_m` passes through into `z`.
+///
+/// Never shifts between datums. Fails on non-finite values, invalid geographic angles, and the point
+/// opposite the origin (`OutOfRange`).
+pub fn LambertAzimuthalEqualArea.forward(
+    laea: LambertAzimuthalEqualArea,
+    coord: GeoCoord,
+) -> ProjectedCoord fails { LaeaError } {
+    let p = laea_point(laea, coord)?
+    ProjectedCoord {
+        x: laea.false_easting_m + laea.east_radius_m * p.b * p.east,
+        y: laea.false_northing_m + laea.north_radius_m * p.b * p.north,
+        z: coord.height_m,
+    }
+}
+
+/// Converts projected grid coordinates in metres (`x = easting`, `y = northing`) back to
+/// geographic coordinates in decimal degrees on the same ellipsoid/datum. `z` passes through
+/// into `height_m`.
+///
+/// An origin at a pole comes back with the origin's longitude, and a position on the edge of the map
+/// as the point opposite the origin. Fails on non-finite values, and on positions outside the edge
+/// (`OutOfRange`).
+pub fn LambertAzimuthalEqualArea.inverse(
+    laea: LambertAzimuthalEqualArea,
+    coord: ProjectedCoord,
+) -> GeoCoord fails { LaeaError } {
+    if !coord.x.is_finite() || !coord.y.is_finite() || !coord.z.is_finite() {
+        fail LaeaError.NonFiniteInput
+    }
+    // The map's edge has the radius 2 here, so half the distance from the origin is sin(c / 2).
+    let u = 0.5 * (coord.x - laea.false_easting_m) / laea.east_radius_m
+    let v = 0.5 * (coord.y - laea.false_northing_m) / laea.north_radius_m
+    let sin_half_c = u.hypot(v)
+    if sin_half_c - 1.0 > EQUAL_AREA_EDGE {
+        fail LaeaError.OutOfRange
+    }
+    let cos_half_c = ((1.0 - sin_half_c) * (1.0 + sin_half_c)).max(0.0).sqrt()
+
+    // The point on the authalic sphere, first with the axes east, north and up at the origin, then
+    // turned around the east axis until the last one is the sphere's own.
+    let east = 2.0 * u * cos_half_c
+    let north = 2.0 * v * cos_half_c
+    let up = 1.0 - 2.0 * sin_half_c * sin_half_c
+    let to_meridian = up * laea.origin_parallel.cos_beta - north * laea.origin_parallel.sin_beta
+    let to_pole = up * laea.origin_parallel.sin_beta + north * laea.origin_parallel.cos_beta
+    let dlon_deg = east.atan2(to_meridian) * RAD_TO_DEG
+    GeoCoord {
+        lat_deg: authalic_latitude_deg(laea.authalic, to_pole, east.hypot(to_meridian)),
+        lon_deg: wrap_delta_lon_deg(laea.origin_lon_deg + dlon_deg),
+        height_m: coord.z,
+    }
+}
+
+/// Computes the meridian convergence (decimal degrees) and the point scale factors along the
+/// meridian and along the parallel at `coord` in one pass.
+///
+/// Away from the origin the two directions aren't at right angles on the map, so the product of the
+/// two scales is more than 1, though areas keep their size. Fails like `forward`, and with
+/// `OutOfRange` at the poles too, where no direction is the meridian's.
+pub fn LambertAzimuthalEqualArea.factors(
+    laea: LambertAzimuthalEqualArea,
+    coord: GeoCoord,
+) -> EqualAreaFactors fails { LaeaError } {
+    let p = laea_point(laea, coord)?
+    if coord.lat_deg.abs() == 90.0 {
+        fail LaeaError.OutOfRange
+    }
+    let sin0 = laea.origin_parallel.sin_beta
+    let cos0 = laea.origin_parallel.cos_beta
+    let sin_beta = p.parallel.sin_beta
+    let cos_beta = p.parallel.cos_beta
+    let d = authalic_stretch(laea.authalic, laea.origin_parallel)
+
+    // A step of length 1 to the north on the authalic sphere, laid flat along the line from the
+    // origin, is (turn_x, turn_y), and one to the east is (turn_y, -turn_x).
+    let g = p.one_plus_cos_c
+    let inward = sin0 * cos_beta - cos0 * sin_beta * p.cos_dlon
+    let turn_x = -sin_beta * p.sin_dlon - inward * p.east / g
+    let turn_y = cos0 * cos_beta + sin0 * sin_beta * p.cos_dlon - inward * p.north / g
+
+    // The map shrinks a step to 1 / b along that line, and stretches the part across it to b.
+    let north_across = cos0 * p.sin_dlon / (g * g)
+    let east_across = inward / (g * g)
+    let north_x = d / p.b * (turn_x - north_across * p.north)
+    let north_y = (turn_y + north_across * p.east) / (d * p.b)
+    let east_x = d / p.b * (turn_y - east_across * p.north)
+    let east_y = (-turn_x + east_across * p.east) / (d * p.b)
+
+    let stretch = authalic_stretch(laea.authalic, p.parallel)
+    EqualAreaFactors {
+        convergence_deg: (-north_x).atan2(north_y) * RAD_TO_DEG,
+        meridian_scale: north_x.hypot(north_y) * stretch,
+        parallel_scale: east_x.hypot(east_y) / stretch,
+    }
+}
+
+/// Converts a slice of geographic coordinates into `output` (metres) without heap allocation.
+pub fn LambertAzimuthalEqualArea.forward_batch(
+    laea: LambertAzimuthalEqualArea,
+    input: [GeoCoord],
+    mut output: [ProjectedCoord],
+) -> () fails { LaeaError } {
+    let len = input.len()
+    if len != output.len() {
+        fail LaeaError.BufferLengthMismatch { input_len: len, output_len: output.len() }
+    }
+    for i in 0u64..len {
+        output[i] = laea.forward(input[i])?
+    }
+}
+
+/// Converts a slice of projected coordinates (metres) into `output` (degrees) without heap allocation.
+pub fn LambertAzimuthalEqualArea.inverse_batch(
+    laea: LambertAzimuthalEqualArea,
+    input: [ProjectedCoord],
+    mut output: [GeoCoord],
+) -> () fails { LaeaError } {
+    let len = input.len()
+    if len != output.len() {
+        fail LaeaError.BufferLengthMismatch { input_len: len, output_len: output.len() }
+    }
+    for i in 0u64..len {
+        output[i] = laea.inverse(input[i])?
+    }
+}
+
+/// A point on the authalic sphere of radius 1, seen from the origin at the angle `c`.
+priv struct LaeaPoint {
+    parallel: AuthalicParallel
+    sin_dlon: f64
+    cos_dlon: f64
+    /// How far the point is to the east and to the north of the line through the origin.
+    east: f64
+    north: f64
+    one_plus_cos_c: f64
+    /// `sqrt(2 / (1 + cos c))`, from (east, north) to the map. EPSG's `B`, over `Rq`.
+    b: f64
+}
+
+/// Checks a point and puts it on the authalic sphere.
+priv fn laea_point(laea: LambertAzimuthalEqualArea, coord: GeoCoord) -> LaeaPoint fails { LaeaError } {
+    if !coord.lat_deg.is_finite() || !coord.lon_deg.is_finite() || !coord.height_m.is_finite() {
+        fail LaeaError.NonFiniteInput
+    }
+    if coord.lat_deg.abs() > 90.0 || coord.lon_deg.abs() > 180.0 {
+        fail LaeaError.InvalidGeographicCoord
+    }
+    let dlon_deg = wrap_delta_lon_deg(coord.lon_deg - laea.origin_lon_deg)
+    // On the far side from the distance to the opposite meridian, which keeps the digits close to it.
+    let (sin_half, cos_half) = if dlon_deg.abs() > 90.0 {
+        let (s, c) = (0.5 * (180.0 - dlon_deg.abs()) * DEG_TO_RAD).sin_cos()
+        (c.copysign(dlon_deg), s)
+    } else {
+        (0.5 * dlon_deg * DEG_TO_RAD).sin_cos()
+    }
+    let sin0 = laea.origin_parallel.sin_beta
+    let cos0 = laea.origin_parallel.cos_beta
+    let parallel = authalic_parallel(laea.authalic, coord.lat_deg)
+    let sin_beta = parallel.sin_beta
+    let cos_beta = parallel.cos_beta
+
+    // 1 + cos(c) as 1 - cos(beta + beta0) and a part for the longitude. Neither is negative, so
+    // nothing cancels close to the point opposite the origin, where both go to 0.
+    let sin_sum = sin_beta * cos0 + cos_beta * sin0
+    let cos_sum = cos_beta * cos0 - sin_beta * sin0
+    let from_lat = if cos_sum > 0.0 { sin_sum * sin_sum / (1.0 + cos_sum) } else { 1.0 - cos_sum }
+    let one_plus_cos_c = from_lat + 2.0 * cos_beta * cos0 * cos_half * cos_half
+    if one_plus_cos_c < LAEA_OPPOSITE {
+        fail LaeaError.OutOfRange
+    }
+    let sin_dlon = 2.0 * sin_half * cos_half
+    let east = cos_beta * sin_dlon
+    let north = (sin_beta * cos0 - cos_beta * sin0) + 2.0 * sin0 * cos_beta * sin_half * sin_half
+    // On the far side as 2 sin(c / 2) / sin(c), which puts the point at the right distance from the
+    // map's edge even where its direction is known badly.
+    let b = if one_plus_cos_c < 1.0 {
+        (4.0 - 2.0 * one_plus_cos_c).sqrt() / east.hypot(north)
+    } else {
+        (2.0 / one_plus_cos_c).sqrt()
+    }
+    LaeaPoint {
+        parallel,
+        sin_dlon,
+        cos_dlon: 1.0 - 2.0 * sin_half * sin_half,
+        east,
+        north,
+        one_plus_cos_c,
+        b,
+    }
+}

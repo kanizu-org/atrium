@@ -1,0 +1,396 @@
+namespace transfuse
+
+/// A grid on GRS80 at longitude 10, without easting and northing at its origin.
+priv fn albers_plain(origin_lat_deg: f64, lat1_deg: f64, lat2_deg: f64) -> AlbersEqualArea fails { AlbersError } {
+    AlbersEqualArea.new(
+        ellipsoid: Ellipsoid.grs80(),
+        false_origin_lat_deg: origin_lat_deg,
+        false_origin_lon_deg: 10.0,
+        first_parallel_deg: lat1_deg,
+        second_parallel_deg: lat2_deg,
+        false_origin_easting_m: 0.0,
+        false_origin_northing_m: 0.0,
+    )?
+}
+
+/// NAD83 / Conus Albers (EPSG:5070).
+priv fn albers_conus() -> AlbersEqualArea fails { AlbersError } {
+    AlbersEqualArea.new(
+        ellipsoid: Ellipsoid.grs80(),
+        false_origin_lat_deg: 23.0,
+        false_origin_lon_deg: -96.0,
+        first_parallel_deg: 29.5,
+        second_parallel_deg: 45.5,
+        false_origin_easting_m: 0.0,
+        false_origin_northing_m: 0.0,
+    )?
+}
+
+/// GDA94 / Australian Albers (EPSG:3577).
+priv fn albers_australia() -> AlbersEqualArea fails { AlbersError } {
+    AlbersEqualArea.new(
+        ellipsoid: Ellipsoid.grs80(),
+        false_origin_lat_deg: 0.0,
+        false_origin_lon_deg: 132.0,
+        first_parallel_deg: -18.0,
+        second_parallel_deg: -36.0,
+        false_origin_easting_m: 0.0,
+        false_origin_northing_m: 0.0,
+    )?
+}
+
+/// Checks one point against PROJ, both ways, with its two scales and its convergence.
+priv fn check_albers_ref(
+    albers: AlbersEqualArea,
+    g: GeoCoord,
+    want: ProjectedCoord,
+    ref_parallel_scale: f64,
+    ref_meridian_scale: f64,
+    ref_conv_deg: f64,
+) fails { AlbersError } {
+    let p = albers.forward(g)?
+    assert (p.x - want.x).hypot(p.y - want.y) < 0.0001
+    assert p.z == g.height_m
+    let back = albers.inverse(ProjectedCoord { z: g.height_m, ..want })?
+    assert lcc_ground_m(back, g) < 0.0001
+    assert back.height_m == g.height_m
+
+    // The table has 8 decimals of the convergence and 9 of the scales.
+    let f = albers.factors(g)?
+    assert (f.convergence_deg - ref_conv_deg).abs() < 0.6e-8
+    assert (f.parallel_scale - ref_parallel_scale).abs() < 0.6e-9
+    assert (f.meridian_scale - ref_meridian_scale).abs() < 0.6e-9
+}
+
+test "albers proj 9.8.1 reference grids" {
+    let conus = albers_conus()?
+    check_albers_ref(
+        conus, GeoCoord { lat_deg: 38.9, lon_deg: -77.03, height_m: 21.75 },
+        projected_2d(1619096.3414, 1925838.0437), 0.990450636, 1.009641433, 11.43706553,
+    )?
+    check_albers_ref(
+        conus, geo_2d(47.6, -122.33),
+        projected_2d(-1968025.5403, 3008409.0761), 1.006770243, 0.993275285, -15.87442991,
+    )?
+    let australia = albers_australia()?
+    assert australia.cone_constant() < 0.0
+    check_albers_ref(
+        australia, geo_2d(-33.85, 151.2),
+        projected_2d(1760449.3357, -3826548.0427), 0.994481495, 1.005549128, -8.61079675,
+    )?
+    check_albers_ref(
+        australia, geo_2d(-12.46, 130.84),
+        projected_2d(-128368.2194, -1314806.1986), 1.017930166, 0.982385662, 0.52023564,
+    )?
+}
+
+test "albers origin and scales on the standard parallels" {
+    let albers = AlbersEqualArea.new(
+        ellipsoid: Ellipsoid.airy_1830(),
+        false_origin_lat_deg: 45.0,
+        false_origin_lon_deg: -126.0,
+        first_parallel_deg: 58.5,
+        second_parallel_deg: 50.0,
+        false_origin_easting_m: 1000000.0,
+        false_origin_northing_m: -500000.0,
+    )?
+    assert albers.ellipsoid().semi_major_m() == 6377563.396
+    assert albers.origin().lat_deg == 45.0 && albers.origin().lon_deg == -126.0
+    let p = albers.forward(albers.origin())?
+    assert p.x == albers.false_easting_m()
+    assert p.y == albers.false_northing_m()
+    for lat_deg in [50.0f64, 58.5] {
+        let f = albers.factors(geo_2d(lat_deg, -110.0))?
+        assert (f.meridian_scale - 1.0).abs() < 1.0e-14
+        assert (f.parallel_scale - 1.0).abs() < 1.0e-14
+    }
+}
+
+test "albers parallels in either order, the same, and close together" {
+    let g = geo_2d(48.0, 15.0)
+    let a = albers_plain(46.0, 44.0, 49.0)?.forward(g)?
+    let b = albers_plain(46.0, 49.0, 44.0)?.forward(g)?
+    assert (a.x - b.x).hypot(a.y - b.y) < 1.0e-8
+
+    // Expected values from the EPSG formulas in 80 digits, with `n = sin(45)`.
+    let same = albers_plain(45.0, 45.0, 45.0)?
+    assert (same.cone_constant() - (45.0 * DEG_TO_RAD).sin()).abs() < 1.0e-15
+    let p = same.forward(g)?
+    assert (p.x - 373428.6937860).hypot(p.y - 344850.2322198) < 1.0e-6
+
+    // As the second parallel comes closer, the map goes to that one evenly, though 0 / 0 is near.
+    let last = 1.0
+    for lat2_deg in [45.001f64, 45.00001, 45.0000001, 45.000000001] {
+        let q = albers_plain(45.0, 45.0, lat2_deg)?.forward(g)?
+        let off_m = (q.x - p.x).hypot(q.y - p.y)
+        assert off_m < last
+        last = off_m / 50.0
+    }
+}
+
+test "albers parallels on both sides of the equator" {
+    // Expected values from the EPSG formulas in 80 digits. The centre of this cone is 6e13 m away.
+    let flat = albers_plain(0.0, -30.0, 30.00001)?
+    let g = geo_2d(12.0, 17.0)
+    let p = flat.forward(g)?
+    assert (p.x - 675403.9138352).hypot(p.y - 1520005.3575391) < 1.0e-6
+    assert lcc_ground_m(flat.inverse(p)?, g) < 0.0001
+
+    // The parallel farther from the equator decides which way the cone opens.
+    assert albers_plain(0.0, -20.0, 40.0)?.cone_constant() > 0.0
+    assert albers_plain(0.0, 20.0, -40.0)?.cone_constant() < 0.0
+
+    for lat_deg in [90.0f64, 30.0, 0.5, 0.0] {
+        assert (try albers_plain(0.0, lat_deg, -lat_deg)).err() == .Some(AlbersError.NoCone)
+        assert (try albers_plain(0.0, -lat_deg, lat_deg)).err() == .Some(AlbersError.NoCone)
+    }
+}
+
+test "albers a mirrored cone gives a mirrored map" {
+    let north = albers_plain(35.0, 20.0, 55.0)?
+    let south = albers_plain(-35.0, -20.0, -55.0)?
+    for lat_deg in [-90.0f64, -40.0, 0.0, 35.0, 60.0, 90.0] {
+        for lon_deg in [-120.0f64, 10.0, 77.0] {
+            let p = north.forward(geo_2d(lat_deg, lon_deg))?
+            let q = south.forward(geo_2d(-lat_deg, lon_deg))?
+            assert (p.x - q.x).hypot(p.y + q.y) < 1.0e-8
+        }
+    }
+}
+
+test "albers the poles are arcs, or a point when one is a standard parallel" {
+    for h in [1.0f64, -1.0] {
+        let arcs = albers_plain(h * 50.0, h * 40.0, h * 60.0)?
+        for pole_deg in [90.0f64, -90.0] {
+            let pole = geo_2d(pole_deg, -100.0)
+            let p = arcs.forward(pole)?
+            let back = arcs.inverse(p)?
+            assert (back.lon_deg + 100.0).abs() < 1.0e-9
+            // Close to an arc, a nanometre on the map is decimetres on the ground.
+            assert (back.lat_deg - pole_deg).abs() * 111320.0 < 1.0
+            assert (try arcs.factors(pole)).err() == .Some(AlbersError.OutOfRange)
+
+            // Straight across the arc: a point 1 m on the map's side of it, and one 1 mm beyond.
+            let inside = arcs.forward(geo_2d(pole_deg * (1.0 - 1.0e-3), -100.0))?
+            let len_m = (inside.x - p.x).hypot(inside.y - p.y)
+            let ux = (inside.x - p.x) / len_m
+            let uy = (inside.y - p.y) / len_m
+            assert arcs.inverse(projected_2d(p.x + ux, p.y + uy))?.lat_deg.abs() < 90.0
+            let beyond = projected_2d(p.x - 0.001 * ux, p.y - 0.001 * uy)
+            assert (try arcs.inverse(beyond)).err() == .Some(AlbersError.OutOfRange)
+        }
+
+        // Expected values from the EPSG formulas in 80 digits. The first point is 1 cm from the pole.
+        let point = albers_plain(h * 90.0, h * 90.0, h * 60.0)?
+        let near = point.forward(geo_2d(h * 89.9999999, 40.0))?
+        assert (near.x - 0.005427070128).hypot(near.y + h * 0.010210484615) < 1.0e-11
+        let near_back = point.inverse(near)?
+        assert (near_back.lon_deg - 40.0).abs() < 1.0e-12
+        assert (near_back.lat_deg - h * 89.9999999).abs() < 1.0e-13
+        let far = point.forward(geo_2d(h * 20.0, -100.0))?
+        assert (far.x + 7390515.4031346).hypot(far.y - h * 1656788.8284306) < 1.0e-6
+        assert lcc_ground_m(point.inverse(far)?, geo_2d(h * 20.0, -100.0)) < 0.0001
+        let tip = point.forward(geo_2d(h * 90.0, -100.0))?
+        assert tip.x == 0.0 && tip.y == 0.0
+        let tip_back = point.inverse(tip)?
+        assert tip_back.lat_deg == h * 90.0 && tip_back.lon_deg == 10.0
+
+        // With both parallels at the pole the cone is a plane: the polar azimuthal map.
+        let plane = LambertAzimuthalEqualArea.new(
+            ellipsoid: Ellipsoid.grs80(),
+            natural_origin_lat_deg: h * 90.0,
+            natural_origin_lon_deg: 10.0,
+            false_easting_m: 0.0,
+            false_northing_m: 0.0,
+        ) catch { _ => { assert false; return } }
+        let cone = albers_plain(h * 90.0, h * 90.0, h * 90.0)?
+        for lat_deg in [89.99999f64, 70.0, 0.0, -50.0] {
+            let p = cone.forward(geo_2d(h * lat_deg, 75.0))?
+            let q = plane.forward(geo_2d(h * lat_deg, 75.0)) catch { _ => { assert false; return } }
+            assert (p.x - q.x).hypot(p.y - q.y) < 1.0e-7
+        }
+    }
+}
+
+test "albers a standard parallel very close to a pole" {
+    for to_pole_deg in [1.0e-2f64, 1.0e-3, 1.0e-4, 1.0e-5, 1.0e-6, 1.0e-7] {
+        let near_deg = 90.0 - to_pole_deg
+        // The parallel's radius over `a`. The pole's arc is `sqrt(1 - n)` as wide.
+        let m = authalic_parallel(authalic_of(Ellipsoid.grs80()), near_deg).m
+        for parallels in [(near_deg, 20.0f64), (20.0f64, near_deg)] {
+            let albers = albers_plain(90.0, parallels.0, parallels.1)?
+            assert (albers.t_pole / (m * (1.0 - albers.cone_constant).sqrt()) - 1.0).abs() < 1.0e-4
+        }
+    }
+
+    // Twice the same one leaves the pole as good as a point, and rounding never less than one.
+    let to_pole_deg = 1.0f64
+    for _ in 0u64..200u64 {
+        to_pole_deg = to_pole_deg * 0.9
+        let near_deg = 90.0 - to_pole_deg
+        let m = authalic_parallel(authalic_of(Ellipsoid.grs80()), near_deg).m
+        let same = albers_plain(90.0, near_deg, near_deg)?
+        assert same.t_pole >= 0.0 && same.t_pole <= m * m + 1.0e-15
+    }
+}
+
+test "albers the flat cone leaves a gap" {
+    let albers = albers_plain(50.0, 40.0, 60.0)?
+    let r_m = albers.ellipsoid.a_m * albers.t_origin / albers.cone_constant
+    let half_map = std.f64.PI * albers.cone_constant
+    for side in [-1.0f64, 1.0] {
+        let (sin_in, cos_in) = (side * (half_map - 1.0e-9)).sin_cos()
+        let g = albers.inverse(projected_2d(r_m * sin_in, r_m - r_m * cos_in))?
+        assert (g.lat_deg - 50.0).abs() < 1.0e-12
+        assert (g.lon_deg + 170.0).abs() < 1.0e-6
+        let (sin_out, cos_out) = (side * (half_map + 1.0e-9)).sin_cos()
+        let gap = projected_2d(r_m * sin_out, r_m - r_m * cos_out)
+        assert (try albers.inverse(gap)).err() == .Some(AlbersError.OutOfRange)
+    }
+    // The meridian opposite the origin is the edge of the map, and comes back.
+    let edge = geo_2d(-20.0, -170.0)
+    assert lcc_ground_m(albers.inverse(albers.forward(edge)?)?, edge) < 0.0001
+}
+
+test "albers areas on the map are the areas on the ellipsoid" {
+    let cells: [(AlbersEqualArea, AreaCell); 4] = [
+        (albers_conus()?, AreaCell { lat_deg: 48.0, lon_deg: 2.0, area_m2: 8217732076.144 }),
+        (albers_australia()?, AreaCell { lat_deg: -34.0, lon_deg: 151.0, area_m2: 10306222570.596 }),
+        (albers_plain(0.0, 30.0, 30.0)?, AreaCell { lat_deg: 0.0, lon_deg: 0.0, area_m2: 12308463893.995 }),
+        (albers_plain(0.0, -30.0, 30.01)?, AreaCell { lat_deg: 89.0, lon_deg: 0.0, area_m2: 108866681.636 }),
+    ]
+    for c in cells {
+        let side = 250u64
+        let first = c.0.forward(area_cell_corner(c.1, side, 0u64))?
+        let p = first
+        let twice_m2 = 0.0
+        for i in 1u64..4u64 * side {
+            let q = c.0.forward(area_cell_corner(c.1, side, i))?
+            twice_m2 = twice_m2 + twice_area_m2(first, p, q)
+            p = q
+        }
+        assert (0.5 * twice_m2 / c.1.area_m2 - 1.0).abs() < 1.0e-6
+    }
+}
+
+test "albers reports the error for each invalid input" {
+    let good = AlbersParams {
+        ellipsoid: Ellipsoid.wgs84(),
+        false_origin_lat_deg: 40.0,
+        false_origin_lon_deg: 96.0,
+        first_parallel_deg: 20.0,
+        second_parallel_deg: 60.0,
+        false_origin_easting_m: 0.0,
+        false_origin_northing_m: 0.0,
+    }
+    let cases: [(AlbersParams, AlbersError); 10] = [
+        (AlbersParams { first_parallel_deg: 90.5, ..good }, AlbersError.InvalidParallel),
+        (AlbersParams { second_parallel_deg: -90.5, ..good }, AlbersError.InvalidParallel),
+        (AlbersParams { first_parallel_deg: std.f64.NAN, ..good }, AlbersError.NonFiniteInput),
+        (AlbersParams { second_parallel_deg: std.f64.INFINITY, ..good }, AlbersError.NonFiniteInput),
+        (AlbersParams { false_origin_lat_deg: -90.5, ..good }, AlbersError.InvalidGeographicCoord),
+        (AlbersParams { false_origin_lat_deg: std.f64.NAN, ..good }, AlbersError.NonFiniteInput),
+        (AlbersParams { false_origin_lon_deg: 180.5, ..good }, AlbersError.InvalidGeographicCoord),
+        (AlbersParams { false_origin_lon_deg: std.f64.NAN, ..good }, AlbersError.NonFiniteInput),
+        (AlbersParams { false_origin_easting_m: std.f64.NAN, ..good }, AlbersError.NonFiniteInput),
+        (AlbersParams { false_origin_northing_m: std.f64.INFINITY, ..good }, AlbersError.NonFiniteInput),
+    ]
+    for c in cases {
+        assert (try AlbersEqualArea.new(c.0)).err() == .Some(c.1)
+    }
+
+    let albers = AlbersEqualArea.new(good)?
+    for g in [geo_2d(90.5, 0.0), geo_2d(0.0, -180.5)] {
+        assert (try albers.forward(g)).err() == .Some(AlbersError.InvalidGeographicCoord)
+        assert (try albers.factors(g)).err() == .Some(AlbersError.InvalidGeographicCoord)
+    }
+    for g in [geo_2d(std.f64.NAN, 0.0), geo_2d(0.0, std.f64.INFINITY), GeoCoord { height_m: std.f64.NAN, ..geo_2d(0.0, 0.0) }] {
+        assert (try albers.forward(g)).err() == .Some(AlbersError.NonFiniteInput)
+    }
+    assert (try albers.inverse(projected_2d(std.f64.NAN, 0.0))).err() == .Some(AlbersError.NonFiniteInput)
+    assert (try albers.inverse(projected_2d(0.0, std.f64.INFINITY))).err() == .Some(AlbersError.NonFiniteInput)
+    // Numbers so large that a square or a quotient overflows, in every direction.
+    let speck = Ellipsoid.new(1.0e-300, 298.0) ?? { assert false; return }
+    let tiny = AlbersEqualArea.new(AlbersParams { ellipsoid: speck, ..good })?
+    for x in [-1.0e300f64, 0.0, 1.0e300] {
+        for y in [-1.0e300f64, 1.0e300] {
+            assert (try albers.inverse(projected_2d(x, y))).err() == .Some(AlbersError.OutOfRange)
+            assert (try tiny.inverse(projected_2d(x, y))).err() == .Some(AlbersError.OutOfRange)
+        }
+    }
+}
+
+test "albers batch conversions match scalar and do not allocate" {
+    let albers = albers_conus()?
+    let geos: Vec<GeoCoord> = [
+        GeoCoord { lat_deg: 38.9, lon_deg: -77.03, height_m: 12.0 },
+        GeoCoord { lat_deg: 47.6, lon_deg: -122.33, height_m: 230.5 },
+        GeoCoord { lat_deg: 23.0, lon_deg: -96.0, height_m: -4.25 },
+    ]
+    let n = geos.len()
+    let projs: Vec<ProjectedCoord> = Vec.filled<ProjectedCoord>(n, projected_2d(0.0, 0.0))
+    let back: Vec<GeoCoord> = Vec.filled<GeoCoord>(n, geo_2d(0.0, 0.0))
+
+    let allocs_before = std.perf.heap_allocs()
+    albers.forward_batch(geos.view_of(), mut projs.slice_mut(0u64, n))?
+    albers.inverse_batch(projs.view_of(), mut back.slice_mut(0u64, n))?
+    assert std.perf.heap_allocs() == allocs_before
+
+    for i in 0u64..n {
+        let p = albers.forward(geos[i])?
+        assert projs[i].x == p.x && projs[i].y == p.y && projs[i].z == p.z
+        assert lcc_ground_m(back[i], geos[i]) < 0.0001
+        assert back[i].height_m == geos[i].height_m
+    }
+
+    let short_err = AlbersError.BufferLengthMismatch { input_len: 3u64, output_len: 2u64 }
+    assert (try albers.forward_batch(geos.view_of(), mut projs.slice_mut(0u64, 2u64))).err() == .Some(short_err)
+    assert (try albers.inverse_batch(projs.view_of(), mut back.slice_mut(0u64, 2u64))).err() == .Some(short_err)
+}
+
+test "albers property roundtrip and factors on the whole map" (seed: u64) {
+    let rng = std.rand.seeded(seed ^ 0xA43_A1BE_2026u64)
+    let flat = Ellipsoid.new(6378137.0, 5.0) ?? { assert false; return }
+    for ell in [Ellipsoid.grs80(), Ellipsoid.bessel_1841(), flat] {
+        for grid_idx in 0u64..24u64 {
+            let lat1_deg = (rng.unit() * 2.0 - 1.0) * 90.0
+            let lat2_deg = if grid_idx % 4u64 == 0u64 { lat1_deg } else { (rng.unit() * 2.0 - 1.0) * 90.0 }
+            let albers = AlbersEqualArea.new(
+                ellipsoid: ell,
+                false_origin_lat_deg: (rng.unit() * 2.0 - 1.0) * 90.0,
+                false_origin_lon_deg: (rng.unit() * 2.0 - 1.0) * 180.0,
+                first_parallel_deg: lat1_deg,
+                second_parallel_deg: lat2_deg,
+                false_origin_easting_m: (rng.unit() * 2.0 - 1.0) * 5000000.0,
+                false_origin_northing_m: (rng.unit() * 2.0 - 1.0) * 10000000.0,
+            )?
+            assert albers.cone_constant() * (lat1_deg + lat2_deg) > 0.0
+
+            for _ in 0u64..40u64 {
+                let g = GeoCoord {
+                    lat_deg: (rng.unit() * 2.0 - 1.0) * 89.9,
+                    lon_deg: (rng.unit() * 2.0 - 1.0) * 180.0,
+                    height_m: (rng.unit() * 2.0 - 1.0) * 4000.0,
+                }
+                let p = albers.forward(g)?
+                let back = albers.inverse(p)?
+                assert lcc_ground_m(back, g) < 0.0001
+                assert back.height_m == g.height_m
+                assert back.lon_deg > -180.0 && back.lon_deg <= 180.0
+
+                // The factors say how a metre to the north lands on the grid.
+                let f = albers.factors(g)?
+                let step_deg = 0.0001
+                let a = albers.forward(geo_2d(g.lat_deg - step_deg, g.lon_deg))?
+                let b = albers.forward(geo_2d(g.lat_deg + step_deg, g.lon_deg))?
+                let w = authalic_w(albers.authalic.e, (g.lat_deg * DEG_TO_RAD).sin())
+                let e2 = albers.authalic.e * albers.authalic.e
+                let north_m = 2.0 * step_deg * DEG_TO_RAD * ell.a_m * (1.0 - e2) / (w * w.sqrt())
+                assert ((b.x - a.x).hypot(b.y - a.y) / north_m / f.meridian_scale - 1.0).abs() < 1.0e-5
+                let turn_deg = -(b.x - a.x).atan2(b.y - a.y) * RAD_TO_DEG - f.convergence_deg
+                assert turn_deg.abs() < 0.0001
+                assert (f.meridian_scale * f.parallel_scale - 1.0).abs() < 1.0e-14
+            }
+        }
+    }
+}

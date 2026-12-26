@@ -1,0 +1,15 @@
+namespace plasma
+
+// ISO 8859-1, also called Latin-1: the letters of western Europe in one byte each.
+
+/// ISO 8859-1, in which every byte is the character with the same number.
+///
+/// The bytes 80 to 9F are control characters. A text that has printed signs there is in
+/// Windows-1252.
+pub fn iso_8859_1() -> CodePage {
+    let characters = std.text.Builder.new()
+    for code in 0x80u32..0x100u32 {
+        let _ = characters.push_scalar(code)
+    }
+    CodePage.from_table("ISO 8859-1", 0x80u8, characters.finish(), "")
+}

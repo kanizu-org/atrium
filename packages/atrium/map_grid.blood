@@ -1,0 +1,65 @@
+namespace atrium
+
+/// A map grid of either projection.
+pub enum MapGrid {
+    Tmerc(transfuse.TransverseMercator)
+    Lcc(transfuse.LambertConformalConic)
+}
+
+/// Why the numbers of a coordinate system make no grid.
+@derive(Copy, Eq, Show)
+pub enum MapGridError {
+    Tmerc(transfuse.TmercError)
+    Lcc(transfuse.LccError)
+}
+
+/// Inverse flattening that stands for a sphere, which has none. The poles of an Earth-sized ellipsoid
+/// with it are less than a nanometre off the sphere.
+const MAP_GRID_SPHERE: f64 = 1.0e17
+
+/// Makes the grid that a coordinate system describes, on the system's own datum and in metres.
+///
+/// The system's axes and unit are left to the caller: the grid takes and gives eastings and northings in
+/// metres, whatever `crs.axes` and `crs.metres_per_unit` say.
+pub fn map_grid_from_crs(crs: plasma.ProjectedCrs) -> MapGrid fails { MapGridError } {
+    let inverse_flattening = if crs.inverse_flattening == 0.0 { MAP_GRID_SPHERE } else { crs.inverse_flattening }
+    let ellipsoid = try { transfuse.Ellipsoid.new(crs.semi_major_m, inverse_flattening)? } catch {
+        e => fail MapGridError.Tmerc(e)
+    }
+    match crs.projection {
+        .TransverseMercator { origin_lat_deg, origin_lon_deg, scale_factor, false_easting_m, false_northing_m } => {
+            let params = transfuse.TransverseMercatorParams {
+                ellipsoid,
+                origin_lat_deg,
+                origin_lon_deg,
+                scale_factor,
+                false_easting_m,
+                false_northing_m,
+            }
+            MapGrid.Tmerc(try { transfuse.TransverseMercator.new(params)? } catch { e => fail MapGridError.Tmerc(e) })
+        }
+        .LambertOneParallel { origin_lat_deg, origin_lon_deg, scale_factor, false_easting_m, false_northing_m } => {
+            let params = transfuse.LccOneParallelParams {
+                ellipsoid,
+                natural_origin_lat_deg: origin_lat_deg,
+                natural_origin_lon_deg: origin_lon_deg,
+                scale_factor,
+                false_easting_m,
+                false_northing_m,
+            }
+            MapGrid.Lcc(try { transfuse.LambertConformalConic.from_one_parallel(params)? } catch { e => fail MapGridError.Lcc(e) })
+        }
+        .LambertTwoParallels { origin_lat_deg, origin_lon_deg, first_parallel_deg, second_parallel_deg, origin_easting_m, origin_northing_m } => {
+            let params = transfuse.LccTwoParallelsParams {
+                ellipsoid,
+                false_origin_lat_deg: origin_lat_deg,
+                false_origin_lon_deg: origin_lon_deg,
+                first_parallel_deg,
+                second_parallel_deg,
+                false_origin_easting_m: origin_easting_m,
+                false_origin_northing_m: origin_northing_m,
+            }
+            MapGrid.Lcc(try { transfuse.LambertConformalConic.from_two_parallels(params)? } catch { e => fail MapGridError.Lcc(e) })
+        }
+    }
+}

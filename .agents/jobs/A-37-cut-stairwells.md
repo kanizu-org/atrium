@@ -1,9 +1,9 @@
 ---
 id: A-37
 title: Floors show their stairwells and shafts
-status: claimed
+status: done
 waits_on: A-32
-agent: Claude Code, 2026-12-26T10:43Z
+agent: Claude Code, 2026-12-26T11:26Z
 ---
 
 # A-37: Cut stairwells and shafts out of floors
