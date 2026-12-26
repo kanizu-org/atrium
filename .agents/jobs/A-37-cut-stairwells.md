@@ -44,7 +44,7 @@ Made with IfcOpenShell 0.9.0 and Shapely 2.2.0 by the rule above, in m². Floors
 | Model | Floor | Slabs joined | With the openings cut |
 |---|---|---:|---:|
 | `DigitalHub.ifc` | E00_OKRD | 2964.18 | 2911.17 |
-| `DigitalHub.ifc` | E01_OKRD | 1255.51 | 1126.10 |
+| `DigitalHub.ifc` | E01_OKRD | 1255.51 | 1125.59 |
 | `Institute.ifc` | Erdgeschoss | 537.00 | 521.40 |
 | `Institute.ifc` | 1. Obergeschoss | 544.00 | 528.40 |
 | `Institute.ifc` | 2. Obergeschoss and Dachgeschoss | 516.00 | 500.40 |
@@ -52,7 +52,9 @@ Made with IfcOpenShell 0.9.0 and Shapely 2.2.0 by the rule above, in m². Floors
 | `SmileyWest.ifc` | 1.OG | 539.35 | 499.15 |
 | `SmileyWest.ifc` | 2.OG | 539.41 | 499.21 |
 
-They were made once, by one script. If you get another value, find out which is right and say so.
+Two slabs of E01_OKRD are an `IFCBOOLEANRESULT`, which Atrium doesn't read. They are left out here; with them the floor has 1126.10 m².
+
+The values were made once, by one script. If you get another value, find out which is right and say so.
 
 ## Leave alone
 
