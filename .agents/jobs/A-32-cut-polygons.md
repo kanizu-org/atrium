@@ -1,9 +1,9 @@
 ---
 id: A-32
 title: marrow cuts polygons and finds what they share
-status: codex
+status: claimed
 waits_on:
-agent:
+agent: Codex 2026-12-26T10:18:08Z
 ---
 
 # A-32: Cut polygons, and find what they share
