@@ -462,3 +462,75 @@ END-ISO-10303-21;
     assert (try read_ifc_room_outline(file, 64u64, id_t, opts)).err() is .Some(e) && e.kind == .Cycle
     assert (try read_ifc_room_outline(file, 71u64, id_t, opts)).err() is .Some(e) && e.kind == .NoUsableRepresentation
 }
+
+test "ifc_outline footprints that share an edge or overlap in part stay polygons of their own" {
+    // Big room (0,0)-(10,20). Shape 200: a smaller one to its left that shares the edge x = 0.
+    // Shape 300: one that sticks out to the right. Shape 400: one inside that touches two walls.
+    let text = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINTLIST2D(((0.,0.),(10.,0.),(10.,20.),(0.,20.),(0.,0.)));
+#2=IFCCARTESIANPOINTLIST2D(((-10.,0.),(0.,0.),(0.,10.),(-10.,10.),(-10.,0.)));
+#3=IFCCARTESIANPOINTLIST2D(((5.,5.),(15.,5.),(15.,10.),(5.,10.),(5.,5.)));
+#4=IFCCARTESIANPOINTLIST2D(((0.,0.),(5.,0.),(5.,5.),(0.,5.),(0.,0.)));
+#11=IFCINDEXEDPOLYCURVE(#1,$,.F.);
+#12=IFCINDEXEDPOLYCURVE(#2,$,.F.);
+#13=IFCINDEXEDPOLYCURVE(#3,$,.F.);
+#14=IFCINDEXEDPOLYCURVE(#4,$,.F.);
+#21=IFCGEOMETRICCURVESET((#11,#12));
+#22=IFCGEOMETRICCURVESET((#11,#13));
+#23=IFCGEOMETRICCURVESET((#11,#14));
+#31=IFCSHAPEREPRESENTATION($,'FootPrint','GeometricCurveSet',(#21));
+#32=IFCSHAPEREPRESENTATION($,'FootPrint','GeometricCurveSet',(#22));
+#33=IFCSHAPEREPRESENTATION($,'FootPrint','GeometricCurveSet',(#23));
+#200=IFCPRODUCTDEFINITIONSHAPE($,$,(#31));
+#300=IFCPRODUCTDEFINITIONSHAPE($,$,(#32));
+#400=IFCPRODUCTDEFINITIONSHAPE($,$,(#33));
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let file = read_step(text)?
+    let opts = IfcOutlineOptions { max_arc_sagitta: 0.01, radians_per_angle_unit: .None }
+    for id in [200u64, 300u64] {
+        let o = read_ifc_room_outline(file, id, IfcTransform.identity(), opts)?
+        assert o.polygons.len() == 2u64
+        assert o.polygons[0u64].holes.len() == 0u64
+        assert o.polygons[1u64].holes.len() == 0u64
+    }
+    let touching = read_ifc_room_outline(file, 400u64, IfcTransform.identity(), opts)?
+    assert touching.polygons.len() == 1u64
+    assert touching.polygons[0u64].holes.len() == 1u64
+}
+
+test "ifc_outline absurd arc angles end instead of running forever" {
+    let text = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.));
+#2=IFCAXIS2PLACEMENT2D(#1,$);
+#3=IFCCIRCLE(#2,5.);
+#4=IFCTRIMMEDCURVE(#3,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(1.E300)),.T.,.PARAMETER.);
+#5=IFCTRIMMEDCURVE(#3,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(1.7E308)),.T.,.PARAMETER.);
+#6=IFCSHAPEREPRESENTATION($,'FootPrint','Curve2D',(#4));
+#7=IFCSHAPEREPRESENTATION($,'FootPrint','Curve2D',(#5));
+#8=IFCPRODUCTDEFINITIONSHAPE($,$,(#6));
+#9=IFCPRODUCTDEFINITIONSHAPE($,$,(#7));
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let file = read_step(text)?
+    let opts = IfcOutlineOptions { max_arc_sagitta: 0.01, radians_per_angle_unit: .Some(2.0) }
+    let ended = match try read_ifc_room_outline(file, 8u64, IfcTransform.identity(), opts) {
+        .Ok(o) => o.polygons.len() == 1u64,
+        .Err(e) => e.kind == IfcOutlineErrorKind.OpenCurve,
+    }
+    assert ended
+    match try read_ifc_room_outline(file, 9u64, IfcTransform.identity(), opts) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == IfcOutlineErrorKind.UnexpectedValue,
+    }
+}

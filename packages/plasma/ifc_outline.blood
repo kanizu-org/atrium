@@ -453,14 +453,9 @@ priv fn ifc_outline_arc_steps(radius_out: f64, sweep_abs: f64, sagitta: f64, is_
 
 priv fn ifc_outline_wrap_pos_2pi(ang: f64) -> f64 {
     let two_pi = 2.0 * std.f64.PI
-    let a = ang
-    while a < 0.0 {
-        a += two_pi
-    }
-    while a >= two_pi {
-        a -= two_pi
-    }
-    a
+    // Not a loop: a damaged file can hold an angle so large that taking off 2 pi changes nothing.
+    let a = ang - (ang / two_pi).floor() * two_pi
+    if a >= 0.0 && a < two_pi { a } else { 0.0 }
 }
 
 priv fn ifc_outline_sample_arc(
@@ -829,7 +824,11 @@ priv fn ifc_outline_circle_trim_angle(
         let rpu = options.radians_per_angle_unit ?? {
             fail ifc_outline_err(.MissingAngleUnit, record_id, "circle trimmed by parameter requires angle unit")
         }
-        return param * rpu
+        let angle = param * rpu
+        if !angle.is_finite() {
+            fail ifc_outline_err(.UnexpectedValue, record_id, "Trim")
+        }
+        return angle
     }
 
     let pt = sel.point ?? {
@@ -1166,18 +1165,45 @@ priv fn ifc_outline_point_in_ring(p: IfcPoint2D, ring: [IfcPoint2D]) -> bool {
     inside
 }
 
-priv fn ifc_outline_ring_inside(inner: [IfcPoint2D], outer: [IfcPoint2D]) -> bool {
-    // Test vertices of `inner`; if any vertex lies strictly inside `outer`, `inner` is enclosed.
-    let n = inner.len() - 1u64
+priv fn ifc_outline_near_ring(p: IfcPoint2D, ring: [IfcPoint2D], tol: f64) -> bool {
+    let n = ring.len() - 1u64
     for i in 0u64..n {
-        if ifc_outline_point_in_ring(inner[i], outer) {
+        let a = ring[i]
+        let b = ring[i + 1u64]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let len2 = dx * dx + dy * dy
+        let t = if len2 > 0.0 { ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2 } else { 0.0 }
+        let u = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+        if ifc_outline_dist2(p, IfcPoint2D { x: a.x + u * dx, y: a.y + u * dy }) <= tol {
             return true
         }
     }
     false
 }
 
-priv fn ifc_outline_nest_footprint_rings(rings: Vec<Vec<IfcPoint2D>>) -> Vec<IfcPolygon2D> {
+// Whether `inner` lies in `outer`. Rings that only share an edge, or overlap in part, don't:
+// no corner and no middle of an edge may be outside, and at least one must be clear of the edge
+// of `outer` by more than `tol`.
+priv fn ifc_outline_ring_inside(inner: [IfcPoint2D], outer: [IfcPoint2D], tol: f64) -> bool {
+    let n = inner.len() - 1u64
+    let found = false
+    for i in 0u64..n {
+        let a = inner[i]
+        let b = inner[i + 1u64]
+        for p in [a, IfcPoint2D { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }] {
+            if !ifc_outline_near_ring(p, outer, tol) {
+                if !ifc_outline_point_in_ring(p, outer) {
+                    return false
+                }
+                found = true
+            }
+        }
+    }
+    found
+}
+
+priv fn ifc_outline_nest_footprint_rings(rings: Vec<Vec<IfcPoint2D>>, tol: f64) -> Vec<IfcPolygon2D> {
     let n = rings.len()
     let areas = Vec.with_capacity<f64>(n)
     for i in 0u64..n {
@@ -1194,7 +1220,7 @@ priv fn ifc_outline_nest_footprint_rings(rings: Vec<Vec<IfcPoint2D>>) -> Vec<Ifc
             if i == j || areas[j] <= areas[i] {
                 continue
             }
-            if ifc_outline_ring_inside(rings[i].view_of(), rings[j].view_of()) {
+            if ifc_outline_ring_inside(rings[i].view_of(), rings[j].view_of(), tol) {
                 d += 1u64
                 if best_parent is .None || areas[j] < best_area {
                     best_parent = .Some(j)
@@ -1268,7 +1294,7 @@ priv fn ifc_outline_read_footprint_rep(
     if acc.rings.len() == 0u64 || !acc.has_z {
         fail ifc_outline_err(.NoUsableRepresentation, rep_id, "FootPrint representation produced no polygons")
     }
-    let polygons = ifc_outline_nest_footprint_rings(acc.rings)
+    let polygons = ifc_outline_nest_footprint_rings(acc.rings, options.max_arc_sagitta)
     IfcRoomOutline {
         kind: .Footprint,
         polygons: move polygons,
