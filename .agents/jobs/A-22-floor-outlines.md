@@ -27,7 +27,7 @@ Work in `packages/atrium` and `tools/ifc-to-geojson`, with `marrow` as a new dep
 4. The caller chooses the grid size for joining, in metres. The program uses 1 mm and says so in its help.
 5. **README:** bring the paragraph under the table up to date.
 
-A floor's slabs are the `IFCSLAB` records that `IFCRELCONTAINEDINSPATIALSTRUCTURE` ties to that storey. Positions of the attributes, counted from 1:
+A floor's slabs are the `IFCSLAB` records that `IFCRELCONTAINEDINSPATIALSTRUCTURE` ties to that storey. In IFC4 they can also be written as `IFCSLABSTANDARDCASE` or `IFCSLABELEMENTEDCASE`, with the same positions. Positions of the attributes, counted from 1:
 
 | Record | Positions |
 |---|---|

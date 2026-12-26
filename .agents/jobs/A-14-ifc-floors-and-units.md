@@ -24,7 +24,7 @@ Work in new files `packages/plasma/ifc.blood` and `ifc_tests.blood`. Everything 
 2. **Units.** Give metres per length unit of the project, and radians per angle unit if the project names one. Make the function that turns one unit record into its SI size public, because A-19 also needs it for map units.
 3. **Spatial tree.** Start at the one `IFCPROJECT` and follow `IFCRELAGGREGATES` down. For each spatial element give: record number, entity name as written, `GlobalId`, `Name`, `LongName`, record number of its parent, and the record numbers of its placement and its shape if it has them. A storey also has its `Elevation`, if given, in the file's length unit.
 
-Spatial elements are `IFCSITE`, `IFCBUILDING`, `IFCBUILDINGSTOREY` and `IFCSPACE`, and in IFC4X3 also `IFCBRIDGE`, `IFCROAD`, `IFCRAILWAY`, `IFCMARINEFACILITY`, `IFCBRIDGEPART`, `IFCROADPART`, `IFCRAILWAYPART`, `IFCMARINEPART` and `IFCFACILITYPARTCOMMON`. `IFCRELAGGREGATES` also ties roofs to slabs and stairs to flights, so skip what isn't in this list.
+Spatial elements are `IFCSITE`, `IFCBUILDING`, `IFCBUILDINGSTOREY` and `IFCSPACE`, and in IFC4X3 also `IFCFACILITY`, `IFCBRIDGE`, `IFCROAD`, `IFCRAILWAY`, `IFCMARINEFACILITY`, `IFCBRIDGEPART`, `IFCROADPART`, `IFCRAILWAYPART`, `IFCMARINEPART` and `IFCFACILITYPARTCOMMON`. `IFCRELAGGREGATES` also ties roofs to slabs and stairs to flights, so skip what isn't in this list.
 
 Positions of the attributes, counted from 1. They are the same in all three versions:
 

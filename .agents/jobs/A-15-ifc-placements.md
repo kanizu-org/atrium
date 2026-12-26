@@ -39,7 +39,7 @@ Things to get right:
 
 - Directions need not have length 1, and `RefDirection` need not be square to `Axis`. The standard keeps `Axis`, takes the part of `RefDirection` that is square to it as x, and gets y from the two (functions `IfcBuildAxes` and `IfcFirstProjAxis`).
 - When only one of `Axis` and `RefDirection` is there, use the defaults of those functions: z is (0,0,1), and x starts from (1,0,0), or from (0,1,0) when z is exactly (1,0,0).
-- A direction of length 0, or `Axis` and `RefDirection` along one line, is an error.
+- A direction of length 0, or `Axis` and `RefDirection` along one line, is an error. So is z exactly (-1,0,0) with no `RefDirection`, because those functions then find no x.
 - A chain that comes back to itself is possible in a damaged file, and the standard leaves it to the reader to notice. It is an error, and so is a missing or wrong record.
 - The placement of a floor is asked for once per room. Let the caller keep results, or work out many placements in one call, so that 100,000 rooms on one floor don't walk the same chain 100,000 times.
 - A mapped shape can be mirrored, so an `IfcTransform` may turn a shape inside out. Say so in its doc comment, and give a way to ask.
