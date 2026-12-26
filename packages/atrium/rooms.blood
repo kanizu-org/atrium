@@ -38,6 +38,9 @@ pub struct RoomOutline {
     /// Lowest project Z coordinate of the shape, in metres. For a floor that is made of its slabs
     /// or rooms, the lowest of all of them.
     pub lowest_height_m: f64
+    /// Highest project Z coordinate of the shape, in metres, before any cut. `.None` for a `'FootPrint'`,
+    /// which has no height, and for a floor that is made of its slabs or rooms.
+    pub highest_height_m: Option<f64>
 }
 
 /// Either the outline of a room or floor or the reason why there is none.
@@ -297,7 +300,7 @@ priv fn outline_floors(
         // A storey can have shapes that aren't an area, such as its height mark in a section.
         let own = read_product_shape(file, floors[i].id, options, mut placements)
         if own is RoomShape.Outline(o) {
-            own = outline_join(OutlineSource.Footprint, o.polygons, o.lowest_height_m, options.grid_m)
+            own = outline_join(OutlineSource.Footprint, o.polygons, o.lowest_height_m, o.highest_height_m, options.grid_m)
         }
         if own is RoomShape.Missing { reason } {
             if reason != "no_representation" && reason != "no_usable_representation" {
@@ -314,7 +317,7 @@ priv fn outline_floors(
             add_slab(file, id, slabs.parts, options, mut placements, mut visited, mut sum)
         }
         let source = OutlineSource.Slabs
-        let shape = outline_join(source, sum.polygons, sum.lowest_height_m, options.grid_m)
+        let shape = outline_join(source, sum.polygons, sum.lowest_height_m, .None, options.grid_m)
         if shape is RoomShape.Missing { .. } {
             let polygons: Vec<RoomPolygon2D> = []
             let lowest = std.f64.INFINITY
@@ -326,7 +329,7 @@ priv fn outline_floors(
                     }
                 }
             }
-            shape = outline_join(OutlineSource.Rooms, polygons, lowest, options.grid_m)
+            shape = outline_join(OutlineSource.Rooms, polygons, lowest, .None, options.grid_m)
         }
         if shape is RoomShape.Outline(_) {
             floors[i].shape = shape

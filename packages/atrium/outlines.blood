@@ -108,12 +108,12 @@ priv fn outline_push_ring(ring: [RoomPoint2D], mut points: Vec<marrow.Point2>, m
 }
 
 // The shape as one outline. Nothing in it isn't a reason too.
-priv fn outline_join(source: OutlineSource, polygons: [RoomPolygon2D], lowest_height_m: f64, grid_m: f64) -> RoomShape {
+priv fn outline_join(source: OutlineSource, polygons: [RoomPolygon2D], lowest_height_m: f64, highest_height_m: Option<f64>, grid_m: f64) -> RoomShape {
     match try join_polygons(polygons, grid_m) {
         .Ok(joined) => if joined.is_empty() {
             RoomShape.Missing { reason: "empty_outline" }
         } else {
-            RoomShape.Outline(RoomOutline { source, polygons: joined, lowest_height_m })
+            RoomShape.Outline(RoomOutline { source, polygons: joined, lowest_height_m, highest_height_m })
         },
         .Err(_) => RoomShape.Missing { reason: "coordinates_out_of_range" },
     }
@@ -128,7 +128,7 @@ priv fn outline_read(
 ) -> RoomShape {
     let raw = outline_read_raw(file, shape_id, placement, options)
     match raw {
-        RoomShape.Outline(o) => outline_join(o.source, o.polygons, o.lowest_height_m, options.grid_m),
+        RoomShape.Outline(o) => outline_join(o.source, o.polygons, o.lowest_height_m, o.highest_height_m, options.grid_m),
         RoomShape.Missing { reason } => RoomShape.Missing { reason: reason.clone() },
     }
 }
@@ -152,6 +152,10 @@ priv fn outline_read_raw(
                 source,
                 polygons: outline_convert(raw.polygons, m),
                 lowest_height_m: raw.min_z * m,
+                highest_height_m: match raw.max_z {
+                    .Some(z) => Option.Some(z * m),
+                    .None => .None,
+                },
             })
         }
         .Err(e) => e,
@@ -164,6 +168,7 @@ priv fn outline_read_raw(
             source: OutlineSource.Mesh,
             polygons: outline_convert(mesh.polygons, m),
             lowest_height_m: mesh.min_z * m,
+            highest_height_m: .Some(mesh.max_z * m),
         }),
         .Err(e) => RoomShape.Missing { reason: outline_mesh_error_reason(e) },
     }

@@ -106,6 +106,17 @@ pub struct MissingRoomReport {
     pub reason: str
 }
 
+/// A door whose feature has no geometry.
+@derive(Eq, Show)
+pub struct MissingDoorReport {
+    /// STEP record number (`#id`).
+    pub id: u64
+    pub global_id: str
+    pub name: Option<str>
+    /// The same reason as in the feature's `"place_from"`.
+    pub reason: str
+}
+
 /// Result of exporting an IFC file's floors and rooms to RFC 7946 GeoJSON.
 @derive(Eq, Show)
 pub struct GeoJsonExport {
@@ -135,6 +146,14 @@ pub struct GeoJsonExport {
     pub map_crs_name: Option<str>
     /// Target geodetic datum from `IFCPROJECTEDCRS.GeodeticDatum` when `position_label == "map_conversion"`.
     pub map_crs_datum: Option<str>
+    /// Number of door features written.
+    pub door_count: u64
+    /// How many of those have rooms from the file's space boundaries.
+    pub doors_from_boundaries: u64
+    /// How many have rooms from the shapes beside them.
+    pub doors_from_shapes: u64
+    /// Every door without a place, in feature order, with its reason.
+    pub missing_doors: Vec<MissingDoorReport>
     /// What came of the property sets, or `.None` if the caller chose `PropertyChoice.Nothing`.
     pub properties: Option<PropertyReport>
 }
@@ -251,6 +270,9 @@ pub fn describe_available_positions(avail: AvailablePositions) -> str {
 ///   no default).
 /// - `decimals`: GeoJSON coordinate decimal places (`0..=15`; no default; `6` ≈ 10 cm, `9` ≈ 0.1 mm).
 /// - `properties`: which property sets and quantities each room and floor carries (no default).
+/// - `door_reach_m`: writes doors too, with the rooms that each connects. The number is how far beyond an
+///   opening to look for a room, in **metres** (no default; e.g. `0.05`), as for `read_doors`. `.None`
+///   leaves doors out.
 ///
 /// **Datum caveat:** `transfuse` never applies a datum shift; output coordinates on non-WGS84
 /// grids differ from WGS84 by the datum shift.
@@ -262,6 +284,7 @@ pub fn ifc_to_geojson(
     position: PositionSource,
     decimals: u8,
     properties: PropertyChoice,
+    door_reach_m: Option<f64>,
 ) -> GeoJsonExport fails { GeoJsonExportError } {
     let rooms = try {
         read_building_rooms(file, max_arc_sagitta_m, join_grid_m)?
@@ -273,14 +296,20 @@ pub fn ifc_to_geojson(
     } catch {
         e => fail GeoJsonExportError.MapPosition(e)
     }
-    write_rooms_geojson(file, rooms, map_pos, position, decimals, properties)?
+    let doors: Vec<Door> = if door_reach_m is .Some(reach_m) {
+        try { read_doors(file, rooms, max_arc_sagitta_m, reach_m)? } catch { e => fail GeoJsonExportError.Rooms(e) }
+    } else {
+        []
+    }
+    write_rooms_geojson(file, rooms, map_pos, position, decimals, properties, doors)?
 }
 
 /// Places an already-extracted `BuildingRooms` onto WGS84 and writes an RFC 7946 GeoJSON
 /// `FeatureCollection`.
 ///
 /// Streams features directly through `plasma.GeoJsonCollectionWriter` in deterministic file order:
-/// each floor followed by its rooms, then any unfloored rooms (`floor_id: null`).
+/// each floor followed by its rooms and then its doors, then any unfloored rooms and doors
+/// (`floor_id: null`).
 ///
 /// - `file`: the source `StepFile` (used to resolve `MapUnit` or `IFCSITE.ObjectPlacement` when needed).
 /// - `rooms`: floors and rooms extracted by `read_building_rooms`.
@@ -291,6 +320,10 @@ pub fn ifc_to_geojson(
 ///   stand in `properties` as an object of sets, each an object of properties. Lengths, areas and
 ///   volumes are in metres, square metres and cubic metres, all else in the unit of the file. A
 ///   bounded value is an object of `lower`, `upper` and `set_point`.
+/// - `doors`: what `read_doors` found with the same `rooms`, or none. Each is a point in the middle of
+///   its opening, with the ids of its rooms in `rooms`. `rooms_from` says how they were found
+///   (`boundaries`, `shapes` or `none`), and `place_from` what the point was taken from (`opening` or
+///   `shape`), or why there is none.
 ///
 /// **Datum caveat:** `transfuse` never shifts datums; grids on non-WGS84 datums differ from WGS84
 /// by the datum shift.
@@ -301,6 +334,7 @@ pub fn write_rooms_geojson(
     position: PositionSource,
     decimals: u8,
     properties: PropertyChoice,
+    doors: [Door],
 ) -> GeoJsonExport fails { GeoJsonExportError } {
     let avail = summarize_available_positions(map_pos)
     let resolved = geojson_resolve_projector(file, rooms, map_pos, move avail, position)?
@@ -326,7 +360,18 @@ pub fn write_rooms_geojson(
     let floors_from_rooms = 0u64
     let unused_shapes: Vec<UnusedShape> = []
 
-    for floor in rooms.floors {
+    // Positions in `doors` by floor, and last those without one.
+    let doors_by_floor: Vec<Vec<u64>> = []
+    for _ in 0u64..=rooms.floors.len() {
+        doors_by_floor.push([])
+    }
+    for i in 0u64..doors.len() {
+        doors_by_floor[std.num.min(doors[i].floor ?? rooms.floors.len(), rooms.floors.len())].push(i)
+    }
+    let missing_doors: Vec<MissingDoorReport> = []
+
+    for f in 0u64..rooms.floors.len() {
+        let floor = rooms.floors[f]
         let floor_feat = geojson_make_floor_feature(file, floor, resolved, decimals, mut sets)?
         if floor_feat.geometry is .Some(_) {
             outlined_floor_count += 1u64
@@ -361,6 +406,9 @@ pub fn write_rooms_geojson(
                 mut sets,
             )?
         }
+        for i in doors_by_floor[f] {
+            geojson_push_door(mut writer, doors[i], .Some(floor.global_id.clone()), resolved, mut missing_doors)?
+        }
     }
 
     for room in rooms.unfloored_rooms {
@@ -376,6 +424,9 @@ pub fn write_rooms_geojson(
             mut sets,
         )?
     }
+    for i in doors_by_floor[rooms.floors.len()] {
+        geojson_push_door(mut writer, doors[i], .None, resolved, mut missing_doors)?
+    }
 
     let geojson = try {
         writer.finish()?
@@ -383,6 +434,15 @@ pub fn write_rooms_geojson(
         e => fail GeoJsonExportError.GeoJson(e)
     }
 
+    let doors_from_boundaries = 0u64
+    let doors_from_shapes = 0u64
+    for door in doors {
+        match door.rooms_from {
+            .Boundaries => doors_from_boundaries += 1u64,
+            .Shapes => doors_from_shapes += 1u64,
+            .Nothing => {}
+        }
+    }
     GeoJsonExport {
         geojson,
         floor_count,
@@ -396,6 +456,10 @@ pub fn write_rooms_geojson(
         position_label: resolved.position_label,
         map_crs_name: resolved.map_crs_name,
         map_crs_datum: resolved.map_crs_datum,
+        door_count: doors.len(),
+        doors_from_boundaries,
+        doors_from_shapes,
+        missing_doors,
         properties: property_report(sets),
     }
 }
@@ -922,4 +986,68 @@ priv fn geojson_push_room(
         e => fail GeoJsonExportError.GeoJson(e)
     }
     room_count += 1u64
+}
+
+priv fn geojson_push_door(
+    mut writer: plasma.GeoJsonCollectionWriter,
+    door: Door,
+    floor_id: Option<str>,
+    proj: ResolvedProjector,
+    mut missing: Vec<MissingDoorReport>,
+) -> () fails { GeoJsonExportError } {
+    let geometry: Option<plasma.WkbGeometry> = .None
+    let elevation_m: Option<f64> = .None
+    let place_from = ""
+    let why: Option<str> = .None
+    match door.position {
+        DoorPosition.Known(place) => match try geojson_project_point(proj, place.middle) {
+            .Ok(at) => {
+                geometry = .Some(plasma.WkbGeometry { dims: plasma.Dimensions.Xy, srid: .None, shape: plasma.WkbShape.Point(.Some(at)) })
+                elevation_m = .Some(place.lowest_height_m)
+                place_from = match place.source {
+                    .Opening => "opening",
+                    .Shape => "shape",
+                }
+            }
+            // The map has no place that far away.
+            .Err(_) => why = .Some("coordinates_out_of_range"),
+        },
+        DoorPosition.Missing { reason } => why = .Some(reason.clone()),
+    }
+    if why is .Some(reason) {
+        place_from = reason.clone()
+        missing.push(MissingDoorReport {
+            id: door.id,
+            global_id: door.global_id.clone(),
+            name: door.name.clone(),
+            reason: reason.clone(),
+        })
+    }
+    let rooms_from = match door.rooms_from {
+        .Boundaries => "boundaries",
+        .Shapes => "shapes",
+        .Nothing => "none",
+    }
+    let props: Vec<plasma.GeoJsonProperty> = [
+        plasma.GeoJsonProperty { name: "kind", value: plasma.GeoJsonValue.Text("door") },
+        plasma.GeoJsonProperty { name: "name", value: geojson_opt_str_value(door.name) },
+        plasma.GeoJsonProperty { name: "elevation_m", value: geojson_opt_num_value(elevation_m) },
+        plasma.GeoJsonProperty { name: "floor_id", value: geojson_opt_str_value(floor_id) },
+        plasma.GeoJsonProperty { name: "width_m", value: geojson_opt_num_value(door.width_m) },
+        plasma.GeoJsonProperty { name: "height_m", value: geojson_opt_num_value(door.height_m) },
+        plasma.GeoJsonProperty { name: "rooms", value: plasma.GeoJsonValue.Array(door.rooms.map({ id => plasma.GeoJsonValue.Text(id.clone()) })) },
+        plasma.GeoJsonProperty { name: "rooms_from", value: plasma.GeoJsonValue.Text(rooms_from) },
+        plasma.GeoJsonProperty { name: "place_from", value: plasma.GeoJsonValue.Text(place_from) },
+        plasma.GeoJsonProperty { name: "position", value: plasma.GeoJsonValue.Text(proj.position_label.clone()) },
+    ]
+    let feature = plasma.GeoJsonFeature {
+        id: .Some(plasma.GeoJsonId.Text(door.global_id.clone())),
+        geometry,
+        properties: props,
+    }
+    try {
+        writer.push(feature)?
+    } catch {
+        e => fail GeoJsonExportError.GeoJson(e)
+    }
 }

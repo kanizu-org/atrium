@@ -25,6 +25,8 @@ pub const IFC_MESH_MAX_DEPTH: u64 = 32u64
 pub struct IfcMeshOutline {
     pub polygons: Vec<IfcPolygon2D>
     pub min_z: f64
+    /// The highest one over the same points.
+    pub max_z: f64
 }
 
 /// What went wrong when extracting projected mesh faces from an IFC shape.
@@ -83,7 +85,7 @@ pub struct IfcMeshError {
 }
 
 /// Reads an IFC mesh shape (`IFCPRODUCTDEFINITIONSHAPE` at `shape_id`, `'Body'` representation)
-/// seen from above, placed by `placement` (`IfcTransform` from `ifc_place.blood`).
+/// or `'Reference'` if there is no `'Body'`) seen from above, placed by `placement` (`IfcTransform` from `ifc_place.blood`).
 ///
 /// Supports `IFCFACETEDBREP`, `IFCFACETEDBREPWITHVOIDS` (outer shell only; interior voids are
 /// omitted because they cannot be seen from above), `IFCADVANCEDBREP` and
@@ -122,6 +124,7 @@ pub fn read_ifc_mesh_outline(
     let rep_ids = ifc_mesh_expect_ref_list(rec.values[2u64], shape_id, "Representations")?
 
     let body_reps: Vec<u64> = []
+    let reference_reps: Vec<u64> = []
     for rid in rep_ids {
         let rep_ent = file.find(rid) ?? {
             fail ifc_mesh_ref_err(.MissingRef, shape_id, rid, "Representations")
@@ -136,8 +139,13 @@ pub fn read_ifc_mesh_outline(
         if rrec.values[1u64] is .Text(ident) {
             if ifc_mesh_eq_ascii_ci(ident, "body") {
                 body_reps.push(rid)
+            } else if ifc_mesh_eq_ascii_ci(ident, "reference") {
+                reference_reps.push(rid)
             }
         }
+    }
+    if body_reps.is_empty() {
+        body_reps = reference_reps
     }
 
     if body_reps.len() == 0u64 {
@@ -186,6 +194,7 @@ pub fn read_ifc_mesh_outline(
         polygons: [],
         has_z: false,
         min_z: 0.0,
+        max_z: 0.0,
     }
 
     for lf in leaves {
@@ -199,6 +208,7 @@ pub fn read_ifc_mesh_outline(
     IfcMeshOutline {
         polygons: acc.polygons,
         min_z: acc.min_z,
+        max_z: acc.max_z,
     }
 }
 
@@ -229,6 +239,7 @@ priv struct IfcMeshAcc {
     polygons: Vec<IfcPolygon2D>
     has_z: bool
     min_z: f64
+    max_z: f64
 }
 
 /// The curve of an edge that isn't straight, and the edge it belongs to.
@@ -436,10 +447,9 @@ priv fn ifc_mesh_find_single(
 }
 
 priv fn ifc_mesh_record_z(mut acc: IfcMeshAcc, z: f64) {
-    if !acc.has_z || z < acc.min_z {
-        acc.min_z = z
-        acc.has_z = true
-    }
+    acc.min_z = if acc.has_z { std.num.min(acc.min_z, z) } else { z }
+    acc.max_z = if acc.has_z { std.num.max(acc.max_z, z) } else { z }
+    acc.has_z = true
 }
 
 priv fn ifc_mesh_collect_leaves(

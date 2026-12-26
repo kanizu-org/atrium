@@ -342,6 +342,17 @@ pub fn AreaIndex.locate(index: AreaIndex, points: [Point2], workers: u64) -> Vec
     all
 }
 
+/// Numbers of all areas that hold a point, rising. The rule for edges is that of `locate`.
+pub fn AreaIndex.all_at(index: AreaIndex, p: Point2) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for area in index.boxes.search(box_at(p)) {
+        if holds(index, area, p) {
+            found.push(area)
+        }
+    }
+    found
+}
+
 priv fn locate_one(index: AreaIndex, p: Point2) -> Option<u64> {
     let best = u64.MAX
     look_inside(index, index.boxes.level_ends.len() - 1u64, 0u64, p, mut best)
