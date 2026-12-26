@@ -1,5 +1,5 @@
 ok: built atrium_distance_cabi -> /home/box/atrium/compare/distance/build/libatrium_distance.so
-date:   2026-12-26T14:05:58Z
+date:   2026-12-26T14:18:08Z
 cpu:    Intel(R) Xeon(R) Processor, 8 threads
 system: Linux 6.12.115+ x86_64
 blood:  blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)
@@ -8,9 +8,13 @@ cpu target for both: x86-64-v3, release builds, overflow checks on
 libatrium_distance.so, stripped: 116760 bytes
 
 seed 0xd1520261226, radius 6371008.8 m, fastest of 15 timed runs after 2 warm-ups, one thread, versions take turns
+two-point links: 11294/1000000 vertices above 80° absolute latitude, steps 10.001522–1999.999360 m, max error 4.73e-9 m
+street links: 11291/1000307 vertices above 80° absolute latitude, steps 5.000137–119.999996 m, max error 4.74e-9 m
+GPS tracks: 50000/1000000 vertices above 80° absolute latitude, steps 1.000007–11.999980 m, max error 4.16e-9 m
+flight tracks: 16030/1000000 vertices above 80° absolute latitude, steps 2000.025090–19999.967909 m, max error 8.92e-9 m
 time is nanoseconds per vertex for one batched call over the whole group
 group               lines  vertices  B plain  B tuned  R plain  R tuned    B t/p    R t/p   B/R pl   B/R tu   B-R rel err/bound
-two-point links    500000   1000000    25.90    26.67    24.45    26.14     1.03     1.07     1.06     1.02   1.0e-10    5.4e-2
-street links       200000   1000307    37.85    31.54    35.66    30.83     0.83     0.86     1.06     1.02   1.8e-10    5.6e-2
-GPS tracks             20   1000000    44.82    33.27    41.84    32.93     0.74     0.79     1.07     1.01   9.3e-14    2.5e-5
-flight tracks         200   1000000    60.22    41.79    43.61    35.36     0.69     0.81     1.38     1.18   3.8e-16    1.4e-4
+two-point links    500000   1000000    26.22    26.84    24.85    26.62     1.02     1.07     1.06     1.01   1.3e-10    5.6e-2
+street links       200000   1000307    38.54    32.02    36.34    31.39     0.83     0.86     1.06     1.02   1.4e-10    4.7e-2
+GPS tracks             20   1000000    44.69    33.42    41.97    32.86     0.75     0.78     1.06     1.02   9.6e-14    3.0e-5
+flight tracks         200   1000000    46.19    33.99    42.19    32.90     0.74     0.78     1.09     1.03   4.0e-16    1.2e-4

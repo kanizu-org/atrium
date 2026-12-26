@@ -76,25 +76,77 @@ struct Group {
     ends_u64: Vec<u64>,
 }
 
+/// Follow a great circle and return the bearing at the new point, clockwise from north.
+/// Use the starting meridian as longitude zero. The horizontal components give both the
+/// longitude change and the distance from the polar axis, even when crossing a pole.
+fn advance(p: GeoCoord, heading: f64, metres: f64) -> (GeoCoord, f64) {
+    let (s, c) = p.lat_deg.to_radians().sin_cos();
+    let (east, north) = heading.sin_cos();
+    let (sd, cd) = (metres / RADIUS_M).sin_cos();
+    let x = c * cd - s * north * sd;
+    let y = east * sd;
+    let z = s * cd + c * north * sd;
+    let point = GeoCoord {
+        lat_deg: z.atan2(x.hypot(y)).to_degrees(),
+        lon_deg: (p.lon_deg + y.atan2(x).to_degrees() + 180.0).rem_euclid(360.0) - 180.0,
+        height_m: 0.0,
+    };
+    (point, (c * east).atan2(c * north * cd - s * sd))
+}
+
+struct Steps {
+    min: f64,
+    max: f64,
+    max_error: f64,
+}
+
+impl Steps {
+    // Check each stored pair independently by the haversine before timing.
+    fn check(&mut self, a: GeoCoord, b: GeoCoord, requested: f64) {
+        let half_lat = (b.lat_deg - a.lat_deg).to_radians() / 2.0;
+        let half_lon = (b.lon_deg - a.lon_deg).to_radians() / 2.0;
+        let h = half_lat.sin().powi(2)
+            + a.lat_deg.to_radians().cos() * b.lat_deg.to_radians().cos() * half_lon.sin().powi(2);
+        let actual = 2.0 * RADIUS_M * h.sqrt().asin();
+        let error = (actual - requested).abs();
+        assert!(
+            error <= 1e-7,
+            "requested {requested} m, measured {actual} m"
+        );
+        self.min = self.min.min(actual);
+        self.max = self.max.max(actual);
+        self.max_error = self.max_error.max(error);
+    }
+}
+
 /// A wander of `n` vertices from a random place, each step `low..high` metres, with the heading
-/// drifting by `turn` radians a step. Longitude stays in `[-180, 180)`, so tracks cross the
-/// antimeridian the way stored data does.
-fn wander(r: &mut Random, out: &mut Vec<GeoCoord>, n: usize, low: f64, high: f64, turn: f64) {
-    // Uniform over the area of the globe, up to 85 degrees.
-    let mut lat = r.between(-0.996, 0.996).asin().to_degrees();
-    let mut lon = r.between(-180.0, 180.0);
+/// drifting by up to `turn` radians a step.
+fn wander(
+    r: &mut Random,
+    out: &mut Vec<GeoCoord>,
+    n: usize,
+    low: f64,
+    high: f64,
+    turn: f64,
+    steps: &mut Steps,
+) {
+    // Uniform in area between about 85 degrees south and north.
+    let mut point = GeoCoord {
+        lat_deg: r.between(-0.996, 0.996).asin().to_degrees(),
+        lon_deg: r.between(-180.0, 180.0),
+        height_m: 0.0,
+    };
     let mut heading = r.between(0.0, std::f64::consts::TAU);
-    for _ in 0..n {
-        out.push(GeoCoord {
-            lat_deg: lat,
-            lon_deg: lon,
-            height_m: 0.0,
-        });
-        let step = r.between(low, high) / RADIUS_M;
+    for i in 0..n {
+        out.push(point);
+        // Keep the same draws per vertex, including the last, across fixture revisions.
+        let metres = r.between(low, high);
         heading += r.between(-turn, turn);
-        lat = (lat + (step * heading.cos()).to_degrees()).clamp(-89.9, 89.9);
-        lon += (step * heading.sin() / lat.to_radians().cos()).to_degrees();
-        lon = (lon + 180.0).rem_euclid(360.0) - 180.0;
+        if i + 1 < n {
+            let previous = point;
+            (point, heading) = advance(previous, heading, metres);
+            steps.check(previous, point, metres);
+        }
     }
 }
 
@@ -107,11 +159,24 @@ fn group(
     turn: f64,
 ) -> Group {
     let (mut points, mut ends) = (Vec::new(), Vec::new());
+    let mut steps = Steps {
+        min: f64::INFINITY,
+        max: 0.0,
+        max_error: 0.0,
+    };
     for _ in 0..count {
         let n = vertices.0 + (r.unit() * (vertices.1 - vertices.0 + 1) as f64) as usize;
-        wander(r, &mut points, n, step_m.0, step_m.1, turn);
+        wander(r, &mut points, n, step_m.0, step_m.1, turn, &mut steps);
         ends.push(points.len());
     }
+    let polar = points.iter().filter(|p| p.lat_deg.abs() > 80.0).count();
+    println!(
+        "{name}: {polar}/{} vertices above 80° absolute latitude, steps {:.6}–{:.6} m, max error {:.2e} m",
+        points.len(),
+        steps.min,
+        steps.max,
+        steps.max_error
+    );
     let ends_u64 = ends.iter().map(|&e| e as u64).collect();
     Group {
         name,
@@ -295,6 +360,7 @@ fn main() {
     println!(
         "seed {SEED:#x}, radius {RADIUS_M} m, fastest of {RUNS} timed runs after {WARMUPS} warm-ups, one thread, versions take turns"
     );
+    let groups = groups();
     println!("time is nanoseconds per vertex for one batched call over the whole group");
     println!(
         "{:<16} {:>8} {:>9} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9} {:>9}",
@@ -312,7 +378,7 @@ fn main() {
         "B-R rel",
         "err/bound"
     );
-    for g in groups() {
+    for g in groups {
         // Accuracy first: plain and tuned agree bit for bit within a language, and every length
         // is within SPEC.md's bound of the reference.
         let reference = reference(&g);
@@ -401,4 +467,19 @@ fn main() {
         );
     }
     unsafe { blood_thread_leave() };
+}
+
+#[test]
+fn straight_flight_crosses_the_pole_and_continues_south() {
+    let p = GeoCoord {
+        lat_deg: 89.95,
+        lon_deg: 90.0,
+        height_m: 0.0,
+    };
+    let step = 0.1_f64.to_radians() * RADIUS_M;
+    let (across, heading) = advance(p, 0.0, step);
+    let (further, _) = advance(across, heading, step);
+    assert!((across.lon_deg + 90.0).abs() < 1e-10);
+    assert!((across.lat_deg - 89.95).abs() < 1e-10);
+    assert!((further.lat_deg - 89.85).abs() < 1e-10);
 }
