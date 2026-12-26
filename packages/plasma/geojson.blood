@@ -1,0 +1,794 @@
+namespace plasma
+
+// RFC 7946 GeoJSON writer for `WkbGeometry`, features, and streaming feature collections.
+//
+// Coordinates are always WGS84 longitude then latitude in degrees (`x` = longitude in `[-180, 180]`,
+// `y` = latitude in `[-90, 90]`), with optional 3rd ordinate `z` in metres above the WGS84 ellipsoid
+// (RFC 7946 §3.1.1). Never writes a `crs` member, never drops M measures, and never splits geometries
+// crossing the ±180° antimeridian (the caller cuts at 180° per RFC 7946 §3.1.9).
+
+/// Maximum allowed `GeometryCollection` nesting depth (top-level geometry is depth `0`).
+pub const GEOJSON_MAX_GEOMETRY_DEPTH: u64 = 32u64
+
+/// Maximum allowed nesting depth for JSON property arrays and objects (top-level properties object is depth `0`).
+pub const GEOJSON_MAX_VALUE_DEPTH: u64 = 64u64
+
+/// Maximum allowed decimal places for GeoJSON coordinates (`0..=15`; 6 decimals of a degree are about 10 cm).
+pub const GEOJSON_MAX_DECIMALS: u8 = 15u8
+
+/// Largest whole number representable exactly in IEEE-754 double precision (`2^53 - 1`),
+/// enforced on integer IDs and property values per RFC 7159 / I-JSON interoperability.
+pub const GEOJSON_MAX_SAFE_INT: i64 = 9007199254740991i64
+
+/// Smallest whole number representable exactly in IEEE-754 double precision (`-(2^53 - 1)`).
+pub const GEOJSON_MIN_SAFE_INT: i64 = -9007199254740991i64
+
+/// Optional identifier for a GeoJSON Feature (`"id"` member, RFC 7946 §3.2).
+///
+/// Whole-number IDs must lie within `±(2^53 - 1)` (`GEOJSON_MIN_SAFE_INT..=GEOJSON_MAX_SAFE_INT`).
+@derive(Eq, Show)
+pub enum GeoJsonId {
+    Text(str)
+    Integer(i64)
+}
+
+/// One named property inside a GeoJSON feature's `"properties"` object or a nested JSON object.
+@derive(Eq, Show)
+pub struct GeoJsonProperty {
+    pub name: str
+    pub value: GeoJsonValue
+}
+
+/// Any JSON value stored in a feature's `"properties"` object.
+///
+/// - `Integer` must lie within `±(2^53 - 1)` so JSON readers never silently round it.
+/// - `Number` must be finite (`NaN` and `±Inf` fail); `-0.0` is written as `0`, and all digits
+///   needed to read the exact same `f64` back are preserved.
+/// - `Object` preserves the caller's property order and rejects duplicate keys.
+/// - `Array` and `Object` nesting is bounded by `GEOJSON_MAX_VALUE_DEPTH` (`64`).
+@derive(Eq, Show)
+pub enum GeoJsonValue {
+    Null
+    Bool(bool)
+    Integer(i64)
+    Number(f64)
+    Text(str)
+    Array(Vec<GeoJsonValue>)
+    Object(Vec<GeoJsonProperty>)
+}
+
+/// One RFC 7946 GeoJSON Feature.
+///
+/// - `id`: omitted when `.None`; written as `"id":...` when `.Some`.
+/// - `geometry`: WGS84 `WkbGeometry` (longitude `x` in `[-180, 180]`, latitude `y` in `[-90, 90]`,
+///   optional `z` in metres above the WGS84 ellipsoid, SRID `.None` or `.Some(4326)`), or `.None`
+///   for `"geometry":null`.
+/// - `properties`: written in the caller's order; duplicate names fail.
+///
+/// Examples (both hemispheres):
+/// - Northern & Eastern (Tokyo): `coord_xyz(139.767125, 35.681236, 40.0)`
+/// - Southern & Eastern (Sydney): `coord_xy(151.209296, -33.868820)`
+/// - Northern & Western (Denver): `coord_xyz(-104.990251, 39.739236, 1609.3)`
+/// - Southern & Western (Santiago): `coord_xy(-70.669265, -33.448890)`
+pub struct GeoJsonFeature {
+    pub id: Option<GeoJsonId>
+    pub geometry: Option<WkbGeometry>
+    pub properties: Vec<GeoJsonProperty>
+}
+
+/// What went wrong when validating or writing RFC 7946 GeoJSON.
+@derive(Copy, Eq, Show)
+pub enum GeoJsonErrorKind {
+    /// Requested coordinate decimal places exceeded `GEOJSON_MAX_DECIMALS` (`15`).
+    InvalidDecimals
+    /// Geometry carried an SRID other than WGS84 (`4326`).
+    UnsupportedSrid
+    /// Geometry carried M measures (`Dimensions.Xym` or `Dimensions.Xyzm`), which RFC 7946 forbids.
+    MeasureNotSupported
+    /// A coordinate or property number was `NaN` or `±Inf`.
+    NonFiniteNumber
+    /// Longitude lay outside `[-180, 180]` or latitude lay outside `[-90, 90]`.
+    CoordinateOutOfRange
+    /// A `LineString` (or member of `MultiLineString`) had 1 point (or was empty inside `MultiLineString`).
+    InvalidLineString
+    /// A polygon ring's last position did not equal its first position.
+    UnclosedRing
+    /// A polygon ring had fewer than three distinct positions once rounded to `decimals`.
+    DegenerateRing
+    /// A `MultiPoint` contained `.None` (`POINT EMPTY`) or a `MultiPolygon` contained an empty polygon.
+    EmptyMemberInMulti
+    /// A whole-number ID or property exceeded `±(2^53 - 1)`.
+    IntegerOutOfSafeRange
+    /// An object (`properties` or nested `GeoJsonValue.Object`) contained the same key twice.
+    DuplicateKey
+    /// `GeometryCollection` exceeded `GEOJSON_MAX_GEOMETRY_DEPTH` or nested properties exceeded `GEOJSON_MAX_VALUE_DEPTH`.
+    MaxDepthExceeded
+    /// Attempted to push to or finish a `GeoJsonCollectionWriter` that was already finished.
+    AlreadyFinished
+}
+
+/// Error returned when writing GeoJSON.
+@derive(Eq, Show)
+pub struct GeoJsonError {
+    pub kind: GeoJsonErrorKind
+    /// Short human-readable detail (e.g. the duplicate key name or SRID).
+    pub detail: str
+}
+
+/// Streaming RFC 7946 `FeatureCollection` writer.
+///
+/// Writes features one after another without keeping all features in memory alongside the output.
+/// Call `take_chunk()` after `push()` to drain encoded UTF-8 bytes directly to a file or stream in
+/// `O(single feature)` memory, or call `finish()` at the end to obtain the complete GeoJSON string.
+///
+/// The caller must pass `decimals` (`0..=15`; 6 decimals of a degree are about 10 cm) — there is no default.
+/// Coordinates are WGS84 longitude then latitude in degrees (optional `z` in metres above the WGS84
+/// ellipsoid); the caller cuts geometries at the ±180° meridian.
+pub struct GeoJsonCollectionWriter {
+    priv decimals: u8
+    priv count: u64
+    priv finished: bool
+    priv buf: std.bytes.Bytes
+}
+
+/// Starts a new streaming RFC 7946 `FeatureCollection` writer with `decimals` (`0..=15`) coordinate
+/// decimal places (6 decimals of a degree are about 10 cm; there is no default).
+pub fn GeoJsonCollectionWriter.new(decimals: u8) -> GeoJsonCollectionWriter fails { GeoJsonError } {
+    geojson_check_decimals(decimals)?
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    buf.push_str("{\"type\":\"FeatureCollection\",\"features\":[")
+    GeoJsonCollectionWriter {
+        decimals,
+        count: 0u64,
+        finished: false,
+        buf,
+    }
+}
+
+/// Number of features successfully written so far.
+pub fn GeoJsonCollectionWriter.count(w: GeoJsonCollectionWriter) -> u64 {
+    w.count
+}
+
+/// Validates and appends one `GeoJsonFeature` to the collection.
+///
+/// Validates into a temporary buffer before appending so a failing feature never corrupts
+/// previously written bytes.
+pub fn GeoJsonCollectionWriter.push(
+    mut w: GeoJsonCollectionWriter,
+    feature: GeoJsonFeature,
+) -> () fails { GeoJsonError } {
+    if w.finished {
+        fail geojson_err(.AlreadyFinished, "collection writer already finished")
+    }
+    let tmp = std.bytes.Bytes.with_capacity(256u64)
+    geojson_write_feature_unchecked(mut tmp, feature, w.decimals)?
+    if w.count > 0u64 {
+        w.buf.push_byte(44u8)
+    }
+    w.buf.push_bytes(tmp.view_of())
+    w.count += 1u64
+}
+
+/// Drains and returns all UTF-8 bytes currently buffered in `w`, resetting its buffer to empty.
+///
+/// Pair with `push()` and `finish_chunk()` to stream millions of features with constant memory.
+pub fn GeoJsonCollectionWriter.take_chunk(mut w: GeoJsonCollectionWriter) -> std.bytes.Bytes {
+    let out = move w.buf
+    w.buf = std.bytes.Bytes.new()
+    out
+}
+
+/// Closes the `FeatureCollection` (`]}`) and returns any remaining buffered UTF-8 bytes.
+pub fn GeoJsonCollectionWriter.finish_chunk(
+    mut w: GeoJsonCollectionWriter,
+) -> std.bytes.Bytes fails { GeoJsonError } {
+    if w.finished {
+        fail geojson_err(.AlreadyFinished, "collection writer already finished")
+    }
+    w.finished = true
+    w.buf.push_str("]}")
+    let out = move w.buf
+    w.buf = std.bytes.Bytes.new()
+    out
+}
+
+/// Closes the `FeatureCollection` (`]}`) and returns the accumulated GeoJSON text.
+pub fn GeoJsonCollectionWriter.finish(mut w: GeoJsonCollectionWriter) -> str fails { GeoJsonError } {
+    let bytes = w.finish_chunk()?
+    bytes.to_str() ?? ""
+}
+
+/// Writes one `WkbGeometry` as RFC 7946 GeoJSON text, rounding coordinates to `decimals` (`0..=15`).
+///
+/// - `decimals`: required (`0..=15`); 6 decimals of a degree are about 10 cm.
+/// - Coordinates: WGS84 longitude (`x` in `[-180, 180]`) then latitude (`y` in `[-90, 90]`) in degrees;
+///   for `Dimensions.Xyz`, `z` is written as the 3rd ordinate in metres above the WGS84 ellipsoid.
+/// - SRID must be `.None` or `.Some(4326)`; M dimensions (`Xym`, `Xyzm`) fail.
+/// - Exterior polygon rings are oriented counter-clockwise and holes clockwise per RFC 7946 §3.1.6.
+/// - Geometries crossing ±180° are not split; the caller cuts at 180°.
+///
+/// Example (both hemispheres):
+/// - `coord_xy(139.767125, 35.681236)` (Tokyo, NE) -> `{"type":"Point","coordinates":[139.767125,35.681236]}`
+/// - `coord_xy(-70.669265, -33.448890)` (Santiago, SW) -> `{"type":"Point","coordinates":[-70.669265,-33.44889]}`
+pub fn write_geojson_geometry(geom: WkbGeometry, decimals: u8) -> str fails { GeoJsonError } {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    write_geojson_geometry_into(mut out, geom, decimals)?
+    out.to_str() ?? ""
+}
+
+/// Appends one `WkbGeometry` as RFC 7946 GeoJSON UTF-8 bytes into `out`.
+///
+/// See `write_geojson_geometry` for coordinate units (WGS84 degrees, optional `z` in metres above
+/// the WGS84 ellipsoid), `decimals` (`0..=15`; 6 decimals ≈ 10 cm), ring winding, and ±180° cutting.
+pub fn write_geojson_geometry_into(
+    mut out: std.bytes.Bytes,
+    geom: WkbGeometry,
+    decimals: u8,
+) -> () fails { GeoJsonError } {
+    geojson_check_decimals(decimals)?
+    let tmp = std.bytes.Bytes.with_capacity(128u64)
+    geojson_write_geometry_depth(mut tmp, geom, decimals, 0u64)?
+    out.push_bytes(tmp.view_of())
+}
+
+/// Writes one `GeoJsonFeature` as RFC 7946 GeoJSON text, rounding coordinates to `decimals` (`0..=15`).
+///
+/// `decimals` is required (`0..=15`; 6 decimals of a degree are about 10 cm). Coordinates are WGS84
+/// longitude then latitude in degrees (optional `z` in metres above the WGS84 ellipsoid); the caller
+/// cuts at ±180°. Properties are emitted in the caller's order and duplicate keys fail.
+pub fn write_geojson_feature(feature: GeoJsonFeature, decimals: u8) -> str fails { GeoJsonError } {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    write_geojson_feature_into(mut out, feature, decimals)?
+    out.to_str() ?? ""
+}
+
+/// Appends one `GeoJsonFeature` as RFC 7946 GeoJSON UTF-8 bytes into `out`.
+pub fn write_geojson_feature_into(
+    mut out: std.bytes.Bytes,
+    feature: GeoJsonFeature,
+    decimals: u8,
+) -> () fails { GeoJsonError } {
+    geojson_check_decimals(decimals)?
+    let tmp = std.bytes.Bytes.with_capacity(256u64)
+    geojson_write_feature_unchecked(mut tmp, feature, decimals)?
+    out.push_bytes(tmp.view_of())
+}
+
+/// Writes a slice of `GeoJsonFeature` values as one RFC 7946 `FeatureCollection`.
+///
+/// For large collections (such as 1,000,000 features), use `GeoJsonCollectionWriter` to stream
+/// features one at a time without holding both input features and output text in memory together.
+/// `decimals` is required (`0..=15`; 6 decimals of a degree are about 10 cm).
+pub fn write_geojson_collection(features: [GeoJsonFeature], decimals: u8) -> str fails { GeoJsonError } {
+    let w = GeoJsonCollectionWriter.new(decimals)?
+    for f in features {
+        w.push(f)?
+    }
+    w.finish()?
+}
+
+// --- Private helpers (prefixed with `geojson_` so parallel plasma jobs cannot clash) ---
+
+@derive(Copy, Eq)
+priv struct GeoJsonRoundedDec {
+    neg: bool
+    int_part: u64
+    frac_part: u64
+}
+
+@derive(Eq)
+priv struct GeoJsonRoundedPos {
+    x: GeoJsonRoundedDec
+    y: GeoJsonRoundedDec
+    z: f64
+    has_z: bool
+    x_val: f64
+    y_val: f64
+}
+
+priv fn geojson_err(kind: GeoJsonErrorKind, detail: str) -> GeoJsonError {
+    GeoJsonError { kind, detail: detail.clone() }
+}
+
+priv fn geojson_check_decimals(decimals: u8) -> () fails { GeoJsonError } {
+    if decimals > GEOJSON_MAX_DECIMALS {
+        fail geojson_err(.InvalidDecimals, "decimals must be between 0 and 15")
+    }
+}
+
+priv fn geojson_pow10(decimals: u8) -> u64 {
+    let p: u64 = 1u64
+    for _ in 0u8..decimals {
+        p *= 10u64
+    }
+    p
+}
+
+priv fn geojson_round_small(v: f64, decimals: u8, pow10: u64) -> GeoJsonRoundedDec {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let int_part = av.floor().to_u64()
+    let frac = av - int_part.to_f64()
+    let frac_part = (frac * pow10.to_f64()).round().to_u64()
+    let final_int = int_part
+    let final_frac = frac_part
+    if final_frac >= pow10 {
+        final_int += 1u64
+        final_frac = 0u64
+    }
+    if final_int == 0u64 && final_frac == 0u64 {
+        return GeoJsonRoundedDec { neg: false, int_part: 0u64, frac_part: 0u64 }
+    }
+    GeoJsonRoundedDec { neg, int_part: final_int, frac_part: final_frac }
+}
+
+priv fn geojson_rounded_to_f64(r: GeoJsonRoundedDec, pow10: u64) -> f64 {
+    let mag = r.int_part.to_f64() + r.frac_part.to_f64() / pow10.to_f64()
+    if r.neg { -mag } else { mag }
+}
+
+priv fn geojson_push_rounded_dec(mut out: std.bytes.Bytes, r: GeoJsonRoundedDec, decimals: u8) {
+    if r.int_part == 0u64 && r.frac_part == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    if r.neg {
+        out.push_byte(45u8)
+    }
+    out.push_u64(r.int_part)
+    if decimals > 0u8 && r.frac_part > 0u64 {
+        let digits: [u8; 16] = [48u8; 16]
+        let rem = r.frac_part
+        let d_len = decimals.to_u64()
+        let idx = d_len
+        while idx > 0u64 {
+            idx -= 1u64
+            digits[idx] = (48u64 + (rem % 10u64)).to_u8()
+            rem /= 10u64
+        }
+        let end = d_len
+        while end > 0u64 && digits[end - 1u64] == 48u8 {
+            end -= 1u64
+        }
+        if end > 0u64 {
+            out.push_byte(46u8)
+            for i in 0u64..end {
+                out.push_byte(digits[i])
+            }
+        }
+    }
+}
+
+priv fn geojson_push_coord_f64(mut out: std.bytes.Bytes, v: f64, decimals: u8, pow10: u64) {
+    let av = if v < 0.0 { -v } else { v }
+    if av >= 1.0e15 {
+        // Above 2^53 an IEEE-754 f64 has no fractional part; write exact integer/scientific value.
+        if v == 0.0 {
+            out.push_byte(48u8)
+        } else {
+            out.push_str(std.text.show(v))
+        }
+        return
+    }
+    let r = geojson_round_small(v, decimals, pow10)
+    geojson_push_rounded_dec(mut out, r, decimals)
+}
+
+priv fn geojson_validate_pos(c: Coord, has_z: bool) -> () fails { GeoJsonError } {
+    if !c.x.is_finite() || !c.y.is_finite() || (has_z && !c.z.is_finite()) {
+        fail geojson_err(.NonFiniteNumber, "coordinate contains NaN or infinity")
+    }
+    if c.x < -180.0 || c.x > 180.0 {
+        fail geojson_err(.CoordinateOutOfRange, "longitude outside [-180, 180]")
+    }
+    if c.y < -90.0 || c.y > 90.0 {
+        fail geojson_err(.CoordinateOutOfRange, "latitude outside [-90, 90]")
+    }
+}
+
+priv fn geojson_push_pos(mut out: std.bytes.Bytes, c: Coord, has_z: bool, decimals: u8, pow10: u64) -> () fails { GeoJsonError } {
+    geojson_validate_pos(c, has_z)?
+    let rx = geojson_round_small(c.x, decimals, pow10)
+    let ry = geojson_round_small(c.y, decimals, pow10)
+    out.push_byte(91u8)
+    geojson_push_rounded_dec(mut out, rx, decimals)
+    out.push_byte(44u8)
+    geojson_push_rounded_dec(mut out, ry, decimals)
+    if has_z {
+        out.push_byte(44u8)
+        geojson_push_coord_f64(mut out, c.z, decimals, pow10)
+    }
+    out.push_byte(93u8)
+}
+
+priv fn geojson_push_rounded_pos(mut out: std.bytes.Bytes, p: GeoJsonRoundedPos, decimals: u8, pow10: u64) {
+    out.push_byte(91u8)
+    geojson_push_rounded_dec(mut out, p.x, decimals)
+    out.push_byte(44u8)
+    geojson_push_rounded_dec(mut out, p.y, decimals)
+    if p.has_z {
+        out.push_byte(44u8)
+        geojson_push_coord_f64(mut out, p.z, decimals, pow10)
+    }
+    out.push_byte(93u8)
+}
+
+priv fn geojson_push_linestring_coords(
+    mut out: std.bytes.Bytes,
+    pts: [Coord],
+    has_z: bool,
+    decimals: u8,
+    pow10: u64,
+    allow_empty: bool,
+) -> () fails { GeoJsonError } {
+    if pts.len() == 0u64 {
+        if !allow_empty {
+            fail geojson_err(.InvalidLineString, "empty LineString inside MultiLineString")
+        }
+        out.push_str("[]")
+        return
+    }
+    if pts.len() < 2u64 {
+        fail geojson_err(.InvalidLineString, "LineString must have at least two positions")
+    }
+    out.push_byte(91u8)
+    for i in 0u64..pts.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        geojson_push_pos(mut out, pts[i], has_z, decimals, pow10)?
+    }
+    out.push_byte(93u8)
+}
+
+priv fn geojson_push_ring_coords(
+    mut out: std.bytes.Bytes,
+    ring: [Coord],
+    is_exterior: bool,
+    has_z: bool,
+    decimals: u8,
+    pow10: u64,
+) -> () fails { GeoJsonError } {
+    if ring.len() < 2u64 {
+        fail geojson_err(.DegenerateRing, "linear ring has fewer than three distinct points")
+    }
+    for c in ring {
+        geojson_validate_pos(c, has_z)?
+    }
+    let first = ring[0u64]
+    let last = ring[ring.len() - 1u64]
+    if first.x != last.x || first.y != last.y || (has_z && first.z != last.z) {
+        fail geojson_err(.UnclosedRing, "ring last position does not match first position")
+    }
+    if ring.len() < 4u64 {
+        fail geojson_err(.DegenerateRing, "linear ring has fewer than three distinct points")
+    }
+
+    let rounded = Vec.with_capacity<GeoJsonRoundedPos>(ring.len())
+    for c in ring {
+        let rx = geojson_round_small(c.x, decimals, pow10)
+        let ry = geojson_round_small(c.y, decimals, pow10)
+        rounded.push(GeoJsonRoundedPos {
+            x: rx,
+            y: ry,
+            z: c.z,
+            has_z,
+            x_val: geojson_rounded_to_f64(rx, pow10),
+            y_val: geojson_rounded_to_f64(ry, pow10),
+        })
+    }
+
+    // Verify at least 3 distinct 2D points once rounded in O(n) time, O(1) space.
+    let p0_x = rounded[0u64].x
+    let p0_y = rounded[0u64].y
+    let has_p1 = false
+    let p1_x = p0_x
+    let p1_y = p0_y
+    let has_p2 = false
+    let unique_count = rounded.len() - 1u64
+    for i in 1u64..unique_count {
+        let cx = rounded[i].x
+        let cy = rounded[i].y
+        let eq0 = cx == p0_x && cy == p0_y
+        if !eq0 {
+            if !has_p1 {
+                p1_x = cx
+                p1_y = cy
+                has_p1 = true
+            } else {
+                let eq1 = cx == p1_x && cy == p1_y
+                if !eq1 {
+                    has_p2 = true
+                    break
+                }
+            }
+        }
+    }
+    if !has_p2 {
+        fail geojson_err(.DegenerateRing, "linear ring has fewer than three distinct points once rounded")
+    }
+
+    // Signed shoelace twice-area shifted by p0 to avoid cancellation at large coordinates.
+    let twice_area = 0.0
+    let ox = rounded[0u64].x_val
+    let oy = rounded[0u64].y_val
+    for i in 0u64..unique_count {
+        let ax = rounded[i].x_val - ox
+        let ay = rounded[i].y_val - oy
+        let bx = rounded[i + 1u64].x_val - ox
+        let by = rounded[i + 1u64].y_val - oy
+        twice_area += ax * by - bx * ay
+    }
+
+    // RFC 7946 §3.1.6: exterior rings are CCW (twice_area > 0), holes are CW (twice_area < 0).
+    let reverse = if is_exterior { twice_area < 0.0 } else { twice_area > 0.0 }
+
+    out.push_byte(91u8)
+    let n = rounded.len()
+    if reverse {
+        let i = n
+        let first_written = false
+        while i > 0u64 {
+            i -= 1u64
+            if first_written {
+                out.push_byte(44u8)
+            }
+            geojson_push_rounded_pos(mut out, rounded[i], decimals, pow10)
+            first_written = true
+        }
+    } else {
+        for i in 0u64..n {
+            if i > 0u64 {
+                out.push_byte(44u8)
+            }
+            geojson_push_rounded_pos(mut out, rounded[i], decimals, pow10)
+        }
+    }
+    out.push_byte(93u8)
+}
+
+priv fn geojson_push_polygon_rings(
+    mut out: std.bytes.Bytes,
+    rings: [Vec<Coord>],
+    has_z: bool,
+    decimals: u8,
+    pow10: u64,
+    allow_empty: bool,
+) -> () fails { GeoJsonError } {
+    if rings.len() == 0u64 {
+        if !allow_empty {
+            fail geojson_err(.EmptyMemberInMulti, "empty Polygon inside MultiPolygon")
+        }
+        out.push_str("[]")
+        return
+    }
+    out.push_byte(91u8)
+    for i in 0u64..rings.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        geojson_push_ring_coords(mut out, rings[i].view_of(), i == 0u64, has_z, decimals, pow10)?
+    }
+    out.push_byte(93u8)
+}
+
+priv fn geojson_write_geometry_depth(
+    mut out: std.bytes.Bytes,
+    geom: WkbGeometry,
+    decimals: u8,
+    depth: u64,
+) -> () fails { GeoJsonError } {
+    if depth > GEOJSON_MAX_GEOMETRY_DEPTH {
+        fail geojson_err(.MaxDepthExceeded, "GeometryCollection exceeds GEOJSON_MAX_GEOMETRY_DEPTH")
+    }
+    if geom.srid is .Some(srid) && srid != 4326u32 {
+        fail geojson_err(.UnsupportedSrid, "SRID must be 4326 (WGS84)")
+    }
+    let has_z = match geom.dims {
+        .Xy => false,
+        .Xyz => true,
+        .Xym => fail geojson_err(.MeasureNotSupported, "Xym measures are not supported in GeoJSON"),
+        .Xyzm => fail geojson_err(.MeasureNotSupported, "Xyzm measures are not supported in GeoJSON"),
+    }
+    let pow10 = geojson_pow10(decimals)
+
+    match geom.shape {
+        .Point(opt) => {
+            out.push_str("{\"type\":\"Point\",\"coordinates\":")
+            match opt {
+                .None => out.push_str("[]"),
+                .Some(c) => geojson_push_pos(mut out, c, has_z, decimals, pow10)?,
+            }
+            out.push_byte(125u8)
+        }
+        .LineString(pts) => {
+            out.push_str("{\"type\":\"LineString\",\"coordinates\":")
+            geojson_push_linestring_coords(mut out, pts.view_of(), has_z, decimals, pow10, true)?
+            out.push_byte(125u8)
+        }
+        .Polygon(rings) => {
+            out.push_str("{\"type\":\"Polygon\",\"coordinates\":")
+            geojson_push_polygon_rings(mut out, rings.view_of(), has_z, decimals, pow10, true)?
+            out.push_byte(125u8)
+        }
+        .MultiPoint(pts) => {
+            out.push_str("{\"type\":\"MultiPoint\",\"coordinates\":[")
+            for i in 0u64..pts.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                match pts[i] {
+                    .None => fail geojson_err(.EmptyMemberInMulti, "empty Point inside MultiPoint"),
+                    .Some(c) => geojson_push_pos(mut out, c, has_z, decimals, pow10)?,
+                }
+            }
+            out.push_str("]}")
+        }
+        .MultiLineString(lines) => {
+            out.push_str("{\"type\":\"MultiLineString\",\"coordinates\":[")
+            for i in 0u64..lines.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                geojson_push_linestring_coords(mut out, lines[i].view_of(), has_z, decimals, pow10, false)?
+            }
+            out.push_str("]}")
+        }
+        .MultiPolygon(polys) => {
+            out.push_str("{\"type\":\"MultiPolygon\",\"coordinates\":[")
+            for i in 0u64..polys.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                geojson_push_polygon_rings(mut out, polys[i].view_of(), has_z, decimals, pow10, false)?
+            }
+            out.push_str("]}")
+        }
+        .GeometryCollection(members) => {
+            out.push_str("{\"type\":\"GeometryCollection\",\"geometries\":[")
+            for i in 0u64..members.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                geojson_write_geometry_depth(mut out, members[i], decimals, depth + 1u64)?
+            }
+            out.push_str("]}")
+        }
+    }
+}
+
+priv fn geojson_hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn geojson_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(geojson_hex_nibble((b >> 4u8) & 15u8))
+            out.push_byte(geojson_hex_nibble(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn geojson_push_safe_int(mut out: std.bytes.Bytes, n: i64) -> () fails { GeoJsonError } {
+    if n < GEOJSON_MIN_SAFE_INT || n > GEOJSON_MAX_SAFE_INT {
+        fail geojson_err(.IntegerOutOfSafeRange, "whole number exceeds ±(2^53 - 1)")
+    }
+    if n < 0i64 {
+        out.push_byte(45u8)
+        out.push_u64((-n).to_u64())
+    } else {
+        out.push_u64(n.to_u64())
+    }
+}
+
+priv fn geojson_push_prop_f64(mut out: std.bytes.Bytes, v: f64) -> () fails { GeoJsonError } {
+    if !v.is_finite() {
+        fail geojson_err(.NonFiniteNumber, "property number is NaN or infinity")
+    }
+    if v == 0.0 {
+        out.push_byte(48u8)
+        return
+    }
+    out.push_str(std.text.show(v))
+}
+
+priv fn geojson_push_object(
+    mut out: std.bytes.Bytes,
+    props: [GeoJsonProperty],
+    depth: u64,
+) -> () fails { GeoJsonError } {
+    if depth > GEOJSON_MAX_VALUE_DEPTH {
+        fail geojson_err(.MaxDepthExceeded, "property nesting exceeds GEOJSON_MAX_VALUE_DEPTH")
+    }
+    let seen = Set.new<str>()
+    out.push_byte(123u8)
+    for i in 0u64..props.len() {
+        let prop = props[i]
+        if seen.contains(prop.name) {
+            fail geojson_err(.DuplicateKey, prop.name)
+        }
+        let _ = seen.insert(prop.name.clone())
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        geojson_push_json_str(mut out, prop.name)
+        out.push_byte(58u8)
+        geojson_push_value(mut out, prop.value, depth + 1u64)?
+    }
+    out.push_byte(125u8)
+}
+
+priv fn geojson_push_value(
+    mut out: std.bytes.Bytes,
+    value: GeoJsonValue,
+    depth: u64,
+) -> () fails { GeoJsonError } {
+    match value {
+        .Null => out.push_str("null"),
+        .Bool(b) => {
+            if b { out.push_str("true") } else { out.push_str("false") }
+        }
+        .Integer(n) => geojson_push_safe_int(mut out, n)?,
+        .Number(v) => geojson_push_prop_f64(mut out, v)?,
+        .Text(s) => geojson_push_json_str(mut out, s),
+        .Array(items) => {
+            if depth > GEOJSON_MAX_VALUE_DEPTH {
+                fail geojson_err(.MaxDepthExceeded, "property nesting exceeds GEOJSON_MAX_VALUE_DEPTH")
+            }
+            out.push_byte(91u8)
+            for i in 0u64..items.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8)
+                }
+                geojson_push_value(mut out, items[i], depth + 1u64)?
+            }
+            out.push_byte(93u8)
+        }
+        .Object(props) => geojson_push_object(mut out, props.view_of(), depth)?,
+    }
+}
+
+priv fn geojson_write_feature_unchecked(
+    mut out: std.bytes.Bytes,
+    feature: GeoJsonFeature,
+    decimals: u8,
+) -> () fails { GeoJsonError } {
+    out.push_str("{\"type\":\"Feature\"")
+    if feature.id is .Some(fid) {
+        out.push_str(",\"id\":")
+        match fid {
+            .Text(s) => geojson_push_json_str(mut out, s),
+            .Integer(n) => geojson_push_safe_int(mut out, n)?,
+        }
+    }
+    out.push_str(",\"geometry\":")
+    match feature.geometry {
+        .None => out.push_str("null"),
+        .Some(g) => geojson_write_geometry_depth(mut out, g, decimals, 0u64)?,
+    }
+    out.push_str(",\"properties\":")
+    geojson_push_object(mut out, feature.properties.view_of(), 0u64)?
+    out.push_byte(125u8)
+}

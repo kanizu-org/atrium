@@ -1,0 +1,382 @@
+namespace plasma
+
+// Tests for `geojson.blood`: all 7 WkbShape types (2D, 3D heights, empty), ring winding,
+// coordinate rounding and -0 suppression, property types/ordering, Unicode + control-char
+// escaping, streaming FeatureCollection writer, and every validation error.
+
+test "geojson writes all seven shapes 2d 3d and empty without crs" {
+    // Point 2D (Tokyo, NE) and 3D (Santiago, SW) and empty.
+    let pt_ne = WkbGeometry {
+        dims: .Xy,
+        srid: .Some(4326u32),
+        shape: .Point(.Some(coord_xy(139.767125, 35.681236))),
+    }
+    assert write_geojson_geometry(pt_ne, 6u8)? == "{\"type\":\"Point\",\"coordinates\":[139.767125,35.681236]}"
+
+    let pt_sw_z = WkbGeometry {
+        dims: .Xyz,
+        srid: .None,
+        shape: .Point(.Some(coord_xyz(-70.6692654, -33.4488904, 570.25))),
+    }
+    assert write_geojson_geometry(pt_sw_z, 6u8)? == "{\"type\":\"Point\",\"coordinates\":[-70.669265,-33.44889,570.25]}"
+
+    let pt_empty = WkbGeometry { dims: .Xy, srid: .None, shape: .Point(.None) }
+    assert write_geojson_geometry(pt_empty, 6u8)? == "{\"type\":\"Point\",\"coordinates\":[]}"
+
+    // LineString 2D & empty.
+    let ls = WkbGeometry {
+        dims: .Xy,
+        srid: .Some(4326u32),
+        shape: .LineString([coord_xy(-104.990251, 39.739236), coord_xy(-104.985, 39.74)]),
+    }
+    assert write_geojson_geometry(ls, 6u8)? == "{\"type\":\"LineString\",\"coordinates\":[[-104.990251,39.739236],[-104.985,39.74]]}"
+
+    let ls_empty = WkbGeometry { dims: .Xyz, srid: .None, shape: .LineString([]) }
+    assert write_geojson_geometry(ls_empty, 6u8)? == "{\"type\":\"LineString\",\"coordinates\":[]}"
+
+    // Polygon empty.
+    let poly_empty = WkbGeometry { dims: .Xy, srid: .None, shape: .Polygon([]) }
+    assert write_geojson_geometry(poly_empty, 6u8)? == "{\"type\":\"Polygon\",\"coordinates\":[]}"
+
+    // MultiPoint 2D & empty.
+    let mp = WkbGeometry {
+        dims: .Xy,
+        srid: .None,
+        shape: .MultiPoint([.Some(coord_xy(151.209296, -33.86882)), .Some(coord_xy(151.215, -33.8568))]),
+    }
+    assert write_geojson_geometry(mp, 6u8)? == "{\"type\":\"MultiPoint\",\"coordinates\":[[151.209296,-33.86882],[151.215,-33.8568]]}"
+
+    let mp_empty = WkbGeometry { dims: .Xy, srid: .None, shape: .MultiPoint([]) }
+    assert write_geojson_geometry(mp_empty, 6u8)? == "{\"type\":\"MultiPoint\",\"coordinates\":[]}"
+
+    // MultiLineString 2D & empty.
+    let mls = WkbGeometry {
+        dims: .Xy,
+        srid: .None,
+        shape: .MultiLineString([
+            [coord_xy(0.0, 0.0), coord_xy(1.0, 1.0)],
+            [coord_xy(-1.0, -1.0), coord_xy(-2.0, -2.0)],
+        ]),
+    }
+    assert write_geojson_geometry(mls, 2u8)? == "{\"type\":\"MultiLineString\",\"coordinates\":[[[0,0],[1,1]],[[-1,-1],[-2,-2]]]}"
+
+    let mls_empty = WkbGeometry { dims: .Xy, srid: .None, shape: .MultiLineString([]) }
+    assert write_geojson_geometry(mls_empty, 2u8)? == "{\"type\":\"MultiLineString\",\"coordinates\":[]}"
+
+    // MultiPolygon 2D & empty.
+    let mpoly = WkbGeometry {
+        dims: .Xy,
+        srid: .None,
+        shape: .MultiPolygon([
+            [[coord_xy(0.0, 0.0), coord_xy(2.0, 0.0), coord_xy(2.0, 2.0), coord_xy(0.0, 2.0), coord_xy(0.0, 0.0)]],
+        ]),
+    }
+    assert write_geojson_geometry(mpoly, 1u8)? == "{\"type\":\"MultiPolygon\",\"coordinates\":[[[[0,0],[2,0],[2,2],[0,2],[0,0]]]]}"
+
+    let mpoly_empty = WkbGeometry { dims: .Xy, srid: .None, shape: .MultiPolygon([]) }
+    assert write_geojson_geometry(mpoly_empty, 1u8)? == "{\"type\":\"MultiPolygon\",\"coordinates\":[]}"
+
+    // GeometryCollection (with empty child) & empty GeometryCollection.
+    let gc = WkbGeometry {
+        dims: .Xy,
+        srid: .Some(4326u32),
+        shape: .GeometryCollection([
+            WkbGeometry { dims: .Xy, srid: .None, shape: .Point(.Some(coord_xy(13.4, 52.5))) },
+            WkbGeometry { dims: .Xy, srid: .None, shape: .Point(.None) },
+        ]),
+    }
+    assert write_geojson_geometry(gc, 4u8)? == "{\"type\":\"GeometryCollection\",\"geometries\":[{\"type\":\"Point\",\"coordinates\":[13.4,52.5]},{\"type\":\"Point\",\"coordinates\":[]}]}"
+
+    let gc_empty = WkbGeometry { dims: .Xy, srid: .None, shape: .GeometryCollection([]) }
+    assert write_geojson_geometry(gc_empty, 4u8)? == "{\"type\":\"GeometryCollection\",\"geometries\":[]}"
+}
+
+test "geojson enforces RFC 7946 ring winding in both directions with heights" {
+    // Outer ring given CW (0,0 -> 0,10 -> 10,10 -> 10,0 -> 0,0) must flip to CCW.
+    // Hole given CCW (2,2 -> 8,2 -> 8,8 -> 2,8 -> 2,2) must flip to CW.
+    let cw_outer: Vec<Coord> = [
+        coord_xyz(0.0, 0.0, 1.0),
+        coord_xyz(0.0, 10.0, 2.0),
+        coord_xyz(10.0, 10.0, 3.0),
+        coord_xyz(10.0, 0.0, 4.0),
+        coord_xyz(0.0, 0.0, 1.0),
+    ]
+    let ccw_hole: Vec<Coord> = [
+        coord_xyz(2.0, 2.0, 5.0),
+        coord_xyz(8.0, 2.0, 6.0),
+        coord_xyz(8.0, 8.0, 7.0),
+        coord_xyz(2.0, 8.0, 8.0),
+        coord_xyz(2.0, 2.0, 5.0),
+    ]
+    let flipped = WkbGeometry { dims: .Xyz, srid: .None, shape: .Polygon([move cw_outer, move ccw_hole]) }
+    let expected = "{\"type\":\"Polygon\",\"coordinates\":[[[0,0,1],[10,0,4],[10,10,3],[0,10,2],[0,0,1]],[[2,2,5],[2,8,8],[8,8,7],[8,2,6],[2,2,5]]]}"
+    assert write_geojson_geometry(flipped, 6u8)? == expected
+
+    // Already-correct CCW outer + CW hole stays in the exact same order.
+    let ccw_outer: Vec<Coord> = [
+        coord_xyz(0.0, 0.0, 1.0),
+        coord_xyz(10.0, 0.0, 4.0),
+        coord_xyz(10.0, 10.0, 3.0),
+        coord_xyz(0.0, 10.0, 2.0),
+        coord_xyz(0.0, 0.0, 1.0),
+    ]
+    let cw_hole: Vec<Coord> = [
+        coord_xyz(2.0, 2.0, 5.0),
+        coord_xyz(2.0, 8.0, 8.0),
+        coord_xyz(8.0, 8.0, 7.0),
+        coord_xyz(8.0, 2.0, 6.0),
+        coord_xyz(2.0, 2.0, 5.0),
+    ]
+    let kept = WkbGeometry { dims: .Xyz, srid: .None, shape: .Polygon([move ccw_outer, move cw_hole]) }
+    assert write_geojson_geometry(kept, 6u8)? == expected
+}
+
+test "geojson decimals rounding no negative zero and property number precision" {
+    // Negative zero and tiny negative values rounding to zero must write `0`, never `-0`.
+    let neg_zero_pt = WkbGeometry {
+        dims: .Xyz,
+        srid: .None,
+        shape: .Point(.Some(coord_xyz(-0.0, -0.0000004, -0.0))),
+    }
+    assert write_geojson_geometry(neg_zero_pt, 6u8)? == "{\"type\":\"Point\",\"coordinates\":[0,0,0]}"
+
+    // Decimals = 0 and decimals = 15.
+    let pt_round = WkbGeometry {
+        dims: .Xy,
+        srid: .None,
+        shape: .Point(.Some(coord_xy(-179.9999999, 89.6))),
+    }
+    assert write_geojson_geometry(pt_round, 0u8)? == "{\"type\":\"Point\",\"coordinates\":[-180,90]}"
+
+    let pt_15_small = WkbGeometry {
+        dims: .Xy,
+        srid: .None,
+        shape: .Point(.Some(coord_xy(0.123456789012345, -0.987654321098765))),
+    }
+    assert write_geojson_geometry(pt_15_small, 15u8)? == "{\"type\":\"Point\",\"coordinates\":[0.123456789012345,-0.987654321098765]}"
+
+    let pt_15 = WkbGeometry {
+        dims: .Xy,
+        srid: .None,
+        shape: .Point(.Some(coord_xy(139.12345678901234, -33.86881971234567))),
+    }
+    assert write_geojson_geometry(pt_15, 15u8)? == "{\"type\":\"Point\",\"coordinates\":[139.123456789012351,-33.868819712345669]}"
+
+    // Feature properties keep order, full float round-trip digits, safe int bounds, and never emit -0.
+    let feat = GeoJsonFeature {
+        id: .Some(.Integer(GEOJSON_MAX_SAFE_INT)),
+        geometry: .None,
+        properties: [
+            GeoJsonProperty { name: "neg_zero", value: .Number(-0.0) },
+            GeoJsonProperty { name: "exact_float", value: .Number(0.30000000000000004) },
+            GeoJsonProperty { name: "min_safe", value: .Integer(GEOJSON_MIN_SAFE_INT) },
+            GeoJsonProperty { name: "flag", value: .Bool(true) },
+            GeoJsonProperty { name: "empty", value: .Null },
+            GeoJsonProperty {
+                name: "nested",
+                value: .Object([
+                    GeoJsonProperty { name: "list", value: .Array([.Integer(1i64), .Bool(false), .Text("ok")]) },
+                ]),
+            },
+        ],
+    }
+    let got = write_geojson_feature(feat, 6u8)?
+    assert got == "{\"type\":\"Feature\",\"id\":9007199254740991,\"geometry\":null,\"properties\":{\"neg_zero\":0,\"exact_float\":0.30000000000000004,\"min_safe\":-9007199254740991,\"flag\":true,\"empty\":null,\"nested\":{\"list\":[1,false,\"ok\"]}}}"
+}
+
+test "geojson unicode japanese arabic emoji and every control character escaping" {
+    // Build a string containing all 32 ASCII control characters (0x00..=0x1F) plus quote and backslash.
+    let ctrl_bytes = std.bytes.Bytes.with_capacity(40u64)
+    for b in 0u8..32u8 {
+        ctrl_bytes.push_byte(b)
+    }
+    ctrl_bytes.push_byte(34u8)
+    ctrl_bytes.push_byte(92u8)
+    let ctrl_str = ctrl_bytes.to_str() ?? ""
+
+    let feat = GeoJsonFeature {
+        id: .Some(.Text("room-東京-1")),
+        geometry: .Some(WkbGeometry { dims: .Xy, srid: .None, shape: .Point(.Some(coord_xy(139.767125, 35.681236))) }),
+        properties: [
+            GeoJsonProperty { name: "ja", value: .Text("東京都千代田区丸の内") },
+            GeoJsonProperty { name: "ar", value: .Text("الرياض — مبنى ١") },
+            GeoJsonProperty { name: "emoji", value: .Text("🏢🗺️🇯🇵") },
+            GeoJsonProperty { name: "ctrl", value: .Text(ctrl_str) },
+        ],
+    }
+    let out = write_geojson_feature(feat, 6u8)?
+    let expected_ctrl = "\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\\"\\\\"
+    let expected = "{\"type\":\"Feature\",\"id\":\"room-東京-1\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[139.767125,35.681236]},\"properties\":{\"ja\":\"東京都千代田区丸の内\",\"ar\":\"الرياض — مبنى ١\",\"emoji\":\"🏢🗺️🇯🇵\",\"ctrl\":\"${expected_ctrl}\"}}"
+    assert out == expected
+}
+
+test "geojson streaming collection writer matches batch and stays clean after error" {
+    // Empty collection.
+    let empty_w = GeoJsonCollectionWriter.new(6u8)?
+    assert empty_w.count() == 0u64
+    assert empty_w.finish()? == "{\"type\":\"FeatureCollection\",\"features\":[]}"
+
+    // Streaming chunk-by-chunk vs batch write_geojson_collection.
+    let w = GeoJsonCollectionWriter.new(4u8)?
+    let stream_out = std.bytes.Bytes.with_capacity(256u64)
+
+    let f1 = GeoJsonFeature {
+        id: .Some(.Integer(1i64)),
+        geometry: .Some(WkbGeometry { dims: .Xy, srid: .None, shape: .Point(.Some(coord_xy(139.7671, 35.6812))) }),
+        properties: [GeoJsonProperty { name: "city", value: .Text("Tokyo") }],
+    }
+    w.push(f1)?
+    stream_out.push_bytes(w.take_chunk().view_of())
+
+    // Push a bad feature (out-of-range longitude): must fail without corrupting stream.
+    let bad = GeoJsonFeature {
+        id: .None,
+        geometry: .Some(WkbGeometry { dims: .Xy, srid: .None, shape: .Point(.Some(coord_xy(391000.0, 5817000.0))) }),
+        properties: [],
+    }
+    assert (try w.push(bad)).err() is .Some(e) && e.kind == .CoordinateOutOfRange
+    assert w.count() == 1u64
+
+    let f2 = GeoJsonFeature {
+        id: .Some(.Integer(2i64)),
+        geometry: .Some(WkbGeometry { dims: .Xy, srid: .None, shape: .Point(.Some(coord_xy(-70.6693, -33.4489))) }),
+        properties: [GeoJsonProperty { name: "city", value: .Text("Santiago") }],
+    }
+    w.push(f2)?
+    stream_out.push_bytes(w.finish_chunk()?.view_of())
+
+    let expected = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"id\":1,\"geometry\":{\"type\":\"Point\",\"coordinates\":[139.7671,35.6812]},\"properties\":{\"city\":\"Tokyo\"}},{\"type\":\"Feature\",\"id\":2,\"geometry\":{\"type\":\"Point\",\"coordinates\":[-70.6693,-33.4489]},\"properties\":{\"city\":\"Santiago\"}}]}"
+    assert (stream_out.to_str() ?? "") == expected
+
+    // AlreadyFinished after finish_chunk.
+    assert (try w.finish()).err() is .Some(e) && e.kind == .AlreadyFinished
+}
+
+test "geojson rejects every invalid input cleanly without trapping" {
+    // 1. InvalidDecimals (> 15).
+    let ok_pt = WkbGeometry { dims: .Xy, srid: .None, shape: .Point(.Some(coord_xy(0.0, 0.0))) }
+    assert (try write_geojson_geometry(ok_pt, 16u8)).err() is .Some(e) && e.kind == .InvalidDecimals
+    assert (try GeoJsonCollectionWriter.new(16u8)).err() is .Some(e) && e.kind == .InvalidDecimals
+
+    // 2. UnsupportedSrid (top-level and inside GeometryCollection).
+    let bad_srid = WkbGeometry { dims: .Xy, srid: .Some(32633u32), shape: .Point(.Some(coord_xy(13.4, 52.5))) }
+    assert (try write_geojson_geometry(bad_srid, 6u8)).err() is .Some(e) && e.kind == .UnsupportedSrid
+    let bad_child_srid = WkbGeometry {
+        dims: .Xy,
+        srid: .Some(4326u32),
+        shape: .GeometryCollection([
+            WkbGeometry { dims: .Xy, srid: .Some(3857u32), shape: .Point(.Some(coord_xy(0.0, 0.0))) },
+        ]),
+    }
+    assert (try write_geojson_geometry(bad_child_srid, 6u8)).err() is .Some(e) && e.kind == .UnsupportedSrid
+
+    // 3. MeasureNotSupported (Xym, Xyzm).
+    let xym = WkbGeometry { dims: .Xym, srid: .None, shape: .Point(.Some(coord_xym(0.0, 0.0, 1.0))) }
+    let xyzm = WkbGeometry { dims: .Xyzm, srid: .None, shape: .Point(.Some(coord_xyzm(0.0, 0.0, 1.0, 2.0))) }
+    assert (try write_geojson_geometry(xym, 6u8)).err() is .Some(e) && e.kind == .MeasureNotSupported
+    assert (try write_geojson_geometry(xyzm, 6u8)).err() is .Some(e) && e.kind == .MeasureNotSupported
+
+    // 4. NonFiniteNumber (NaN, +Inf, -Inf in coordinates and property numbers).
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let nan_pt = WkbGeometry { dims: .Xy, srid: .None, shape: .Point(.Some(coord_xy(nan, 0.0))) }
+    let inf_z = WkbGeometry { dims: .Xyz, srid: .None, shape: .Point(.Some(coord_xyz(0.0, 0.0, inf))) }
+    assert (try write_geojson_geometry(nan_pt, 6u8)).err() is .Some(e) && e.kind == .NonFiniteNumber
+    assert (try write_geojson_geometry(inf_z, 6u8)).err() is .Some(e) && e.kind == .NonFiniteNumber
+    let nan_prop = GeoJsonFeature {
+        id: .None,
+        geometry: .None,
+        properties: [GeoJsonProperty { name: "x", value: .Number(nan) }],
+    }
+    let inf_prop = GeoJsonFeature {
+        id: .None,
+        geometry: .None,
+        properties: [GeoJsonProperty { name: "x", value: .Number(-inf) }],
+    }
+    assert (try write_geojson_feature(nan_prop, 6u8)).err() is .Some(e) && e.kind == .NonFiniteNumber
+    assert (try write_geojson_feature(inf_prop, 6u8)).err() is .Some(e) && e.kind == .NonFiniteNumber
+
+    // 5. CoordinateOutOfRange (beyond ±180 / ±90, including map metres passed by mistake).
+    let bad_lon = WkbGeometry { dims: .Xy, srid: .None, shape: .Point(.Some(coord_xy(180.0001, 0.0))) }
+    let bad_lat = WkbGeometry { dims: .Xy, srid: .None, shape: .Point(.Some(coord_xy(0.0, -90.0001))) }
+    let map_metres = WkbGeometry { dims: .Xy, srid: .None, shape: .Point(.Some(coord_xy(391000.0, 5817000.0))) }
+    assert (try write_geojson_geometry(bad_lon, 6u8)).err() is .Some(e) && e.kind == .CoordinateOutOfRange
+    assert (try write_geojson_geometry(bad_lat, 6u8)).err() is .Some(e) && e.kind == .CoordinateOutOfRange
+    assert (try write_geojson_geometry(map_metres, 6u8)).err() is .Some(e) && e.kind == .CoordinateOutOfRange
+
+    // 6. UnclosedRing and DegenerateRing (both raw and collapsing to <3 distinct points after rounding).
+    let unclosed = WkbGeometry {
+        dims: .Xy,
+        srid: .None,
+        shape: .Polygon([[coord_xy(0.0, 0.0), coord_xy(1.0, 0.0), coord_xy(1.0, 1.0), coord_xy(0.0, 1.0)]]),
+    }
+    assert (try write_geojson_geometry(unclosed, 6u8)).err() is .Some(e) && e.kind == .UnclosedRing
+
+    let collapsed = WkbGeometry {
+        dims: .Xy,
+        srid: .None,
+        shape: .Polygon([[coord_xy(0.0, 0.0), coord_xy(0.0000001, 0.0), coord_xy(0.0, 1.0), coord_xy(0.0, 0.0)]]),
+    }
+    assert (try write_geojson_geometry(collapsed, 6u8)).err() is .Some(e) && e.kind == .DegenerateRing
+
+    // 7. InvalidLineString and EmptyMemberInMulti.
+    let one_pt_ls = WkbGeometry { dims: .Xy, srid: .None, shape: .LineString([coord_xy(0.0, 0.0)]) }
+    assert (try write_geojson_geometry(one_pt_ls, 6u8)).err() is .Some(e) && e.kind == .InvalidLineString
+    let empty_in_mp = WkbGeometry { dims: .Xy, srid: .None, shape: .MultiPoint([.Some(coord_xy(0.0, 0.0)), .None]) }
+    assert (try write_geojson_geometry(empty_in_mp, 6u8)).err() is .Some(e) && e.kind == .EmptyMemberInMulti
+    let empty_in_mpoly = WkbGeometry { dims: .Xy, srid: .None, shape: .MultiPolygon([[]]) }
+    assert (try write_geojson_geometry(empty_in_mpoly, 6u8)).err() is .Some(e) && e.kind == .EmptyMemberInMulti
+
+    // 8. IntegerOutOfSafeRange (id and property beyond ±(2^53 - 1)).
+    let big_id = GeoJsonFeature { id: .Some(.Integer(9007199254740992i64)), geometry: .None, properties: [] }
+    let small_prop = GeoJsonFeature {
+        id: .None,
+        geometry: .None,
+        properties: [GeoJsonProperty { name: "n", value: .Integer(-9007199254740992i64) }],
+    }
+    assert (try write_geojson_feature(big_id, 6u8)).err() is .Some(e) && e.kind == .IntegerOutOfSafeRange
+    assert (try write_geojson_feature(small_prop, 6u8)).err() is .Some(e) && e.kind == .IntegerOutOfSafeRange
+
+    // 9. DuplicateKey (top-level and nested object).
+    let dup_top = GeoJsonFeature {
+        id: .None,
+        geometry: .None,
+        properties: [
+            GeoJsonProperty { name: "k", value: .Integer(1i64) },
+            GeoJsonProperty { name: "k", value: .Integer(2i64) },
+        ],
+    }
+    let dup_nested = GeoJsonFeature {
+        id: .None,
+        geometry: .None,
+        properties: [
+            GeoJsonProperty {
+                name: "inner",
+                value: .Object([
+                    GeoJsonProperty { name: "a", value: .Null },
+                    GeoJsonProperty { name: "a", value: .Null },
+                ]),
+            },
+        ],
+    }
+    assert (try write_geojson_feature(dup_top, 6u8)).err() is .Some(e) && e.kind == .DuplicateKey && e.detail == "k"
+    assert (try write_geojson_feature(dup_nested, 6u8)).err() is .Some(e) && e.kind == .DuplicateKey && e.detail == "a"
+
+    // 10. MaxDepthExceeded (GeometryCollection > 32, nested properties > 64).
+    let deep_g = WkbGeometry { dims: .Xy, srid: .None, shape: .Point(.Some(coord_xy(0.0, 0.0))) }
+    for _ in 0u64..(GEOJSON_MAX_GEOMETRY_DEPTH + 1u64) {
+        deep_g = WkbGeometry { dims: .Xy, srid: .None, shape: .GeometryCollection([move deep_g]) }
+    }
+    assert (try write_geojson_geometry(deep_g, 6u8)).err() is .Some(e) && e.kind == .MaxDepthExceeded
+
+    let deep_v: GeoJsonValue = .Null
+    for _ in 0u64..(GEOJSON_MAX_VALUE_DEPTH + 1u64) {
+        deep_v = .Array([move deep_v])
+    }
+    let deep_feat = GeoJsonFeature {
+        id: .None,
+        geometry: .None,
+        properties: [GeoJsonProperty { name: "d", value: move deep_v }],
+    }
+    assert (try write_geojson_feature(deep_feat, 6u8)).err() is .Some(e) && e.kind == .MaxDepthExceeded
+}

@@ -1,9 +1,9 @@
 ---
 id: A-17
 title: plasma writes GeoJSON
-status: open
+status: done
 waits_on:
-agent:
+agent: Antigravity, 2026-12-26T04:31:29Z
 ---
 
 # A-17: Write GeoJSON
