@@ -35,7 +35,9 @@ pub struct DoorPlace {
     /// The direction in which the wall runs, 1 long, with `along_x` above 0, or 0 and `along_y` 1.
     pub along_x: f64
     pub along_y: f64
-    /// Size of the opening along the wall and across it, seen from above.
+    /// Size of the opening along the wall and across it, seen from above. The wall is taken to run along
+    /// the longer side, unless `OverallWidth` of the door fits the shorter one. So where the file gives no
+    /// `OverallWidth`, a wall thicker than its door is wide comes out turned.
     pub length_m: f64
     pub thickness_m: f64
     /// Height of the opening's lower edge.
@@ -75,12 +77,6 @@ pub struct Door {
     pub rooms_from: DoorRoomsSource
 }
 
-/// How far beyond each face of an opening `read_doors` looks for a room.
-pub const DOOR_REACH_M: f64 = 0.05
-
-/// Up to this height above its lowest point, a room without a known height counts as being there.
-pub const DOOR_ROOM_HEIGHT_M: f64 = 2.5
-
 // At which parts of an opening's length to look for rooms. The outer ones find a room that has only a
 // corner at the door.
 const DOOR_LOOK_AT: [f64; 3] = [0.1, 0.5, 0.9]
@@ -92,12 +88,22 @@ const DOOR_LOOK_HEIGHT_M: f64 = 1.0
 ///
 /// - `rooms`: what `read_building_rooms` made of the same file.
 /// - `max_arc_sagitta_m`: as for `read_building_rooms`.
+/// - `reach_m`: how far beyond each face of an opening to look for a room, in **metres** (finite and above
+///   0; no default, for example `0.05`). It has to be wider than the gap between a room's outline and the
+///   wall, and narrower than the smallest room.
+///
+/// A room counts if the middle of the door's height lies between its lowest and its highest point. Of
+/// rooms without a known height, such as those drawn as a footprint, the uppermost below that point counts,
+/// if the file doesn't tie it to another floor than the door.
 ///
 /// A record that doesn't have the form of the standard costs a detail and not the file: a door without
 /// a readable shape is there with `DoorPosition.Missing`.
-pub fn read_doors(file: plasma.StepFile, rooms: BuildingRooms, max_arc_sagitta_m: f64) -> Vec<Door> fails { RoomsError } {
+pub fn read_doors(file: plasma.StepFile, rooms: BuildingRooms, max_arc_sagitta_m: f64, reach_m: f64) -> Vec<Door> fails { RoomsError } {
     if !max_arc_sagitta_m.is_finite() || max_arc_sagitta_m <= 0.0 {
         fail RoomsError.InvalidOptions { detail: "max_arc_sagitta_m must be finite and > 0" }
+    }
+    if !reach_m.is_finite() || reach_m <= 0.0 {
+        fail RoomsError.InvalidOptions { detail: "reach_m must be finite and > 0" }
     }
     let units = try { plasma.read_ifc_units(file)? } catch { e => fail RoomsError.Ifc(e) }
     let options = OutlineOptions {
@@ -120,9 +126,9 @@ pub fn read_doors(file: plasma.StepFile, rooms: BuildingRooms, max_arc_sagitta_m
         let id = ties.ids[i]
         let entity = file.find(id) ?? { continue }
         let values = entity.records[0u64].values.view_of()
-        let position = door_position(file, id, ties.openings[i], options, mut placements)
         let height_m = door_size(values, 8u64, options.metres_per_unit)
         let width_m = door_size(values, 9u64, options.metres_per_unit)
+        let position = door_position(file, id, ties.openings[i], width_m, options, mut placements)
         if position is DoorPosition.Known(place) {
             if width_m is .None {
                 width_m = .Some(place.length_m)
@@ -135,7 +141,7 @@ pub fn read_doors(file: plasma.StepFile, rooms: BuildingRooms, max_arc_sagitta_m
         let found = ties.rooms[i].clone()
         let rooms_from = DoorRoomsSource.Boundaries
         if found.is_empty() && position is DoorPosition.Known(place) {
-            found = door_rooms_beside(place, height_m, index)
+            found = door_rooms_beside(place, height_m, ties.floors[i], reach_m, index)
             rooms_from = DoorRoomsSource.Shapes
         }
         if found.is_empty() {
@@ -187,10 +193,11 @@ priv fn door_room(rooms: BuildingRooms, spot: DoorRoomSpot) -> view Room from { 
 // The outlines of all rooms that have one, to find those at a point.
 priv struct DoorRoomIndex {
     areas: Option<marrow.AreaIndex>
-    // For each area, the room's position in the list, and its heights.
+    // For each area, the room's position in the list, its floor and its heights.
     rooms: Vec<u64>
+    floors: Vec<Option<u64>>
     lowest: Vec<f64>
-    highest: Vec<f64>
+    highest: Vec<Option<f64>>
 }
 
 priv fn door_room_index(rooms: BuildingRooms, list: [DoorRoomSpot]) -> DoorRoomIndex {
@@ -198,8 +205,9 @@ priv fn door_room_index(rooms: BuildingRooms, list: [DoorRoomSpot]) -> DoorRoomI
     let ring_ends: Vec<u64> = []
     let area_ends: Vec<u64> = []
     let numbers: Vec<u64> = []
+    let floors: Vec<Option<u64>> = []
     let lowest: Vec<f64> = []
-    let highest: Vec<f64> = []
+    let highest: Vec<Option<f64>> = []
     for i in 0u64..list.len() {
         let before = ring_ends.len()
         if door_room(rooms, list[i]).shape is RoomShape.Outline(o) {
@@ -213,24 +221,25 @@ priv fn door_room_index(rooms: BuildingRooms, list: [DoorRoomSpot]) -> DoorRoomI
             if ring_ends.len() > before {
                 area_ends.push(ring_ends.len())
                 numbers.push(i)
+                floors.push(if list[i].floor < rooms.floors.len() { .Some(list[i].floor) } else { .None })
                 lowest.push(o.lowest_height_m)
-                highest.push(o.highest_height_m ?? o.lowest_height_m + DOOR_ROOM_HEIGHT_M)
+                highest.push(o.highest_height_m)
             }
         }
     }
     // Joined outlines have only numbers that the index takes.
     let areas = (try marrow.AreaIndex.build(points, ring_ends, area_ends)).ok()
-    DoorRoomIndex { areas, rooms: numbers, lowest, highest }
+    DoorRoomIndex { areas, rooms: numbers, floors, lowest, highest }
 }
 
 // The rooms that hold a point just beyond either face of an opening, at half the door's height.
-priv fn door_rooms_beside(place: DoorPlace, height_m: Option<f64>, index: DoorRoomIndex) -> Vec<u64> {
+priv fn door_rooms_beside(place: DoorPlace, height_m: Option<f64>, floor: Option<u64>, reach_m: f64, index: DoorRoomIndex) -> Vec<u64> {
     let found: Vec<u64> = []
     let z = place.lowest_height_m + match height_m {
         .Some(h) => h / 2.0,
         .None => DOOR_LOOK_HEIGHT_M,
     }
-    let across = place.thickness_m / 2.0 + DOOR_REACH_M
+    let across = place.thickness_m / 2.0 + reach_m
     for side in [-across, across] {
         for part in DOOR_LOOK_AT {
             let along = (part - 0.5) * place.length_m
@@ -238,11 +247,30 @@ priv fn door_rooms_beside(place: DoorPlace, height_m: Option<f64>, index: DoorRo
                 x: place.middle.x_m + place.along_x * along - place.along_y * side,
                 y: place.middle.y_m + place.along_y * along + place.along_x * side,
             }
+            // The uppermost of the rooms without a height.
+            let flat: Vec<u64> = []
+            let flat_m = std.f64.NEG_INFINITY
             for area in door_areas_at(index, p) {
-                if index.lowest[area] <= z && z <= index.highest[area] {
-                    found.push(index.rooms[area])
+                let low = index.lowest[area]
+                if !(low <= z) {
+                    continue
                 }
+                if index.highest[area] is .Some(high) {
+                    if z <= high {
+                        found.push(index.rooms[area])
+                    }
+                    continue
+                }
+                if floor is .Some(own) && index.floors[area] is .Some(other) && own != other || low < flat_m {
+                    continue
+                }
+                if low > flat_m {
+                    flat.clear()
+                    flat_m = low
+                }
+                flat.push(index.rooms[area])
             }
+            found.append_move(move flat)
         }
     }
     found
@@ -362,25 +390,26 @@ priv fn door_position(
     file: plasma.StepFile,
     door: u64,
     opening: Option<u64>,
+    width_m: Option<f64>,
     options: OutlineOptions,
     mut placements: plasma.IfcPlacementCache,
 ) -> DoorPosition {
     let why: Option<str> = .None
     if opening is .Some(id) {
-        match door_place(read_product_shape(file, id, options, mut placements), .Opening) {
+        match door_place(read_product_shape(file, id, options, mut placements), .Opening, width_m) {
             DoorPosition.Known(place) => return DoorPosition.Known(place),
             DoorPosition.Missing { reason } => why = .Some(reason.clone()),
         }
     }
-    match door_place(read_product_shape(file, door, options, mut placements), .Shape) {
+    match door_place(read_product_shape(file, door, options, mut placements), .Shape, .None) {
         DoorPosition.Known(place) => DoorPosition.Known(place),
         DoorPosition.Missing { reason } => DoorPosition.Missing { reason: why ?? reason.clone() },
     }
 }
 
 // The place of a shape: the smallest rectangle around it, seen from above. Its long side runs along the
-// wall.
-priv fn door_place(shape: RoomShape, source: DoorPlaceSource) -> DoorPosition {
+// wall, unless the door is as wide as the short one.
+priv fn door_place(shape: RoomShape, source: DoorPlaceSource, width_m: Option<f64>) -> DoorPosition {
     let outline = match shape {
         RoomShape.Outline(o) => o,
         RoomShape.Missing { reason } => return DoorPosition.Missing { reason: reason.clone() },
@@ -397,31 +426,42 @@ priv fn door_place(shape: RoomShape, source: DoorPlaceSource) -> DoorPosition {
     let hull = door_hull(points)
     let best: Option<DoorPlace> = .None
     let best_size = std.f64.INFINITY
-    for i in 0u64..hull.len() {
+    let n = hull.len()
+    // The corners farthest along a side, across it and back along it. They only go on around the shape as
+    // the side does, so all sides together take one round.
+    let far = 0u64
+    let deep = 0u64
+    let near = 0u64
+    for i in 0u64..n {
         let a = hull[i]
-        let b = hull[(i + 1u64) % hull.len()]
+        let b = hull[(i + 1u64) % n]
         let side = (b.x_m - a.x_m).hypot(b.y_m - a.y_m)
         if !(side > 0.0) {
             continue
         }
         let ux = (b.x_m - a.x_m) / side
         let uy = (b.y_m - a.y_m) / side
-        // How far the shape goes along this side and across it, from the corner `a`.
-        let low = 0.0
-        let high = 0.0
-        let depth = 0.0
-        for p in hull {
-            let along = (p.x_m - a.x_m) * ux + (p.y_m - a.y_m) * uy
-            low = std.num.min(low, along)
-            high = std.num.max(high, along)
-            depth = std.num.max(depth, (p.y_m - a.y_m) * ux - (p.x_m - a.x_m) * uy)
+        far = std.num.max(far, i)
+        while far < i + n && door_along(hull, far + 1u64, a, ux, uy) > door_along(hull, far, a, ux, uy) {
+            far += 1u64
         }
+        deep = std.num.max(deep, far)
+        while deep < i + n && door_along(hull, deep + 1u64, a, -uy, ux) > door_along(hull, deep, a, -uy, ux) {
+            deep += 1u64
+        }
+        near = std.num.max(near, deep)
+        while near < i + n && door_along(hull, near + 1u64, a, ux, uy) < door_along(hull, near, a, ux, uy) {
+            near += 1u64
+        }
+        let low = door_along(hull, near, a, ux, uy)
+        let high = door_along(hull, far, a, ux, uy)
+        let depth = door_along(hull, deep, a, -uy, ux)
         let length = high - low
         if !(length * depth < best_size) {
             continue
         }
         best_size = length * depth
-        let turned = length < depth
+        let turned = (length < depth) != door_fits_short_side(std.num.min(length, depth), std.num.max(length, depth), width_m)
         let (along_x, along_y) = if turned { (-uy, ux) } else { (ux, uy) }
         let back = along_x < 0.0 || along_x == 0.0 && along_y < 0.0
         best = .Some(DoorPlace {
@@ -432,8 +472,8 @@ priv fn door_place(shape: RoomShape, source: DoorPlaceSource) -> DoorPosition {
             },
             along_x: if back { -along_x } else { along_x },
             along_y: if back { -along_y } else { along_y },
-            length_m: std.num.max(length, depth),
-            thickness_m: std.num.min(length, depth),
+            length_m: if turned { depth } else { length },
+            thickness_m: if turned { length } else { depth },
             lowest_height_m: outline.lowest_height_m,
             highest_height_m: outline.highest_height_m,
         })
@@ -441,6 +481,24 @@ priv fn door_place(shape: RoomShape, source: DoorPlaceSource) -> DoorPosition {
     match best {
         .Some(place) => DoorPosition.Known(place),
         .None => DoorPosition.Missing { reason: "degenerate_shape" },
+    }
+}
+
+// How far a corner lies from `a` in the direction `(x, y)`. `corner` counts on around the shape.
+priv fn door_along(hull: [RoomPoint2D], corner: u64, a: RoomPoint2D, x: f64, y: f64) -> f64 {
+    let p = hull[corner % hull.len()]
+    (p.x_m - a.x_m) * x + (p.y_m - a.y_m) * y
+}
+
+// Whether a door of this width goes with the short side of its opening and not with the long one. It has to
+// be off by at most a quarter of the width, as frames and gaps are. A side that is too short for the door
+// also has to be the nearer one by far.
+priv fn door_fits_short_side(short: f64, long: f64, width_m: Option<f64>) -> bool {
+    if width_m is .Some(width) {
+        let off = (width - short).abs()
+        off <= width / 4.0 && (width <= short || off * 2.0 < (width - long).abs())
+    } else {
+        false
     }
 }
 

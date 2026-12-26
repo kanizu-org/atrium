@@ -367,7 +367,13 @@ priv fn outline_floors(
         if shape is RoomShape.Outline(_) {
             floors[i].shape = shape
         }
-        floors[i].unused_shapes = sum.unused
+        // An opening of a slab in parts comes up once for each part.
+        let listed = Set.new<u64>()
+        for entry in move sum.unused {
+            if listed.insert(entry.id) {
+                floors[i].unused_shapes.push(entry)
+            }
+        }
     }
 }
 

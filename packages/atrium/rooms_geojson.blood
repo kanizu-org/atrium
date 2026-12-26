@@ -274,7 +274,9 @@ pub fn describe_available_positions(avail: AvailablePositions) -> str {
 ///   no default).
 /// - `decimals`: GeoJSON coordinate decimal places (`0..=15`; no default; `6` ≈ 10 cm, `9` ≈ 0.1 mm).
 /// - `properties`: which property sets and quantities each room and floor carries (no default).
-/// - `with_doors`: whether to write doors too, with the rooms that each connects (no default).
+/// - `door_reach_m`: writes doors too, with the rooms that each connects. The number is how far beyond an
+///   opening to look for a room, in **metres** (no default; e.g. `0.05`), as for `read_doors`. `.None`
+///   leaves doors out.
 ///
 /// **Datum caveat:** `transfuse` never applies a datum shift; output coordinates on non-WGS84
 /// grids differ from WGS84 by the datum shift.
@@ -287,7 +289,7 @@ pub fn ifc_to_geojson(
     position: PositionSource,
     decimals: u8,
     properties: PropertyChoice,
-    with_doors: bool,
+    door_reach_m: Option<f64>,
 ) -> GeoJsonExport fails { GeoJsonExportError } {
     let rooms = try {
         read_building_rooms(file, max_arc_sagitta_m, join_grid_m, layer_step_m)?
@@ -299,8 +301,8 @@ pub fn ifc_to_geojson(
     } catch {
         e => fail GeoJsonExportError.MapPosition(e)
     }
-    let doors: Vec<Door> = if with_doors {
-        try { read_doors(file, rooms, max_arc_sagitta_m)? } catch { e => fail GeoJsonExportError.Rooms(e) }
+    let doors: Vec<Door> = if door_reach_m is .Some(reach_m) {
+        try { read_doors(file, rooms, max_arc_sagitta_m, reach_m)? } catch { e => fail GeoJsonExportError.Rooms(e) }
     } else {
         []
     }
@@ -1004,25 +1006,30 @@ priv fn geojson_push_door(
     let geometry: Option<plasma.WkbGeometry> = .None
     let elevation_m: Option<f64> = .None
     let place_from = ""
+    let why: Option<str> = .None
     match door.position {
-        DoorPosition.Known(place) => {
-            let at = geojson_project_point(proj, place.middle)?
-            geometry = .Some(plasma.WkbGeometry { dims: plasma.Dimensions.Xy, srid: .None, shape: plasma.WkbShape.Point(.Some(at)) })
-            elevation_m = .Some(place.lowest_height_m)
-            place_from = match place.source {
-                .Opening => "opening",
-                .Shape => "shape",
+        DoorPosition.Known(place) => match try geojson_project_point(proj, place.middle) {
+            .Ok(at) => {
+                geometry = .Some(plasma.WkbGeometry { dims: plasma.Dimensions.Xy, srid: .None, shape: plasma.WkbShape.Point(.Some(at)) })
+                elevation_m = .Some(place.lowest_height_m)
+                place_from = match place.source {
+                    .Opening => "opening",
+                    .Shape => "shape",
+                }
             }
-        }
-        DoorPosition.Missing { reason } => {
-            place_from = reason.clone()
-            missing.push(MissingDoorReport {
-                id: door.id,
-                global_id: door.global_id.clone(),
-                name: door.name.clone(),
-                reason: reason.clone(),
-            })
-        }
+            // The map has no place that far away.
+            .Err(_) => why = .Some("coordinates_out_of_range"),
+        },
+        DoorPosition.Missing { reason } => why = .Some(reason.clone()),
+    }
+    if why is .Some(reason) {
+        place_from = reason.clone()
+        missing.push(MissingDoorReport {
+            id: door.id,
+            global_id: door.global_id.clone(),
+            name: door.name.clone(),
+            reason: reason.clone(),
+        })
     }
     let rooms_from = match door.rooms_from {
         .Boundaries => "boundaries",
