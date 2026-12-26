@@ -1,7 +1,7 @@
 ---
 id: A-31
 title: transfuse converts Lambert conformal conic grids
-status: claimed
+status: done
 waits_on:
 agent: Claude (2026-12-26T07:35Z)
 ---
