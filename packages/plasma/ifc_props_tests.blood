@@ -152,6 +152,32 @@ test "ifc sets of the type count unless the object has its own" {
     }
 }
 
+test "ifc type doesn't replace what stands in the second of two sets of one name" {
+    let file = props_test_file("IFC4", r#"
+#2=IFCRELDEFINESBYTYPE('T',$,$,$,(#1),#3);
+#3=IFCSPACETYPE('U',$,'Office',$,$,(#10,#13),$,$,$,.INTERNAL.);
+#4=IFCRELDEFINESBYPROPERTIES('A',$,$,$,(#1),#20);
+#5=IFCRELDEFINESBYPROPERTIES('B',$,$,$,(#1),#22);
+#10=IFCPROPERTYSET('C',$,'Constraints',$,(#11,#12));
+#11=IFCPROPERTYSINGLEVALUE('Use',$,IFCLABEL('of the type'),$);
+#12=IFCPROPERTYSINGLEVALUE('Fire',$,IFCLABEL('F30'),$);
+#13=IFCPROPERTYSET('D',$,'Constraints',$,(#14));
+#14=IFCPROPERTYSINGLEVALUE('Fire',$,IFCLABEL('F90'),$);
+#20=IFCPROPERTYSET('E',$,'Constraints',$,(#21));
+#21=IFCPROPERTYSINGLEVALUE('Level',$,IFCLABEL('1'),$);
+#22=IFCPROPERTYSET('F',$,'Constraints',$,(#23));
+#23=IFCPROPERTYSINGLEVALUE('Use',$,IFCLABEL('of the room'),$);
+"#)?
+    let own = read_ifc_property_index(file).sets_of(file, 1u64)
+    assert own.sets.len() == 2u64
+    assert own.sets[0u64].properties == [
+        props_test_plain("Level", .Text("1"), "IFCLABEL", .None),
+        props_test_plain("Fire", .Text("F30"), "IFCLABEL", .None),
+        props_test_plain("Fire", .Text("F90"), "IFCLABEL", .None),
+    ]
+    assert own.sets[1u64].properties == [props_test_plain("Use", .Text("of the room"), "IFCLABEL", .None)]
+}
+
 test "ifc relation to several sets in a typed list" {
     let found = props_test_sets("IFC4", r#"
 #2=IFCRELDEFINESBYPROPERTIES('A',$,$,$,(#1),IFCPROPERTYSETDEFINITIONSET((#4,#3)));

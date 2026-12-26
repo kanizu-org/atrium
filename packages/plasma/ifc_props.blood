@@ -139,7 +139,9 @@ pub fn read_ifc_property_index(file: StepFile) -> IfcPropertyIndex {
 /// The sets of the object with record number `object_id`, with those of its type.
 ///
 /// Where the object and its type both have a set of the same name, the object's one comes out, with the
-/// properties added that only the type's has. `file` is the file that `index` was read from.
+/// properties added that only the type's has. If the object has several sets of that name, a property in any
+/// of them counts as its own, and those of the type go to the first. A type that gives one name twice does so
+/// here too, in the order of the file. `file` is the file that `index` was read from.
 pub fn IfcPropertyIndex.sets_of(index: IfcPropertyIndex, file: StepFile, object_id: u64) -> IfcObjectSets {
     let out = IfcObjectSets { sets: [], left_out: 0u64 }
     let seen = Set.new<u64>()
@@ -163,6 +165,8 @@ pub fn IfcPropertyIndex.sets_of(index: IfcPropertyIndex, file: StepFile, object_
             }
         }
     }
+    // Several of the object's own sets can share a name, as Revit's "Constraints" do. A property in any of
+    // them stands before the type's, and what only the type has goes to the first.
     let own: Vec<PropsName> = []
     for i in 0u64..out.sets.len() {
         if out.sets[i].name is .Some(name) {
@@ -170,23 +174,31 @@ pub fn IfcPropertyIndex.sets_of(index: IfcPropertyIndex, file: StepFile, object_
         }
     }
     own.sort_by(props_compare_names)
+    // Their property names, each with the first set of the same name.
+    let names: Vec<PropsName> = []
+    for set in out.sets {
+        if set.name is .Some(name) && props_find_name(own.view_of(), name) is .Some(at) {
+            for property in set.properties {
+                names.push(PropsName { name: property.name.clone(), at })
+            }
+        }
+    }
+    names.sort_by(props_compare_names)
     for set in move from_type {
         let same: Option<u64> = match set.name {
             .Some(name) => props_find_name(own.view_of(), name),
             .None => .None,
         }
-        let i = same ?? {
+        let at = same ?? {
             out.sets.push(set)
             continue
         }
-        let names: Vec<PropsName> = []
-        for property in out.sets[i].properties {
-            names.push(PropsName { name: property.name.clone(), at: 0u64 })
-        }
-        names.sort_by(props_compare_names)
         for property in move set.properties {
-            if props_find_name(names.view_of(), property.name) is .None {
-                out.sets[i].properties.push(property)
+            let place = names.view_of().partition_point({ entry =>
+                entry.name < property.name || (entry.name == property.name && entry.at < at)
+            })
+            if place == names.len() || names[place].name != property.name || names[place].at != at {
+                out.sets[at].properties.push(property)
             }
         }
     }

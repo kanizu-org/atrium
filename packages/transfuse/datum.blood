@@ -1,0 +1,565 @@
+namespace transfuse
+
+// Shifts between datums through the earth's centre: EPSG methods 9602 (geographic to geocentric),
+// 9603 (translations), 9606 (position vector) and 9607 (coordinate frame).
+//
+// Formulas: IOGP Publication 373-7-2 (EPSG Guidance Note 7-2), "Geographic/Geocentric conversions"
+// and "Coordinate Transformations". With the translation `t`, the scale factor `m` and the three
+// small rotations as a vector `r`, both ways with seven parameters are
+//
+//     target = t + m (source + r x source)
+//
+// where `r` has the signs of the position vector way. The other way gives the same rotations with
+// opposite signs. EPSG leaves out the products of rotations, and so does this code.
+
+const ARCSEC_TO_RAD: f64 = std.f64.PI / 648000.0
+// Each step for the latitude squares the error of the one before, so after a step of this size
+// nothing is left to gain.
+const GEOGRAPHIC_SETTLED_RAD: f64 = 1.0e-9
+// Three steps settle a place near the ground. The slowest places are next to the edge of the region
+// round the centre where several latitudes fit. A step there takes off only a third, and 50 are enough.
+const GEOGRAPHIC_MAX_STEPS: u64 = 100
+
+/// Errors returned by geocentric conversions, datum shifts and datum transformations.
+///
+/// `Ellipsoid.new` checks the ellipsoid itself and fails with `TmercError.InvalidEllipsoid`.
+@derive(Copy, Eq, Show)
+pub enum DatumError {
+    /// An input coordinate or a shift parameter contains `NaN` or infinity.
+    NonFiniteInput
+    /// The scale difference is -1,000,000 parts per million or less, which leaves no size at all.
+    InvalidScale
+    /// The stated accuracy is negative.
+    InvalidAccuracy
+    /// Latitude is outside `[-90.0, 90.0]` or longitude is outside `[-180.0, 180.0]`.
+    InvalidGeographicCoord
+    /// The position is the ellipsoid's centre, which has no latitude or longitude.
+    AtCentre
+    /// The result is too large for a number, or, for `inverse_2d`, no place on the source ellipsoid
+    /// leads to this one. Neither happens with a shift between two datums of the same planet.
+    OutOfRange
+    /// Output buffer length does not match input slice length in a batch conversion.
+    BufferLengthMismatch { input_len: u64, output_len: u64 }
+}
+
+/// Geocentric coordinates in metres, from the ellipsoid's centre: `x` towards latitude 0 and
+/// longitude 0, `y` towards latitude 0 and longitude 90 east, `z` towards the north pole.
+///
+/// The datum is whatever the caller's data uses.
+@repr(C) @derive(Copy)
+pub struct GeocentricCoord {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// Converts latitude, longitude (decimal degrees, north and east positive) and ellipsoidal height
+/// (metres) to geocentric coordinates on the same datum (EPSG method 9602).
+///
+/// Fails on non-finite values, invalid geographic angles, and a height so large that the result
+/// isn't finite (`OutOfRange`).
+pub fn Ellipsoid.to_geocentric(e: Ellipsoid, coord: GeoCoord) -> GeocentricCoord fails { DatumError } {
+    datum_validate_geo(coord)?
+    let f = 1.0 / e.inv_f
+    let axis_ratio = 1.0 - f
+    let (sin_lat, cos_lat) = (coord.lat_deg * DEG_TO_RAD).sin_cos()
+    let (sin_lon, cos_lon) = (coord.lon_deg * DEG_TO_RAD).sin_cos()
+    let normal_m = e.a_m / (1.0 - f * (2.0 - f) * sin_lat * sin_lat).sqrt()
+    let from_axis_m = (normal_m + coord.height_m) * cos_lat
+    datum_in_range(GeocentricCoord {
+        x: from_axis_m * cos_lon,
+        y: from_axis_m * sin_lon,
+        z: (axis_ratio * axis_ratio * normal_m + coord.height_m) * sin_lat,
+    })?
+}
+
+/// Converts geocentric coordinates to latitude, longitude (decimal degrees, north and east
+/// positive) and ellipsoidal height (metres) on the same datum (EPSG method 9602).
+///
+/// Good at any height and depth. The latitude is the one of the nearest point of the ellipsoid. On
+/// the earth, no other fits down to 6,300 km below the ground. Closer to the centre than about 43 km,
+/// others can fit too, each with its own height. Where the north and the south are equally near, the
+/// answer is the north. On the axis, the longitude is 0.
+///
+/// Fails on non-finite values, at the centre (`AtCentre`), and on a position so far away that the
+/// result isn't finite (`OutOfRange`).
+pub fn Ellipsoid.to_geographic(e: Ellipsoid, position: GeocentricCoord) -> GeoCoord fails { DatumError } {
+    if !datum_is_finite(position) {
+        fail DatumError.NonFiniteInput
+    }
+    let from_axis_m = position.x.hypot(position.y)
+    let from_equator_m = position.z.abs()
+    if from_axis_m == 0.0 && from_equator_m == 0.0 {
+        fail DatumError.AtCentre
+    }
+    let f = 1.0 / e.inv_f
+    let e2 = f * (2.0 - f)
+    let axis_ratio = 1.0 - f
+
+    // With `t` the tangent of the reduced latitude, the nearest point solves
+    //
+    //     p t - z - e2 t / sqrt(1 + t^2) = 0
+    //
+    // for p, the distance from the axis, and z, the one from the equator times the ratio of the axes,
+    // both in semi-major axes. For t >= 0 the curve bends upwards only, and `(z + e2) / p` is never
+    // below the root, so Newton's steps go down to it and can't pass it.
+    let p = from_axis_m / e.a_m
+    let z = axis_ratio * (from_equator_m / e.a_m)
+    if !p.is_finite() || !z.is_finite() {
+        fail DatumError.OutOfRange
+    }
+    let t = (z + e2) / p
+    if !t.is_finite() {
+        // On the axis, or too close to it for a number to tell.
+        return GeoCoord {
+            lat_deg: if position.z < 0.0 { -90.0 } else { 90.0 },
+            lon_deg: datum_longitude_deg(position),
+            height_m: from_equator_m - axis_ratio * e.a_m,
+        }
+    }
+    for _ in 0u64..GEOGRAPHIC_MAX_STEPS {
+        let secant = t.hypot(1.0)
+        let cosine = 1.0 / secant
+        let slope = p - e2 * cosine * cosine * cosine
+        let step = (p * t - z - e2 * (t / secant)) / slope
+        // At the root, rounding decides the sign of the step.
+        if !(step > 0.0) {
+            break
+        }
+        t = std.f64.max(t - step, 0.0)
+        if step * cosine * cosine < GEOGRAPHIC_SETTLED_RAD {
+            break
+        }
+    }
+
+    let secant = t.hypot(axis_ratio)
+    let sin_lat = t / secant
+    let cos_lat = axis_ratio / secant
+    let height_m = from_axis_m * cos_lat
+        + from_equator_m * sin_lat
+        - e.a_m * (1.0 - e2 * sin_lat * sin_lat).sqrt()
+    if !height_m.is_finite() {
+        fail DatumError.OutOfRange
+    }
+    let lat_deg = t.atan2(axis_ratio) * RAD_TO_DEG
+    GeoCoord {
+        lat_deg: if position.z < 0.0 { -lat_deg } else { lat_deg },
+        lon_deg: datum_longitude_deg(position),
+        height_m,
+    }
+}
+
+/// Three translations between the centres of two datums (EPSG method 9603).
+@derive(Copy)
+pub struct TranslationParams {
+    /// X-axis translation (EPSG 8605) in metres.
+    pub x_m: f64
+    /// Y-axis translation (EPSG 8606) in metres.
+    pub y_m: f64
+    /// Z-axis translation (EPSG 8607) in metres.
+    pub z_m: f64
+    /// Stated accuracy of the shift in metres, if it is known.
+    pub accuracy_m: Option<f64> = .None
+}
+
+/// The seven parameters of a shift with rotations and a scale.
+///
+/// The same seven numbers mean one thing as a position vector transformation (EPSG method 9606) and
+/// another as a coordinate frame rotation (9607): the rotations turn the opposite way. Whoever
+/// publishes the numbers says which, and `DatumShift.from_position_vector` and
+/// `DatumShift.from_coordinate_frame` ask for it.
+pub struct SevenParams {
+    /// X-axis translation (EPSG 8605) in metres.
+    pub x_m: f64
+    /// Y-axis translation (EPSG 8606) in metres.
+    pub y_m: f64
+    /// Z-axis translation (EPSG 8607) in metres.
+    pub z_m: f64
+    /// X-axis rotation (EPSG 8608) in arc-seconds.
+    pub rotation_x_arcsec: f64
+    /// Y-axis rotation (EPSG 8609) in arc-seconds.
+    pub rotation_y_arcsec: f64
+    /// Z-axis rotation (EPSG 8610) in arc-seconds.
+    pub rotation_z_arcsec: f64
+    /// Scale difference (EPSG 8611) in parts per million, 0 for the same scale.
+    pub scale_ppm: f64
+    /// Stated accuracy of the shift in metres, if it is known.
+    pub accuracy_m: Option<f64> = .None
+}
+
+/// A validated shift between the geocentric coordinates of two datums, from a source to a target.
+pub struct DatumShift {
+    priv translation_m: GeocentricCoord
+    /// Rotations in radians, with the signs of the position vector way.
+    priv rotation_rad: GeocentricCoord
+    priv scale_factor: f64
+    priv accuracy_m: Option<f64>
+}
+
+/// Makes a shift from three translations (EPSG method 9603).
+///
+/// Fails on non-finite values and a negative accuracy (`InvalidAccuracy`).
+pub fn DatumShift.from_translations(params: TranslationParams) -> DatumShift fails { DatumError } {
+    DatumShift.from_position_vector(
+        x_m: params.x_m,
+        y_m: params.y_m,
+        z_m: params.z_m,
+        rotation_x_arcsec: 0.0,
+        rotation_y_arcsec: 0.0,
+        rotation_z_arcsec: 0.0,
+        scale_ppm: 0.0,
+        accuracy_m: params.accuracy_m,
+    )?
+}
+
+/// Makes a shift from the seven parameters of a position vector transformation (EPSG method 9606).
+///
+/// A positive rotation turns the position anticlockwise, seen from the positive end of its axis
+/// towards the centre. As in EPSG's formula, rotations count as small and their products are left
+/// out.
+///
+/// Fails on non-finite values, a scale that leaves no size (`InvalidScale`) and a negative accuracy
+/// (`InvalidAccuracy`).
+pub fn DatumShift.from_position_vector(params: SevenParams) -> DatumShift fails { DatumError } {
+    datum_checked_shift(params, ARCSEC_TO_RAD)?
+}
+
+/// Makes a shift from the seven parameters of a coordinate frame rotation (EPSG method 9607).
+///
+/// A positive rotation turns the axes anticlockwise, seen from the positive end of the axis towards
+/// the centre, so the position turns clockwise against them. As in EPSG's formula, rotations count as
+/// small and their products are left out.
+///
+/// Fails on non-finite values, a scale that leaves no size (`InvalidScale`) and a negative accuracy
+/// (`InvalidAccuracy`).
+pub fn DatumShift.from_coordinate_frame(params: SevenParams) -> DatumShift fails { DatumError } {
+    datum_checked_shift(params, -ARCSEC_TO_RAD)?
+}
+
+/// Returns the stated accuracy in metres, or `.None` if it isn't known. No result is better than
+/// this, however many digits it has.
+pub fn DatumShift.accuracy_m(shift: DatumShift) -> Option<f64> {
+    shift.accuracy_m
+}
+
+/// Shifts a geocentric position in metres from the source datum to the target datum.
+///
+/// Fails on non-finite values, and when the result isn't finite (`OutOfRange`).
+pub fn DatumShift.forward(
+    shift: DatumShift,
+    position: GeocentricCoord,
+) -> GeocentricCoord fails { DatumError } {
+    if !datum_is_finite(position) {
+        fail DatumError.NonFiniteInput
+    }
+    let t = shift.translation_m
+    let m = shift.scale_factor
+    let turned = datum_cross(shift.rotation_rad, position)
+    datum_in_range(GeocentricCoord {
+        x: t.x + m * (position.x + turned.x),
+        y: t.y + m * (position.y + turned.y),
+        z: t.z + m * (position.z + turned.z),
+    })?
+}
+
+/// Shifts a geocentric position in metres from the target datum back to the source datum.
+///
+/// Solves the equations of `forward`, so a position comes back to where it was. Software that turns
+/// the signs of the parameters around instead gets a different result: by less than a millimetre for
+/// most published shifts, and by decimetres for the ones with the largest rotations.
+///
+/// Fails on non-finite values, and when the result isn't finite (`OutOfRange`).
+pub fn DatumShift.inverse(
+    shift: DatumShift,
+    position: GeocentricCoord,
+) -> GeocentricCoord fails { DatumError } {
+    if !datum_is_finite(position) {
+        fail DatumError.NonFiniteInput
+    }
+    let t = shift.translation_m
+    datum_in_range(datum_turn_back(shift, GeocentricCoord {
+        x: position.x - t.x,
+        y: position.y - t.y,
+        z: position.z - t.z,
+    }))?
+}
+
+/// A way to turn a place on one datum into the same place on another: the ellipsoids of both, and the
+/// shift from the source to the target.
+///
+/// `forward` and `inverse` work with an ellipsoidal height. `forward_2d` and `inverse_2d` are for
+/// places without one. Neither knows heights above the sea.
+pub struct DatumTransformation {
+    priv source: Ellipsoid
+    priv target: Ellipsoid
+    priv shift: DatumShift
+}
+
+/// Makes a transformation from the source datum's ellipsoid, the target datum's ellipsoid, and the
+/// shift from the source to the target.
+pub fn DatumTransformation.new(
+    source: Ellipsoid,
+    target: Ellipsoid,
+    shift: DatumShift,
+) -> DatumTransformation {
+    DatumTransformation { source, target, shift: shift.clone() }
+}
+
+/// Returns the source datum's ellipsoid.
+pub fn DatumTransformation.source(dt: DatumTransformation) -> Ellipsoid {
+    dt.source
+}
+
+/// Returns the target datum's ellipsoid.
+pub fn DatumTransformation.target(dt: DatumTransformation) -> Ellipsoid {
+    dt.target
+}
+
+/// Returns a copy of the shift from the source to the target. It carries the accuracy.
+pub fn DatumTransformation.shift(dt: DatumTransformation) -> DatumShift {
+    dt.shift.clone()
+}
+
+/// Turns a place on the source datum into the place on the target datum. Both are latitude,
+/// longitude (decimal degrees, north and east positive) and ellipsoidal height (metres).
+///
+/// A place without a height, such as one from `geo_2d`, has height 0 and so lies on the source
+/// ellipsoid. The latitude and longitude that come out are good, but the height means nothing: use
+/// `forward_2d` for such places.
+///
+/// Fails on non-finite values, invalid geographic angles, a place that ends at the centre of the
+/// target ellipsoid (`AtCentre`), and a result that isn't finite (`OutOfRange`).
+pub fn DatumTransformation.forward(
+    dt: DatumTransformation,
+    coord: GeoCoord,
+) -> GeoCoord fails { DatumError } {
+    let position = dt.source.to_geocentric(coord)?
+    dt.target.to_geographic(dt.shift.forward(position)?)?
+}
+
+/// Turns a place on the target datum into the place on the source datum, with the units and errors of
+/// `forward`. A place that went through `forward` comes back to where it was.
+pub fn DatumTransformation.inverse(
+    dt: DatumTransformation,
+    coord: GeoCoord,
+) -> GeoCoord fails { DatumError } {
+    let position = dt.target.to_geocentric(coord)?
+    dt.source.to_geographic(dt.shift.inverse(position)?)?
+}
+
+/// Turns the latitude and longitude of a place on the source datum into those on the target datum,
+/// in decimal degrees (north and east positive), as if the place lay on the source ellipsoid.
+///
+/// `height_m` isn't used and passes through unchanged. It may be of any kind, such as a height above
+/// the sea, but must be finite. A real height moves the result by the angle between the two
+/// verticals: about 10 centimetres for each 1,000 m with a shift of a few hundred metres.
+///
+/// Fails like `forward`.
+pub fn DatumTransformation.forward_2d(
+    dt: DatumTransformation,
+    coord: GeoCoord,
+) -> GeoCoord fails { DatumError } {
+    datum_validate_geo(coord)?
+    let moved = dt.forward(geo_2d(coord.lat_deg, coord.lon_deg))?
+    GeoCoord { height_m: coord.height_m, ..moved }
+}
+
+/// Undoes `forward_2d`: finds the latitude and longitude on the source ellipsoid that lead to those of
+/// `coord` on the target datum. `height_m` passes through unchanged.
+///
+/// Software that takes the place to lie on the target ellipsoid instead gives a slightly different
+/// result, by millimetres for most published shifts, and a place that goes there and back that way
+/// doesn't return exactly.
+///
+/// Fails on non-finite values, invalid geographic angles, and a place whose vertical never meets the
+/// source ellipsoid (`OutOfRange`).
+pub fn DatumTransformation.inverse_2d(
+    dt: DatumTransformation,
+    coord: GeoCoord,
+) -> GeoCoord fails { DatumError } {
+    datum_validate_geo(coord)?
+    let ground = dt.shift.inverse(dt.target.to_geocentric(geo_2d(coord.lat_deg, coord.lon_deg))?)?
+    let (sin_lat, cos_lat) = (coord.lat_deg * DEG_TO_RAD).sin_cos()
+    let (sin_lon, cos_lon) = (coord.lon_deg * DEG_TO_RAD).sin_cos()
+    let up = datum_turn_back(dt.shift, GeocentricCoord {
+        x: cos_lat * cos_lon,
+        y: cos_lat * sin_lon,
+        z: sin_lat,
+    })
+
+    // The place is where its vertical, `ground + h up`, meets the source ellipsoid. In coordinates
+    // that make the ellipsoid a unit sphere, that is a quadratic equation for h.
+    let g = datum_to_unit_sphere(dt.source, ground)
+    let u = datum_to_unit_sphere(dt.source, up)
+    let a = datum_dot(u, u)
+    let half_b = datum_dot(g, u)
+    let c = datum_dot(g, g) - 1.0
+    let discriminant = half_b * half_b - a * c
+    if !(discriminant > 0.0) {
+        fail DatumError.OutOfRange
+    }
+    let h = -c / (half_b + discriminant.sqrt().copysign(half_b))
+    let place = dt.source.to_geographic(GeocentricCoord {
+        x: ground.x + h * up.x,
+        y: ground.y + h * up.y,
+        z: ground.z + h * up.z,
+    })?
+    GeoCoord { height_m: coord.height_m, ..place }
+}
+
+/// Runs `forward` on each place of `input` into `output` without heap allocation.
+///
+/// Stops at the first place that fails. What `output` holds from there on is then left as it was.
+pub fn DatumTransformation.forward_batch(
+    dt: DatumTransformation,
+    input: [GeoCoord],
+    mut output: [GeoCoord],
+) -> () fails { DatumError } {
+    let n = datum_batch_len(input.len(), output.len())?
+    for i in 0u64..n {
+        output[i] = dt.forward(input[i])?
+    }
+}
+
+/// Runs `inverse` on each place of `input` into `output`, in the manner of `forward_batch`.
+pub fn DatumTransformation.inverse_batch(
+    dt: DatumTransformation,
+    input: [GeoCoord],
+    mut output: [GeoCoord],
+) -> () fails { DatumError } {
+    let n = datum_batch_len(input.len(), output.len())?
+    for i in 0u64..n {
+        output[i] = dt.inverse(input[i])?
+    }
+}
+
+/// Runs `forward_2d` on each place of `input` into `output`, in the manner of `forward_batch`.
+pub fn DatumTransformation.forward_2d_batch(
+    dt: DatumTransformation,
+    input: [GeoCoord],
+    mut output: [GeoCoord],
+) -> () fails { DatumError } {
+    let n = datum_batch_len(input.len(), output.len())?
+    for i in 0u64..n {
+        output[i] = dt.forward_2d(input[i])?
+    }
+}
+
+/// Runs `inverse_2d` on each place of `input` into `output`, in the manner of `forward_batch`.
+pub fn DatumTransformation.inverse_2d_batch(
+    dt: DatumTransformation,
+    input: [GeoCoord],
+    mut output: [GeoCoord],
+) -> () fails { DatumError } {
+    let n = datum_batch_len(input.len(), output.len())?
+    for i in 0u64..n {
+        output[i] = dt.inverse_2d(input[i])?
+    }
+}
+
+priv fn datum_checked_shift(params: SevenParams, rad_per_arcsec: f64) -> DatumShift fails { DatumError } {
+    if !params.x_m.is_finite()
+        || !params.y_m.is_finite()
+        || !params.z_m.is_finite()
+        || !params.rotation_x_arcsec.is_finite()
+        || !params.rotation_y_arcsec.is_finite()
+        || !params.rotation_z_arcsec.is_finite()
+        || !params.scale_ppm.is_finite()
+    {
+        fail DatumError.NonFiniteInput
+    }
+    if params.accuracy_m is .Some(accuracy_m) {
+        if !accuracy_m.is_finite() {
+            fail DatumError.NonFiniteInput
+        }
+        if accuracy_m < 0.0 {
+            fail DatumError.InvalidAccuracy
+        }
+    }
+    let shift = datum_shift_unchecked(params, rad_per_arcsec)
+    if shift.scale_factor <= 0.0 {
+        fail DatumError.InvalidScale
+    }
+    shift
+}
+
+/// `rad_per_arcsec` is `ARCSEC_TO_RAD` for the position vector way and `-ARCSEC_TO_RAD` for the
+/// coordinate frame way.
+priv fn datum_shift_unchecked(params: SevenParams, rad_per_arcsec: f64) -> DatumShift {
+    DatumShift {
+        translation_m: GeocentricCoord { x: params.x_m, y: params.y_m, z: params.z_m },
+        rotation_rad: GeocentricCoord {
+            x: params.rotation_x_arcsec * rad_per_arcsec,
+            y: params.rotation_y_arcsec * rad_per_arcsec,
+            z: params.rotation_z_arcsec * rad_per_arcsec,
+        },
+        scale_factor: 1.0 + params.scale_ppm * 1.0e-6,
+        accuracy_m: params.accuracy_m,
+    }
+}
+
+/// Solves `m (s + r x s) = v` for `s`: the way back without the translation. The solution is
+/// `(w - r x w + r (r . w)) / (1 + r . r)` with `w = v / m`, and always exists.
+priv fn datum_turn_back(shift: DatumShift, v: GeocentricCoord) -> GeocentricCoord {
+    let r = shift.rotation_rad
+    let turned = datum_cross(r, v)
+    let along = datum_dot(r, v)
+    let divisor = shift.scale_factor * (1.0 + datum_dot(r, r))
+    GeocentricCoord {
+        x: (v.x - turned.x + r.x * along) / divisor,
+        y: (v.y - turned.y + r.y * along) / divisor,
+        z: (v.z - turned.z + r.z * along) / divisor,
+    }
+}
+
+priv fn datum_to_unit_sphere(e: Ellipsoid, v: GeocentricCoord) -> GeocentricCoord {
+    let semi_minor_m = e.a_m * (1.0 - 1.0 / e.inv_f)
+    GeocentricCoord { x: v.x / e.a_m, y: v.y / e.a_m, z: v.z / semi_minor_m }
+}
+
+priv fn datum_cross(a: GeocentricCoord, b: GeocentricCoord) -> GeocentricCoord {
+    GeocentricCoord {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+priv fn datum_dot(a: GeocentricCoord, b: GeocentricCoord) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn datum_longitude_deg(position: GeocentricCoord) -> f64 {
+    if position.x == 0.0 && position.y == 0.0 {
+        0.0
+    } else {
+        position.y.atan2(position.x) * RAD_TO_DEG
+    }
+}
+
+priv fn datum_is_finite(position: GeocentricCoord) -> bool {
+    position.x.is_finite() && position.y.is_finite() && position.z.is_finite()
+}
+
+priv fn datum_in_range(result: GeocentricCoord) -> GeocentricCoord fails { DatumError } {
+    if !datum_is_finite(result) {
+        fail DatumError.OutOfRange
+    }
+    result
+}
+
+priv fn datum_validate_geo(coord: GeoCoord) -> () fails { DatumError } {
+    if !coord.lat_deg.is_finite() || !coord.lon_deg.is_finite() || !coord.height_m.is_finite() {
+        fail DatumError.NonFiniteInput
+    }
+    if coord.lat_deg.abs() > 90.0 || coord.lon_deg.abs() > 180.0 {
+        fail DatumError.InvalidGeographicCoord
+    }
+}
+
+priv fn datum_batch_len(input_len: u64, output_len: u64) -> u64 fails { DatumError } {
+    if input_len != output_len {
+        fail DatumError.BufferLengthMismatch { input_len, output_len }
+    }
+    input_len
+}

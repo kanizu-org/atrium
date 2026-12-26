@@ -1,0 +1,136 @@
+namespace fibrin
+
+/// A point or a direction in space, right-handed with z up. Points are in metres.
+@derive(Copy, Eq, Show)
+pub struct Point3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// A surface made of triangles, each counter-clockwise seen from outside.
+pub struct Mesh {
+    /// The corners, in metres.
+    pub positions: Vec<Point3>
+    /// For each corner, the direction straight out of the surface, with a length of 1.
+    pub normals: Vec<Point3>
+    /// Places in `positions`.
+    pub triangles: Vec<Triangle>
+}
+
+/// How `extrude` turns a flat polygon into a solid. All lengths are in metres.
+@derive(Copy, Eq, Show)
+pub struct Extrusion {
+    /// Height of the underside.
+    pub bottom_m: f64
+    /// Height of the upper side.
+    pub top_m: f64
+    /// Length of one step of the polygon's grid, for example 0.001 for millimetres.
+    pub step_m: f64
+}
+
+/// Why `extrude` made no solid. When several apply, the first one here is the answer.
+@derive(Copy, Eq, Show)
+pub enum ExtrudeError {
+    /// A height isn't finite, or the top isn't above the bottom.
+    BadHeights
+    /// The step isn't above zero, or it is so large that corners aren't finite.
+    BadStep
+    /// `triangulate` can't cut the polygon.
+    BadPolygon(MeshError)
+}
+
+/// Raises a polygon with holes from `bottom_m` to `top_m` and gives the closed solid.
+///
+/// `points` and `ring_ends` are as in `triangulate`: whole grid steps, the outline first, and each
+/// ring in either direction. In the solid, x and y are those of the grid times `step_m`, and z is
+/// the height. A grid in millimetres ends 500 km from zero, so for map coordinates beyond that,
+/// take an offset off before and add it to `positions` afterwards.
+///
+/// With `n` corners in the polygon, the solid has the `n` corners of the underside, then the `n`
+/// of the upper side, then four for the wall on each side of each ring: the wall's two lower
+/// corners, then its upper ones. So faces that meet at an angle share no corners and are shaded
+/// flat. Every edge belongs to exactly two triangles once corners in one place count as one.
+pub fn extrude(
+    points: [GridPoint],
+    ring_ends: [u64],
+    extrusion: Extrusion,
+) -> Mesh fails { ExtrudeError } {
+    let Extrusion { bottom_m, top_m, step_m } = extrusion
+    if !bottom_m.is_finite() || !top_m.is_finite() || top_m <= bottom_m {
+        fail ExtrudeError.BadHeights
+    }
+    if !(step_m > 0.0) || !(step_m * MAX_GRID.to_f64()).is_finite() { fail ExtrudeError.BadStep }
+    let lid = try { triangulate(points, ring_ends)? } catch { e => fail ExtrudeError.BadPolygon(e) }
+
+    let n = points.len()
+    let mesh = Mesh {
+        positions: Vec.with_capacity<Point3>(6 * n),
+        normals: Vec.with_capacity<Point3>(6 * n),
+        triangles: Vec.with_capacity<Triangle>(2 * lid.len() + 2 * n),
+    }
+    for (z, up) in [(bottom_m, -1.0f64), (top_m, 1.0f64)] {
+        for p in points {
+            mesh.positions.push(p.raised(z, step_m))
+            mesh.normals.push(Point3 { x: 0.0, y: 0.0, z: up })
+        }
+    }
+    for t in lid { mesh.triangles.push(Triangle { a: t.a, b: t.c, c: t.b }) }
+    for t in lid { mesh.triangles.push(Triangle { a: t.a + n, b: t.b + n, c: t.c + n }) }
+
+    let next = corners_after(ring_ends)
+    let forward = sides_with_inside_on_left(lid, next)
+    for i in 0..n {
+        // Seen from outside, the wall goes from left to right.
+        let (left, right) = if forward[i] { (i, next[i]) } else { (next[i], i) }
+        mesh.add_wall(points[left], points[right], extrusion)
+    }
+    mesh
+}
+
+priv fn GridPoint.raised(p: GridPoint, z: f64, step_m: f64) -> Point3 {
+    Point3 { x: p.x.to_f64() * step_m, y: p.y.to_f64() * step_m, z }
+}
+
+/// For each corner, the one that follows it in its ring.
+priv fn corners_after(ring_ends: [u64]) -> Vec<u64> {
+    let next: Vec<u64> = []
+    let start: u64 = 0
+    for end in ring_ends {
+        for i in start + 1..end { next.push(i) }
+        next.push(start)
+        start = end
+    }
+    next
+}
+
+/// For each corner, whether the polygon lies on the left of the side from there to the next one.
+///
+/// Such a side is an edge of exactly one triangle, and that one goes around the same way.
+priv fn sides_with_inside_on_left(triangles: [Triangle], next: [u64]) -> Vec<bool> {
+    let on_left = Vec.filled<bool>(next.len(), false)
+    for t in triangles {
+        for (from, to) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+            if next[from] == to { on_left[from] = true }
+        }
+    }
+    on_left
+}
+
+priv fn Mesh.add_wall(mut mesh: Mesh, left: GridPoint, right: GridPoint, extrusion: Extrusion) {
+    let Extrusion { bottom_m, top_m, step_m } = extrusion
+    let first = mesh.positions.len()
+    mesh.positions.push(left.raised(bottom_m, step_m))
+    mesh.positions.push(right.raised(bottom_m, step_m))
+    mesh.positions.push(right.raised(top_m, step_m))
+    mesh.positions.push(left.raised(top_m, step_m))
+
+    // A quarter turn to the right of the way from left to right.
+    let x = right.y.to_f64() - left.y.to_f64()
+    let y = left.x.to_f64() - right.x.to_f64()
+    let length = (x * x + y * y).sqrt()
+    for _ in 0..4 { mesh.normals.push(Point3 { x: x / length, y: y / length, z: 0.0 }) }
+
+    mesh.triangles.push(Triangle { a: first, b: first + 1, c: first + 2 })
+    mesh.triangles.push(Triangle { a: first, b: first + 2, c: first + 3 })
+}

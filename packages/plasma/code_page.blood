@@ -12,7 +12,7 @@ pub enum TextEncoding {
 /// An encoding in which a character is one or two bytes.
 ///
 /// Shift-JIS, GBK, Big5 and the Korean code page 949 have this form, and so do the code pages of
-/// one byte. `shift_jis` is the only table in this package.
+/// one byte. This package has the tables `shift_jis`, `windows_1252` and `iso_8859_1`.
 pub struct CodePage {
     pub name: str
     // Characters by their byte minus 80, and by their first byte minus 80 and their second one.

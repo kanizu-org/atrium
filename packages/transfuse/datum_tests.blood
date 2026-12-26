@@ -1,0 +1,488 @@
+namespace transfuse
+
+priv fn datum_ground_m(a: GeoCoord, b: GeoCoord) -> f64 {
+    let dlat_m = (a.lat_deg - b.lat_deg) * 111700.0
+    let dlon_m = wrap_delta_lon_deg(a.lon_deg - b.lon_deg) * 111700.0 * (b.lat_deg * DEG_TO_RAD).cos()
+    dlat_m.hypot(dlon_m)
+}
+
+priv fn datum_apart_m(a: GeocentricCoord, b: GeocentricCoord) -> f64 {
+    (a.x - b.x).hypot(a.y - b.y).hypot(a.z - b.z)
+}
+
+priv fn geo_3d(lat_deg: f64, lon_deg: f64, height_m: f64) -> GeoCoord {
+    GeoCoord { lat_deg, lon_deg, height_m }
+}
+
+priv fn datum_no_shift() -> SevenParams {
+    SevenParams {
+        x_m: 0.0,
+        y_m: 0.0,
+        z_m: 0.0,
+        rotation_x_arcsec: 0.0,
+        rotation_y_arcsec: 0.0,
+        rotation_z_arcsec: 0.0,
+        scale_ppm: 0.0,
+    }
+}
+
+/// Checks a place against its reference on the target datum to 0.1 mm, and the way back to 0.001 mm.
+priv fn check_datum_ref(dt: DatumTransformation, from: GeoCoord, to: GeoCoord) fails { DatumError } {
+    let got = dt.forward(from)?
+    assert datum_ground_m(got, to) < 0.0001
+    assert (got.height_m - to.height_m).abs() < 0.0001
+
+    let back = dt.inverse(got)?
+    assert datum_ground_m(back, from) < 1.0e-6
+    assert (back.height_m - from.height_m).abs() < 1.0e-6
+    let back_from_ref = dt.inverse(to)?
+    assert datum_ground_m(back_from_ref, from) < 0.0001
+    assert (back_from_ref.height_m - from.height_m).abs() < 0.0001
+}
+
+test "datum presets match proj 9.8.1" {
+    let osgb36 = DatumPreset.epsg_1314().transformation
+    check_datum_ref(osgb36, geo_3d(51.5, -0.12, 50.0), geo_3d(51.5005112966, -0.1216068716, 96.1056))?
+    check_datum_ref(osgb36, geo_3d(57.15, -2.1, 0.0), geo_3d(57.1498146458, -2.1016224004, 51.0249))?
+
+    let gda94 = DatumPreset.epsg_8048().transformation
+    check_datum_ref(gda94, geo_3d(-33.85, 151.2, 30.0), geo_3d(-33.8499873159, 151.2000054337, 29.9050))?
+    check_datum_ref(gda94, geo_3d(-31.95, 115.86, 0.0), geo_3d(-31.9499866068, 115.8600107054, -0.0781))?
+
+    let tokyo = DatumPreset.epsg_15483().transformation
+    check_datum_ref(tokyo, geo_3d(35.68, 139.77, 0.0), geo_3d(35.6832390968, 139.7667658317, 36.6124))?
+    check_datum_ref(tokyo, geo_3d(43.06, 141.35, 0.0), geo_3d(43.0624223433, 141.3462585801, 70.7942))?
+
+    let nad27 = DatumPreset.epsg_1173().transformation
+    check_datum_ref(nad27, geo_3d(40.7, -74.0, 0.0), geo_3d(40.7000003962, -73.9995691668, -35.0773))?
+    check_datum_ref(nad27, geo_3d(34.05, -118.25, 0.0), geo_3d(34.0500194134, -118.2508965449, -20.1094))?
+}
+
+test "datum presets carry epsg's accuracy, area and ellipsoids" {
+    let gb = DatumPreset.epsg_1314()
+    assert gb.epsg == 1314u32
+    assert gb.transformation.shift().accuracy_m() == .Some(2.0)
+    assert gb.area.west_deg == -8.82 && gb.area.south_deg == 49.79
+    assert gb.area.east_deg == 1.92 && gb.area.north_deg == 60.94
+    assert gb.transformation.source().semi_major_m() == 6377563.396
+    assert gb.transformation.target().inv_flattening() == 298.257223563
+
+    let au = DatumPreset.epsg_8048()
+    assert au.epsg == 8048u32
+    assert au.transformation.shift().accuracy_m() == .Some(0.01)
+    assert au.area.west_deg == 93.41 && au.area.south_deg == -60.55
+    assert au.area.east_deg == 173.34 && au.area.north_deg == -8.47
+    assert au.transformation.source().inv_flattening() == 298.257222101
+    assert au.transformation.target().inv_flattening() == 298.257222101
+
+    let jp = DatumPreset.epsg_15483()
+    assert jp.epsg == 15483u32
+    assert jp.transformation.shift().accuracy_m() == .Some(9.0)
+    assert jp.area.west_deg == 122.83 && jp.area.south_deg == 20.37
+    assert jp.area.east_deg == 154.05 && jp.area.north_deg == 45.54
+    assert jp.transformation.source().semi_major_m() == 6377397.155
+    assert jp.transformation.target().inv_flattening() == 298.257222101
+
+    let us = DatumPreset.epsg_1173()
+    assert us.epsg == 1173u32
+    assert us.transformation.shift().accuracy_m() == .Some(10.0)
+    assert us.area.west_deg == -124.79 && us.area.south_deg == 24.41
+    assert us.area.east_deg == -66.91 && us.area.north_deg == 49.38
+    let clarke_1866 = us.transformation.source()
+    let semi_minor_m = clarke_1866.semi_major_m() * (1.0 - 1.0 / clarke_1866.inv_flattening())
+    assert clarke_1866.semi_major_m() == 6378206.4
+    assert (semi_minor_m - 6356583.8).abs() < 1.0e-8
+    assert us.transformation.target().inv_flattening() == 298.257223563
+}
+
+test "datum shift with the same seven numbers differs the other way" {
+    // DHDN to WGS 84 (EPSG:1777) is a position vector transformation.
+    let dhdn = SevenParams {
+        x_m: 598.1,
+        y_m: 73.7,
+        z_m: 418.2,
+        rotation_x_arcsec: 0.202,
+        rotation_y_arcsec: 0.045,
+        rotation_z_arcsec: -2.455,
+        scale_ppm: 6.7,
+        accuracy_m: .Some(3.0),
+    }
+    let bessel = Ellipsoid.bessel_1841()
+    let wgs84 = Ellipsoid.wgs84()
+    let right = DatumTransformation.new(bessel, wgs84, DatumShift.from_position_vector(dhdn)?)
+    let wrong = DatumTransformation.new(bessel, wgs84, DatumShift.from_coordinate_frame(dhdn)?)
+    let berlin = geo_3d(52.52, 13.4, 80.0)
+    check_datum_ref(right, berlin, geo_3d(52.5185929890, 13.3982579685, 120.9093))?
+    check_datum_ref(wrong, berlin, geo_3d(52.5185913168, 13.3997705520, 120.9076))?
+    let apart_m = datum_ground_m(right.forward(berlin)?, wrong.forward(berlin)?)
+    assert apart_m > 100.0 && apart_m < 105.0
+
+    // NZGD49 to WGS 84 (EPSG:1564) is a coordinate frame rotation.
+    let nzgd49 = SevenParams {
+        x_m: 59.47,
+        y_m: -5.04,
+        z_m: 187.44,
+        rotation_x_arcsec: -0.47,
+        rotation_y_arcsec: 0.1,
+        rotation_z_arcsec: -1.024,
+        scale_ppm: -4.5993,
+    }
+    let intl = Ellipsoid.new(6378388.0, 297.0) ?? wgs84
+    let nz = DatumTransformation.new(intl, wgs84, DatumShift.from_coordinate_frame(nzgd49)?)
+    let nz_wrong = DatumTransformation.new(intl, wgs84, DatumShift.from_position_vector(nzgd49)?)
+    let wellington = geo_3d(-41.3, 174.78, 120.0)
+    check_datum_ref(nz, wellington, geo_3d(-41.2982879669, 174.7801641147, 133.4426))?
+    check_datum_ref(nz_wrong, wellington, geo_3d(-41.2982563692, 174.7798265369, 133.4310))?
+
+    // With the signs of the rotations turned round too, both ways are the same shift.
+    let turned = SevenParams {
+        rotation_x_arcsec: 0.47,
+        rotation_y_arcsec: -0.1,
+        rotation_z_arcsec: 1.024,
+        ..nzgd49
+    }
+    let same = DatumTransformation.new(intl, wgs84, DatumShift.from_position_vector(turned)?)
+    let a = nz.forward(wellington)?
+    let b = same.forward(wellington)?
+    assert a.lat_deg == b.lat_deg && a.lon_deg == b.lon_deg && a.height_m == b.height_m
+}
+
+test "datum shift follows epsg's formula without the products of rotations" {
+    let x_axis = GeocentricCoord { x: 1000000.0, y: 0.0, z: 0.0 }
+    let y_axis = GeocentricCoord { x: 0.0, y: 1000000.0, z: 0.0 }
+    let z_axis = GeocentricCoord { x: 0.0, y: 0.0, z: 1000000.0 }
+    let arcsec_m = 4.84813681109536
+
+    // The matrix of method 9606 has +rz at row Y, column X; +rx at row Z, column Y; and +ry at row X,
+    // column Z. The far side of each turn is left at its length.
+    let pv = DatumShift.from_position_vector(SevenParams { rotation_x_arcsec: 1.0, rotation_y_arcsec: 2.0, rotation_z_arcsec: 3.0, ..datum_no_shift() })?
+    assert datum_apart_m(pv.forward(x_axis)?, GeocentricCoord { x: 1000000.0, y: 3.0 * arcsec_m, z: -2.0 * arcsec_m }) < 1.0e-9
+    assert datum_apart_m(pv.forward(y_axis)?, GeocentricCoord { x: -3.0 * arcsec_m, y: 1000000.0, z: 1.0 * arcsec_m }) < 1.0e-9
+    assert datum_apart_m(pv.forward(z_axis)?, GeocentricCoord { x: 2.0 * arcsec_m, y: -1.0 * arcsec_m, z: 1000000.0 }) < 1.0e-9
+
+    // The scale works on the position before the translation is added.
+    let scaled = DatumShift.from_position_vector(SevenParams { x_m: 100.0, y_m: -200.0, z_m: 300.0, scale_ppm: 5.0, ..datum_no_shift() })?
+    assert datum_apart_m(scaled.forward(x_axis)?, GeocentricCoord { x: 1000105.0, y: -200.0, z: 300.0 }) < 1.0e-9
+
+    let moved = DatumShift.from_translations(x_m: 100.0, y_m: -200.0, z_m: 300.0)?
+    assert datum_apart_m(moved.forward(y_axis)?, GeocentricCoord { x: 100.0, y: 999800.0, z: 300.0 }) == 0.0
+    assert datum_apart_m(moved.inverse(y_axis)?, GeocentricCoord { x: -100.0, y: 1000200.0, z: -300.0 }) == 0.0
+}
+
+test "datum shift comes back for rotations of any size" {
+    let position = GeocentricCoord { x: 3978670.9302, y: -8332.9211, z: 4968401.5877 }
+    let sizes_arcsec: [f64; 3] = [1.0, 100.0, 100000.0]
+    for size in sizes_arcsec {
+        let params = SevenParams {
+            x_m: 446.448,
+            y_m: -125.157,
+            z_m: 542.06,
+            rotation_x_arcsec: size,
+            rotation_y_arcsec: -0.7 * size,
+            rotation_z_arcsec: 1.3 * size,
+            scale_ppm: -300.0,
+        }
+        for shift in ([DatumShift.from_position_vector(params)?, DatumShift.from_coordinate_frame(params)?]) {
+            let there = shift.forward(position)?
+            assert datum_apart_m(there, position) > 10.0
+            assert datum_apart_m(shift.inverse(there)?, position) < 1.0e-8
+            assert datum_apart_m(shift.forward(shift.inverse(position)?)?, position) < 1.0e-8
+        }
+    }
+}
+
+test "datum geocentric coordinates match proj 9.8.1" {
+    let wgs84 = Ellipsoid.wgs84()
+    let greenwich = GeocentricCoord { x: 3978670.9302, y: -8332.9211, z: 4968401.5877 }
+    let sydney = GeocentricCoord { x: -4653094.2323, y: 2558060.2013, z: -3537569.2633 }
+    assert datum_apart_m(wgs84.to_geocentric(geo_3d(51.5, -0.12, 50.0))?, greenwich) < 0.0001
+    assert datum_apart_m(wgs84.to_geocentric(geo_3d(-33.85, 151.2, 8848.0))?, sydney) < 0.0001
+
+    let g = wgs84.to_geographic(greenwich)?
+    assert datum_ground_m(g, geo_3d(51.5, -0.12, 0.0)) < 0.0001 && (g.height_m - 50.0).abs() < 0.0001
+    let s = wgs84.to_geographic(sydney)?
+    assert datum_ground_m(s, geo_3d(-33.85, 151.2, 0.0)) < 0.0001 && (s.height_m - 8848.0).abs() < 0.0001
+}
+
+test "datum geocentric coordinates on the axes" {
+    let e = Ellipsoid.new(6378206.4, 294.9786982138982) ?? Ellipsoid.wgs84()
+    let semi_minor_m = 6356583.8
+
+    let north = e.to_geographic(GeocentricCoord { x: 0.0, y: 0.0, z: semi_minor_m + 25.0 })?
+    assert north.lat_deg == 90.0 && north.lon_deg == 0.0 && (north.height_m - 25.0).abs() < 1.0e-8
+    let south = e.to_geographic(GeocentricCoord { x: -0.0, y: -0.0, z: 25.0 - semi_minor_m })?
+    assert south.lat_deg == -90.0 && south.lon_deg == 0.0 && (south.height_m + 25.0).abs() < 1.0e-8
+
+    let east = e.to_geographic(GeocentricCoord { x: 0.0, y: 6378206.4 + 7.0, z: 0.0 })?
+    assert east.lat_deg == 0.0 && east.lon_deg == 90.0 && (east.height_m - 7.0).abs() < 1.0e-8
+    let opposite = e.to_geographic(GeocentricCoord { x: -6378206.4, y: 0.0, z: 0.0 })?
+    assert opposite.lat_deg == 0.0 && opposite.lon_deg == 180.0 && opposite.height_m == 0.0
+
+    let pole = e.to_geocentric(geo_3d(-90.0, 77.0, 25.0))?
+    assert datum_apart_m(pole, GeocentricCoord { x: 0.0, y: 0.0, z: -(semi_minor_m + 25.0) }) < 1.0e-8
+}
+
+test "datum geocentric coordinates come back at any height" {
+    let ellipsoids: [Ellipsoid; 3] = [
+        Ellipsoid.wgs84(),
+        Ellipsoid.airy_1830(),
+        // Saturn, far flatter than the earth.
+        Ellipsoid.new(60268000.0, 9.7962) ?? Ellipsoid.wgs84(),
+    ]
+    let lats_deg: [f64; 9] = [90.0, 89.9999999999, 80.0, 45.0, 1.0e-9, 0.0, -30.0, -89.99999, -90.0]
+    let heights_m: [f64; 8] = [-6300000.0, -5000000.0, -11000.0, 0.0, 8848.0, 400000.0, 10000000.0, 1.0e9]
+    for e in ellipsoids {
+        for lat_deg in lats_deg {
+            for height_m in heights_m {
+                let from = geo_3d(lat_deg, -100.0, height_m)
+                let position = e.to_geocentric(from)?
+                let back = e.to_geographic(position)?
+                assert datum_ground_m(back, from) < 1.0e-6
+                assert (back.height_m - height_m).abs() < 1.0e-6
+                assert datum_apart_m(e.to_geocentric(back)?, position) < 1.0e-6
+            }
+        }
+    }
+}
+
+test "datum geocentric coordinates near the earth's centre give the nearest point" {
+    let e = Ellipsoid.wgs84()
+    // Around this distance from the axis, one latitude turns into three on the plane of the equator.
+    let edge_m = 6378137.0 * (1.0 / 298.257223563) * (2.0 - 1.0 / 298.257223563)
+    let distances_m: [f64; 7] = [1.0e-6, 1.0, 30000.0, edge_m * (1.0 - 1.0e-12), edge_m, edge_m * (1.0 + 1.0e-12), 50000.0]
+    for x in distances_m {
+        for z in distances_m {
+            for side in ([1.0f64, 0.0, -1.0]) {
+                let position = GeocentricCoord { x, y: 0.0, z: z * side }
+                let g = e.to_geographic(position)?
+                assert datum_apart_m(e.to_geocentric(g)?, position) < 1.0e-8
+                if side < 0.0 {
+                    assert g.lat_deg < 0.0
+                } else {
+                    assert g.lat_deg >= 0.0
+                }
+                // No point of the ellipsoid is nearer.
+                for k in 0u64..=90u64 {
+                    let ground = e.to_geocentric(geo_2d(2.0 * k.to_f64() - 90.0, 0.0))?
+                    assert -g.height_m <= datum_apart_m(ground, position) + 1.0e-8
+                }
+            }
+        }
+    }
+    let centre = GeocentricCoord { x: 0.0, y: -0.0, z: 0.0 }
+    assert (try e.to_geographic(centre)).err() == .Some(DatumError.AtCentre)
+}
+
+test "datum transformation for latitude and longitude only" {
+    let presets: [DatumPreset; 4] = [
+        DatumPreset.epsg_1314(),
+        DatumPreset.epsg_8048(),
+        DatumPreset.epsg_15483(),
+        DatumPreset.epsg_1173(),
+    ]
+    for preset in presets {
+        let dt = preset.transformation
+        let area = preset.area
+        for k in 0u64..=20u64 {
+            let part = k.to_f64() / 20.0
+            let from = geo_3d(
+                area.south_deg + part * (area.north_deg - area.south_deg),
+                area.east_deg + part * (area.west_deg - area.east_deg),
+                1234.5,
+            )
+            let there = dt.forward_2d(from)?
+            let on_ellipsoid = dt.forward(geo_2d(from.lat_deg, from.lon_deg))?
+            assert there.lat_deg == on_ellipsoid.lat_deg && there.lon_deg == on_ellipsoid.lon_deg
+            assert there.height_m == 1234.5
+
+            let back = dt.inverse_2d(there)?
+            assert datum_ground_m(back, from) < 1.0e-6
+            assert back.height_m == 1234.5
+        }
+    }
+
+    // The place lies on the first ellipsoid both ways, so the way back isn't the one with height 0.
+    let tokyo = DatumPreset.epsg_15483().transformation
+    let sapporo = geo_2d(43.06, 141.35)
+    let there = tokyo.forward_2d(sapporo)?
+    assert datum_ground_m(tokyo.inverse(there)?, sapporo) > 0.001
+
+    // The other side of the equator and of the 180th meridian.
+    for from in ([geo_2d(-90.0, 0.0), geo_2d(90.0, 0.0), geo_2d(0.0, 180.0), geo_2d(-17.0, -179.9999)]) {
+        assert datum_ground_m(tokyo.inverse_2d(tokyo.forward_2d(from)?)?, from) < 1.0e-6
+    }
+}
+
+test "datum shift errors" {
+    let nan = std.f64.NAN
+    let inf = std.f64.INFINITY
+    let zero = datum_no_shift()
+    let non_finite: [SevenParams; 8] = [
+        SevenParams { x_m: nan, ..zero },
+        SevenParams { y_m: inf, ..zero },
+        SevenParams { z_m: -inf, ..zero },
+        SevenParams { rotation_x_arcsec: nan, ..zero },
+        SevenParams { rotation_y_arcsec: inf, ..zero },
+        SevenParams { rotation_z_arcsec: nan, ..zero },
+        SevenParams { scale_ppm: inf, ..zero },
+        SevenParams { accuracy_m: .Some(nan), ..zero },
+    ]
+    for params in non_finite {
+        assert (try DatumShift.from_position_vector(params)).err() == .Some(DatumError.NonFiniteInput)
+        assert (try DatumShift.from_coordinate_frame(params)).err() == .Some(DatumError.NonFiniteInput)
+    }
+    assert (try DatumShift.from_translations(x_m: nan, y_m: 0.0, z_m: 0.0)).err() == .Some(DatumError.NonFiniteInput)
+    assert (try DatumShift.from_translations(x_m: 0.0, y_m: nan, z_m: 0.0)).err() == .Some(DatumError.NonFiniteInput)
+    assert (try DatumShift.from_translations(x_m: 0.0, y_m: 0.0, z_m: inf)).err() == .Some(DatumError.NonFiniteInput)
+
+    for scale_ppm in ([-1000000.0f64, -1000001.0, -1.0e300]) {
+        let params = SevenParams { scale_ppm, ..zero }
+        assert (try DatumShift.from_position_vector(params)).err() == .Some(DatumError.InvalidScale)
+        assert (try DatumShift.from_coordinate_frame(params)).err() == .Some(DatumError.InvalidScale)
+    }
+    assert (try DatumShift.from_position_vector(SevenParams { scale_ppm: -999999.0, ..zero })).is_ok()
+
+    let negative = try DatumShift.from_translations(x_m: 0.0, y_m: 0.0, z_m: 0.0, accuracy_m: .Some(-0.5))
+    assert negative.err() == .Some(DatumError.InvalidAccuracy)
+    assert DatumShift.from_translations(x_m: 1.0, y_m: 2.0, z_m: 3.0)?.accuracy_m() == .None
+    assert DatumShift.from_translations(x_m: 1.0, y_m: 2.0, z_m: 3.0, accuracy_m: .Some(0.0))?.accuracy_m() == .Some(0.0)
+}
+
+test "datum coordinate errors" {
+    let nan = std.f64.NAN
+    let inf = std.f64.INFINITY
+    let e = Ellipsoid.wgs84()
+    let dt = DatumPreset.epsg_1314().transformation
+    let shift = dt.shift()
+
+    for coord in ([geo_3d(nan, 0.0, 0.0), geo_3d(0.0, inf, 0.0), geo_3d(0.0, 0.0, -inf)]) {
+        assert (try e.to_geocentric(coord)).err() == .Some(DatumError.NonFiniteInput)
+        assert (try dt.forward(coord)).err() == .Some(DatumError.NonFiniteInput)
+        assert (try dt.inverse(coord)).err() == .Some(DatumError.NonFiniteInput)
+        assert (try dt.forward_2d(coord)).err() == .Some(DatumError.NonFiniteInput)
+        assert (try dt.inverse_2d(coord)).err() == .Some(DatumError.NonFiniteInput)
+    }
+    for coord in ([geo_2d(90.0001, 0.0), geo_2d(-90.0001, 0.0), geo_2d(0.0, 180.0001), geo_2d(0.0, -180.0001)]) {
+        assert (try e.to_geocentric(coord)).err() == .Some(DatumError.InvalidGeographicCoord)
+        assert (try dt.forward(coord)).err() == .Some(DatumError.InvalidGeographicCoord)
+        assert (try dt.inverse(coord)).err() == .Some(DatumError.InvalidGeographicCoord)
+        assert (try dt.forward_2d(coord)).err() == .Some(DatumError.InvalidGeographicCoord)
+        assert (try dt.inverse_2d(coord)).err() == .Some(DatumError.InvalidGeographicCoord)
+    }
+    for position in ([
+        GeocentricCoord { x: nan, y: 0.0, z: 1.0 },
+        GeocentricCoord { x: 0.0, y: inf, z: 1.0 },
+        GeocentricCoord { x: 1.0, y: 0.0, z: -inf },
+    ]) {
+        assert (try e.to_geographic(position)).err() == .Some(DatumError.NonFiniteInput)
+        assert (try shift.forward(position)).err() == .Some(DatumError.NonFiniteInput)
+        assert (try shift.inverse(position)).err() == .Some(DatumError.NonFiniteInput)
+    }
+
+    // Results too large for a number.
+    let huge = 1.7e308
+    let doubling = DatumShift.from_position_vector(SevenParams { x_m: -huge, scale_ppm: 1000000.0, ..datum_no_shift() })?
+    let far = GeocentricCoord { x: huge, y: huge, z: 0.0 }
+    assert (try doubling.forward(far)).err() == .Some(DatumError.OutOfRange)
+    assert (try doubling.inverse(far)).err() == .Some(DatumError.OutOfRange)
+    assert (try e.to_geographic(far)).err() == .Some(DatumError.OutOfRange)
+    assert (try e.to_geographic(GeocentricCoord { x: 1.0e308, y: 0.0, z: 1.5e308 })).err() == .Some(DatumError.OutOfRange)
+    let tiny = Ellipsoid.new(0.001, 298.0) ?? e
+    assert (try tiny.to_geographic(GeocentricCoord { x: 1.0e307, y: 0.0, z: 1.0e307 })).err() == .Some(DatumError.OutOfRange)
+    let large = Ellipsoid.new(1.0e308, 298.0) ?? e
+    assert (try large.to_geocentric(geo_3d(0.0, 0.0, 1.5e308))).err() == .Some(DatumError.OutOfRange)
+
+    // A place whose shift ends at the centre.
+    let to_centre = DatumTransformation.new(e, e, DatumShift.from_translations(x_m: -6378137.0, y_m: 0.0, z_m: 0.0)?)
+    assert (try to_centre.forward(geo_2d(0.0, 0.0))).err() == .Some(DatumError.AtCentre)
+    assert (try to_centre.forward_2d(geo_2d(0.0, 0.0))).err() == .Some(DatumError.AtCentre)
+
+    // Two ellipsoids so far apart that the vertical of a place on one misses the other.
+    let far_off = DatumTransformation.new(e, e, DatumShift.from_translations(x_m: 0.0, y_m: 0.0, z_m: 20000000.0)?)
+    assert (try far_off.inverse_2d(geo_2d(0.0, 0.0))).err() == .Some(DatumError.OutOfRange)
+}
+
+test "datum batches are bitwise like single calls and don't allocate" {
+    let dt = DatumPreset.epsg_1173().transformation
+    let places: Vec<GeoCoord> = [geo_3d(40.7, -74.0, 10.0), geo_3d(34.05, -118.25, 90.0), geo_3d(47.6, -122.3, -3.5)]
+    let n = places.len()
+    let there: Vec<GeoCoord> = Vec.filled<GeoCoord>(n, geo_2d(0.0, 0.0))
+    let back: Vec<GeoCoord> = Vec.filled<GeoCoord>(n, geo_2d(0.0, 0.0))
+    let there_2d: Vec<GeoCoord> = Vec.filled<GeoCoord>(n, geo_2d(0.0, 0.0))
+    let back_2d: Vec<GeoCoord> = Vec.filled<GeoCoord>(n, geo_2d(0.0, 0.0))
+
+    let allocs_before = std.perf.heap_allocs()
+    dt.forward_batch(places.view_of(), mut there.slice_mut(0u64, n))?
+    dt.inverse_batch(there.view_of(), mut back.slice_mut(0u64, n))?
+    dt.forward_2d_batch(places.view_of(), mut there_2d.slice_mut(0u64, n))?
+    dt.inverse_2d_batch(there_2d.view_of(), mut back_2d.slice_mut(0u64, n))?
+    assert std.perf.heap_allocs() == allocs_before
+
+    for i in 0u64..n {
+        assert datum_same_bits(there[i], dt.forward(places[i])?)
+        assert datum_same_bits(back[i], dt.inverse(there[i])?)
+        assert datum_same_bits(there_2d[i], dt.forward_2d(places[i])?)
+        assert datum_same_bits(back_2d[i], dt.inverse_2d(there_2d[i])?)
+    }
+
+    let mismatch = DatumError.BufferLengthMismatch { input_len: 3u64, output_len: 2u64 }
+    assert (try dt.forward_batch(places.view_of(), mut there.slice_mut(0u64, 2u64))).err() == .Some(mismatch)
+    assert (try dt.inverse_batch(places.view_of(), mut there.slice_mut(0u64, 2u64))).err() == .Some(mismatch)
+    assert (try dt.forward_2d_batch(places.view_of(), mut there.slice_mut(0u64, 2u64))).err() == .Some(mismatch)
+    assert (try dt.inverse_2d_batch(places.view_of(), mut there.slice_mut(0u64, 2u64))).err() == .Some(mismatch)
+
+    // A place that fails ends the batch, and the rest of the output stays.
+    let bad: Vec<GeoCoord> = [geo_2d(40.7, -74.0), geo_2d(91.0, 0.0), geo_2d(34.05, -118.25)]
+    let partial: Vec<GeoCoord> = Vec.filled<GeoCoord>(3u64, geo_3d(1.0, 2.0, 3.0))
+    assert (try dt.forward_batch(bad.view_of(), mut partial.slice_mut(0u64, 3u64))).err()
+        == .Some(DatumError.InvalidGeographicCoord)
+    assert datum_same_bits(partial[0], dt.forward(bad[0])?)
+    assert datum_same_bits(partial[1], geo_3d(1.0, 2.0, 3.0))
+    assert datum_same_bits(partial[2], geo_3d(1.0, 2.0, 3.0))
+}
+
+priv fn datum_same_bits(a: GeoCoord, b: GeoCoord) -> bool {
+    std.f64.to_bits(a.lat_deg) == std.f64.to_bits(b.lat_deg)
+        && std.f64.to_bits(a.lon_deg) == std.f64.to_bits(b.lon_deg)
+        && std.f64.to_bits(a.height_m) == std.f64.to_bits(b.height_m)
+}
+
+test "datum property places anywhere come back" (seed: u64) {
+    let rng = std.rand.seeded(seed ^ 0xA44_2026_1226u64)
+    let ellipsoids: [Ellipsoid; 4] = [
+        Ellipsoid.grs80(),
+        Ellipsoid.wgs84(),
+        Ellipsoid.airy_1830(),
+        Ellipsoid.bessel_1841(),
+    ]
+    for source in ellipsoids {
+        for target in ellipsoids {
+            for _ in 0u64..25u64 {
+                let params = SevenParams {
+                    x_m: (rng.unit() * 2.0 - 1.0) * 1000.0,
+                    y_m: (rng.unit() * 2.0 - 1.0) * 1000.0,
+                    z_m: (rng.unit() * 2.0 - 1.0) * 1000.0,
+                    rotation_x_arcsec: (rng.unit() * 2.0 - 1.0) * 20.0,
+                    rotation_y_arcsec: (rng.unit() * 2.0 - 1.0) * 20.0,
+                    rotation_z_arcsec: (rng.unit() * 2.0 - 1.0) * 20.0,
+                    scale_ppm: (rng.unit() * 2.0 - 1.0) * 50.0,
+                }
+                let shift = if rng.unit() < 0.5 {
+                    DatumShift.from_position_vector(params)?
+                } else {
+                    DatumShift.from_coordinate_frame(params)?
+                }
+                let dt = DatumTransformation.new(source, target, shift)
+                let from = geo_3d(
+                    (rng.unit() * 2.0 - 1.0) * 90.0,
+                    (rng.unit() * 2.0 - 1.0) * 180.0,
+                    (rng.unit() * 2.0 - 1.0) * 10000.0,
+                )
+                let back = dt.inverse(dt.forward(from)?)?
+                assert datum_ground_m(back, from) < 1.0e-6
+                assert (back.height_m - from.height_m).abs() < 1.0e-6
+                assert datum_ground_m(dt.inverse_2d(dt.forward_2d(from)?)?, from) < 1.0e-6
+            }
+        }
+    }
+}

@@ -702,7 +702,6 @@ priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { C
     }
 }
 
-/// What didn't come out of the property sets.
 /// Reads the text of `--crs` and makes its grid.
 priv fn cli_read_crs(bytes: [u8], path: str) -> CliCrs fails { CliError } {
     // Only names have letters beyond ASCII. Old files have them in the encoding of their country, which
@@ -766,6 +765,7 @@ priv fn cli_crs_notes(crs: plasma.ProjectedCrs, uses_file: bool, map_pos: plasma
     notes
 }
 
+/// What didn't come out of the property sets.
 priv fn cli_property_notes(report: atrium.PropertyReport) -> Vec<str> {
     let notes: Vec<str> = []
     for name in report.unknown_sets {

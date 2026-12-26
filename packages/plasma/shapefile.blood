@@ -1,0 +1,569 @@
+namespace plasma
+
+// Reader for Shapefiles: shapes from the `.shp`, and with them the attributes from the `.dbf`.
+//
+// After Esri's "ESRI Shapefile Technical Description" of July 1998. The file code, the lengths and
+// the record numbers are big-endian, and everything else is little-endian.
+
+/// A shape with its attributes.
+pub struct ShapefileFeature {
+    /// `.None` for a null shape.
+    pub geometry: Option<WkbGeometry>
+    /// A value for each of the fields.
+    pub values: Vec<DbfValue>
+}
+
+/// The contents of a Shapefile.
+pub struct Shapefile {
+    /// The fields of the `.dbf`, or none if there was no `.dbf`.
+    pub fields: Vec<DbfField>
+    pub features: Vec<ShapefileFeature>
+}
+
+/// What is wrong with the shapes.
+@derive(Copy, Eq, Show)
+pub enum ShapefileErrorKind {
+    /// The file doesn't start as a `.shp`.
+    NotShp
+    /// The file ends before its header, before the length that the header gives, or inside a record.
+    UnexpectedEnd
+    /// The record is too short for the parts, points, Z values or M values that it should have.
+    RecordTooShort
+    /// The first points of the parts don't rise from 0 to at most the number of points.
+    InvalidParts
+    /// An x or a y is infinite or not a number.
+    InvalidCoordinate
+    /// The record has a shape type other than null, point, multipoint, polyline and polygon, such as
+    /// 31 for a multipatch.
+    UnsupportedShape { code: u32 }
+    /// The `.dbf` belongs to another file or is damaged: it has another number of rows, with the
+    /// deleted ones, than there are shapes.
+    RowCountDiffers { shapes: u64, rows: u64 }
+}
+
+/// Why a `.shp` can't be read, and where.
+@derive(Copy, Eq, Show)
+pub struct ShapefileError {
+    pub kind: ShapefileErrorKind
+    /// The record's place in the file, from 1. `.None` if it isn't about one record.
+    pub record: Option<u64>
+}
+
+const SHP_HEADER: u64 = 100u64
+const SHP_FILE_CODE: u32 = 9994u32
+// Esri's limit: an M value below it means that there is none.
+const SHP_LEAST_M: f64 = -1.0e38
+
+/// Reads a `.shp` and what belongs to it into features, in file order.
+///
+/// See `read_shp` for the shapes and `read_dbf` for the attributes and their encoding. A row of the
+/// `.dbf` that is marked as deleted is left out together with its shape. Without a `.dbf`, features
+/// have no values.
+pub fn read_shapefile(
+    shp: [u8],
+    dbf: Option<Vec<u8>>,
+    cpg: Option<str>,
+    encoding: Option<TextEncoding>,
+) -> Shapefile fails { ShapefileError, DbfError } {
+    let shapes = read_shp(shp)?
+    let features = Vec.with_capacity<ShapefileFeature>(shapes.len())
+    let .Some(table_bytes) = dbf else {
+        for geometry in move shapes {
+            features.push(ShapefileFeature { geometry, values: [] })
+        }
+        return Shapefile { fields: [], features }
+    }
+    let table = read_dbf(table_bytes, cpg, encoding)?
+    if table.row_count != shapes.len() {
+        fail ShapefileError {
+            kind: .RowCountDiffers { shapes: shapes.len(), rows: table.row_count },
+            record: .None,
+        }
+    }
+    let DbfTable { fields, rows, .. } = move table
+    for row in move rows {
+        let DbfRow { number, values } = move row
+        features.push(ShapefileFeature { geometry: std.mem.take(mut shapes[number - 1u64]), values })
+    }
+    Shapefile { fields, features }
+}
+
+/// Reads the shapes of a `.shp`, one for each record. A null shape is `.None`.
+///
+/// Coordinates are as in the file: x is east or longitude and y is north or latitude, in the unit
+/// and the datum that the `.prj` beside the file describes. Z and M values have no unit there. No
+/// geometry has an SRID.
+///
+/// - **Dimensions.** A geometry has M values if its record has at least one. In such a record, a
+///   missing M value is NaN.
+/// - **Lines.** One part is a `LineString`, and several are a `MultiLineString`.
+/// - **Polygons.** One outer ring is a `Polygon`, and several are a `MultiPolygon`, in file order.
+///   Rings keep their direction and their points, so one that isn't closed in the file isn't here.
+/// - A part without points is left out.
+///
+/// Seen with y up, outer rings run clockwise and holes counter-clockwise, and each hole goes to the
+/// smallest outer ring around it. Some programs write rings the wrong way round. So if all rings of a
+/// record have the same direction, or if one that should be a hole has no outer ring around it,
+/// direction isn't used for that record. A ring is then a hole if an odd number of other rings lie
+/// around the whole of it, and it goes to the smallest of them. Either way, a ring that is no hole of
+/// another one is an outer ring, so none is lost.
+///
+/// The record numbers in the file and the bounding boxes aren't looked at. The input isn't trusted:
+/// lengths and counts are checked against the bytes, and no input traps. Memory grows with the size
+/// of the input. For most polygons time does too, but it can grow with the square of the size if a
+/// record has very many long rings side by side.
+pub fn read_shp(bytes: [u8]) -> Vec<Option<WkbGeometry>> fails { ShapefileError } {
+    if bytes.len() >= 4u64 && std.bytes.load_u32_be(bytes, 0u64) != SHP_FILE_CODE {
+        fail ShapefileError { kind: .NotShp, record: .None }
+    }
+    // Lengths count words of two bytes. Some programs leave the length of the file too small, so more
+    // records can follow.
+    if bytes.len() < SHP_HEADER || std.bytes.load_u32_be(bytes, 24u64).to_u64() * 2u64 > bytes.len() {
+        fail ShapefileError { kind: .UnexpectedEnd, record: .None }
+    }
+    let shapes: Vec<Option<WkbGeometry>> = []
+    let at = SHP_HEADER
+    while at < bytes.len() {
+        let record: Option<u64> = .Some(shapes.len() + 1u64)
+        if bytes.len() - at < 8u64 {
+            fail ShapefileError { kind: .UnexpectedEnd, record }
+        }
+        let size = std.bytes.load_u32_be(bytes, at + 4u64).to_u64() * 2u64
+        at += 8u64
+        if size > bytes.len() - at {
+            fail ShapefileError { kind: .UnexpectedEnd, record }
+        }
+        let shape = try {
+            shp_shape(bytes[at..at + size])?
+        } catch {
+            kind => fail ShapefileError { kind, record },
+        }
+        shapes.push(move shape)
+        at += size
+    }
+    shapes
+}
+
+// --- Records ---
+
+// The contents of a record. More bytes than its shape needs do no harm.
+priv fn shp_shape(record: [u8]) -> Option<WkbGeometry> fails { ShapefileErrorKind } {
+    shp_need(record, 4u64)?
+    let code = std.bytes.load_u32_le(record, 0u64)
+    if code == 0u32 {
+        return .None
+    }
+    let has_z = code > 10u32 && code < 20u32
+    // M values are part of every shape type with Z, but can be missing.
+    let has_m = code > 10u32
+    let (dims, shape) = match code {
+        1u32 | 11u32 | 21u32 => {
+            let (dims, points) = shp_points(record, 4u64, 1u64, has_z, has_m, 0u64)?
+            (dims, WkbShape.Point(.Some(points[0u64])))
+        }
+        8u32 | 18u32 | 28u32 => {
+            shp_need(record, 40u64)?
+            let count = std.bytes.load_u32_le(record, 36u64).to_u64()
+            let (dims, points) = shp_points(record, 40u64, count, has_z, has_m, 16u64)?
+            (dims, WkbShape.MultiPoint([Option.Some(p) for p in points]))
+        }
+        3u32 | 13u32 | 23u32 | 5u32 | 15u32 | 25u32 => {
+            let (dims, parts) = shp_parts(record, has_z, has_m)?
+            if code % 10u32 == 5u32 {
+                (dims, shp_polygons(move parts))
+            } else if parts.len() == 0u64 {
+                (dims, WkbShape.LineString([]))
+            } else if parts.len() == 1u64 {
+                (dims, WkbShape.LineString(std.mem.take(mut parts[0u64])))
+            } else {
+                (dims, WkbShape.MultiLineString(move parts))
+            }
+        }
+        _ => fail .UnsupportedShape { code },
+    }
+    .Some(WkbGeometry { dims, srid: .None, shape })
+}
+
+priv fn shp_need(record: [u8], size: u64) -> () fails { ShapefileErrorKind } {
+    if record.len() < size {
+        fail .RecordTooShort
+    }
+}
+
+// The points of a polyline or polygon, for each part that has any.
+priv fn shp_parts(
+    record: [u8],
+    has_z: bool,
+    has_m: bool,
+) -> (Dimensions, Vec<Vec<Coord>>) fails { ShapefileErrorKind } {
+    shp_need(record, 44u64)?
+    let part_count = std.bytes.load_u32_le(record, 36u64).to_u64()
+    let point_count = std.bytes.load_u32_le(record, 40u64).to_u64()
+    let points_at = 44u64 + part_count * 4u64
+    let (dims, points) = shp_points(record, points_at, point_count, has_z, has_m, 16u64)?
+    let parts: Vec<Vec<Coord>> = []
+    let from = 0u64
+    for i in 0u64..part_count {
+        let start = std.bytes.load_u32_le(record, 44u64 + i * 4u64).to_u64()
+        if start < from || start > point_count || (i == 0u64 && start != 0u64) {
+            fail .InvalidParts
+        }
+        if start > from {
+            parts.push(points[from..start].to_vec())
+        }
+        from = start
+    }
+    if part_count == 0u64 && point_count > 0u64 {
+        fail .InvalidParts
+    }
+    if parts.is_empty() {
+        // The only part with points, so nothing needs a copy.
+        return (dims, if point_count > 0u64 { [move points] } else { [] })
+    }
+    if point_count > from {
+        parts.push(points[from..point_count].to_vec())
+    }
+    (dims, parts)
+}
+
+// Reads `count` points at `at`. After all x and y come the Z values and then the M values, each list
+// with its range of `range_size` bytes before it.
+priv fn shp_points(
+    record: [u8],
+    at: u64,
+    count: u64,
+    has_z: bool,
+    has_m: bool,
+    range_size: u64,
+) -> (Dimensions, Vec<Coord>) fails { ShapefileErrorKind } {
+    let z_at = at + count * 16u64 + range_size
+    let list_size = range_size + count * 8u64
+    let m_at = if has_z { z_at + list_size } else { z_at }
+    let end = m_at - range_size
+    shp_need(record, end)?
+    let any_m = false
+    if has_m && record.len() > end {
+        shp_need(record, end + list_size)?
+        for i in 0u64..count {
+            any_m = any_m || shp_f64(record, m_at + i * 8u64) >= SHP_LEAST_M
+        }
+    }
+    let points = Vec.with_capacity<Coord>(count)
+    for i in 0u64..count {
+        let x = shp_f64(record, at + i * 16u64)
+        let y = shp_f64(record, at + i * 16u64 + 8u64)
+        if !x.is_finite() || !y.is_finite() {
+            fail .InvalidCoordinate
+        }
+        let z = if has_z { shp_f64(record, z_at + i * 8u64) } else { 0.0 }
+        let m = if any_m { shp_f64(record, m_at + i * 8u64) } else { 0.0 }
+        points.push(Coord { x, y, z, m: if m >= SHP_LEAST_M { m } else { std.f64.NAN } })
+    }
+    let dims = match (has_z, any_m) {
+        (false, false) => Dimensions.Xy,
+        (true, false) => Dimensions.Xyz,
+        (false, true) => Dimensions.Xym,
+        (true, true) => Dimensions.Xyzm,
+    }
+    (dims, points)
+}
+
+@inline
+priv fn shp_f64(record: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(record, at))
+}
+
+// --- Rings ---
+
+// Sorts the rings of a record into polygons, as `read_shp` says.
+priv fn shp_polygons(move rings: Vec<Vec<Coord>>) -> WkbShape {
+    if rings.len() < 2u64 {
+        return .Polygon(move rings)
+    }
+    let outer_of = shp_outer_rings(rings)
+    let polygons: Vec<Vec<Vec<Coord>>> = []
+    // The polygon of each outer ring.
+    let places = Vec.filled<u64>(rings.len(), 0u64)
+    for i in 0u64..rings.len() {
+        if outer_of[i] is .None {
+            places[i] = polygons.len()
+            polygons.push([std.mem.take(mut rings[i])])
+        }
+    }
+    for i in 0u64..rings.len() {
+        if outer_of[i] is .Some(outer) {
+            polygons[places[outer]].push(std.mem.take(mut rings[i]))
+        }
+    }
+    if polygons.len() == 1u64 {
+        return .Polygon(std.mem.take(mut polygons[0u64]))
+    }
+    .MultiPolygon(move polygons)
+}
+
+// For each ring that is a hole, its outer ring.
+priv fn shp_outer_rings(rings: [Vec<Coord>]) -> Vec<Option<u64>> {
+    let turns = [shp_turn(ring) for ring in rings]
+    let areas = turns.map({ turn => turn.abs() })
+    let middles = [RingSpot { ring: i, at: shp_inner_point(rings[i]), vertex: false } for i in 0u64..rings.len()]
+
+    // By direction. A ring without an area has none, but it still belongs to the outer ring around it.
+    let clockwise = turns.map({ turn => turn < 0.0 })
+    let maybe_holes = [spot for spot in middles if !clockwise[spot.ring]]
+    let around = shp_rings_around(rings, areas, clockwise, move maybe_holes)
+    let holes = 0u64
+    let lone_holes = 0u64
+    for i in 0u64..rings.len() {
+        if turns[i] > 0.0 {
+            holes += 1u64
+            if around[i].nearest is .None {
+                lone_holes += 1u64
+            }
+        }
+    }
+    if holes > 0u64 && lone_holes == 0u64 {
+        return around.map({ nest => nest.nearest })
+    }
+
+    // By place. The middle of a ring shows quickly which rings can lie in another one. Those have to
+    // do so with all of their points, since rings of the same direction can also overlap.
+    let any = Vec.filled<bool>(rings.len(), true)
+    around = shp_rings_around(rings, areas, any, middles.clone())
+    let spots: Vec<RingSpot> = []
+    for i in 0u64..rings.len() {
+        if around[i].count > 0u64 {
+            spots.push(middles[i])
+            for at in rings[i] {
+                spots.push(RingSpot { ring: i, at, vertex: true })
+            }
+        }
+    }
+    around = shp_rings_around(rings, areas, any, move spots)
+    let is_hole = around.map({ nest => nest.count % 2u64 == 1u64 })
+    let outer_of = Vec.filled<Option<u64>>(rings.len(), .None)
+    for i in 0u64..rings.len() {
+        if is_hole[i] && around[i].nearest is .Some(outer) && !is_hole[outer] {
+            outer_of[i] = .Some(outer)
+        }
+    }
+    outer_of
+}
+
+// A point of a ring, or one inside it.
+@derive(Copy)
+priv struct RingSpot {
+    ring: u64
+    at: Coord
+    vertex: bool
+}
+
+// The rings around a ring.
+@derive(Copy)
+priv struct RingNest {
+    count: u64
+    // The smallest of them.
+    nearest: Option<u64>
+}
+
+// How much larger a ring has to be to lie around another one. Two equal rings have areas that differ
+// by rounding if they start at different points.
+const SHP_LARGER: f64 = 1.000000001
+// How far a point can lie outside of a ring and still count as on it, as a part of the ring's size.
+const SHP_ON_RING: f64 = 0.000001
+
+// For each ring, which of the rings in `may_hold` have all of its spots in them. A ring without spots
+// has none around it.
+//
+// It takes one ring after the other and looks only at the spots that are as high as an edge, so that
+// a ring with a million points can have many thousands of holes.
+priv fn shp_rings_around(
+    rings: [Vec<Coord>],
+    areas: [f64],
+    may_hold: [bool],
+    move spots: Vec<RingSpot>,
+) -> Vec<RingNest> {
+    let nests = Vec.filled<RingNest>(rings.len(), RingNest { count: 0u64, nearest: .None })
+    if spots.is_empty() {
+        return nests
+    }
+    spots.sort_unstable_by({ a, b =>
+        if a.at.y < b.at.y { std.Ordering.Less } else if a.at.y > b.at.y { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let spot_counts = Vec.filled<u64>(rings.len(), 0u64)
+    for spot in spots {
+        spot_counts[spot.ring] += 1u64
+    }
+    // For the ring that is looked at: the state of each spot, which spots have one, and how many
+    // spots of each other ring lie in it.
+    let sides = Vec.filled<SpotSide>(spots.len(), SpotSide { seen: false, inside: false, on: false })
+    let seen: Vec<u64> = []
+    let inside_counts = Vec.filled<u64>(rings.len(), 0u64)
+    for r in 0u64..rings.len() {
+        if !may_hold[r] {
+            continue
+        }
+        let ring = rings[r].view_of()
+        let near = shp_size(ring) * SHP_ON_RING
+        let from = ring[ring.len() - 1u64]
+        for to in ring {
+            let low = if from.y < to.y { from.y } else { to.y }
+            let high = if from.y < to.y { to.y } else { from.y }
+            let s = shp_first_spot(spots, low - near)
+            while s < spots.len() && spots[s].at.y <= high + near {
+                let spot = spots[s]
+                if areas[r] > areas[spot.ring] * SHP_LARGER {
+                    if !sides[s].seen {
+                        sides[s].seen = true
+                        seen.push(s)
+                    }
+                    if shp_is_left_of(spot.at, from, to) {
+                        sides[s].inside = !sides[s].inside
+                    }
+                    if spot.vertex && shp_is_near(spot.at, from, to, near) {
+                        sides[s].on = true
+                    }
+                }
+                s += 1u64
+            }
+            from = to
+        }
+        for s in seen {
+            if sides[s].inside || sides[s].on {
+                inside_counts[spots[s].ring] += 1u64
+            }
+        }
+        for s in seen {
+            let i = spots[s].ring
+            if inside_counts[i] == spot_counts[i] {
+                nests[i].count += 1u64
+                let smaller = match nests[i].nearest {
+                    .Some(other) => areas[r] < areas[other],
+                    .None => true,
+                }
+                if smaller {
+                    nests[i].nearest = .Some(r)
+                }
+            }
+            // So that the other spots of the ring don't count it again.
+            inside_counts[i] = 0u64
+            sides[s] = SpotSide { seen: false, inside: false, on: false }
+        }
+        seen.clear()
+    }
+    nests
+}
+
+// Where a spot lies, seen from one ring.
+@derive(Copy)
+priv struct SpotSide {
+    // An edge of the ring is as high as the spot.
+    seen: bool
+    inside: bool
+    on: bool
+}
+
+// The number of the first spot that isn't lower than `y`.
+priv fn shp_first_spot(spots: [RingSpot], y: f64) -> u64 {
+    let from = 0u64
+    let to = spots.len()
+    while from < to {
+        let middle = from + (to - from) / 2u64
+        if spots[middle].at.y < y {
+            from = middle + 1u64
+        } else {
+            to = middle
+        }
+    }
+    from
+}
+
+// Whether the edge from `a` to `b` crosses the level line from `p` to the right. The lower end of an
+// edge belongs to it and the upper one doesn't, so a line through a point of a ring counts right.
+priv fn shp_is_left_of(p: Coord, a: Coord, b: Coord) -> bool {
+    (a.y <= p.y) != (b.y <= p.y) && p.x < shp_x_at(p.y, a, b)
+}
+
+priv fn shp_x_at(y: f64, a: Coord, b: Coord) -> f64 {
+    a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x)
+}
+
+// Whether `p` is no farther than `near` from the edge from `a` to `b`.
+priv fn shp_is_near(p: Coord, a: Coord, b: Coord, near: f64) -> bool {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let length = dx * dx + dy * dy
+    let along = if length > 0.0 { ((p.x - a.x) * dx + (p.y - a.y) * dy) / length } else { 0.0 }
+    let t = if along < 0.0 { 0.0 } else if along > 1.0 { 1.0 } else { along }
+    let off_x = a.x + t * dx - p.x
+    let off_y = a.y + t * dy - p.y
+    off_x * off_x + off_y * off_y <= near * near
+}
+
+// The longer side of the box around a ring.
+priv fn shp_size(ring: [Coord]) -> f64 {
+    let low = ring[0u64]
+    let high = ring[0u64]
+    for p in ring {
+        low = coord_xy(if p.x < low.x { p.x } else { low.x }, if p.y < low.y { p.y } else { low.y })
+        high = coord_xy(if p.x > high.x { p.x } else { high.x }, if p.y > high.y { p.y } else { high.y })
+    }
+    let width = high.x - low.x
+    let height = high.y - low.y
+    if width > height { width } else { height }
+}
+
+// Twice the area of a ring, above 0 if it runs counter-clockwise.
+priv fn shp_turn(ring: [Coord]) -> f64 {
+    // From the first point, because coordinates can be large and rings small.
+    let origin = ring[0u64]
+    let sum = 0.0
+    let from = ring[ring.len() - 1u64]
+    for to in ring {
+        sum += (from.x - origin.x) * (to.y - origin.y) - (to.x - origin.x) * (from.y - origin.y)
+        from = to
+    }
+    sum
+}
+
+// A point well inside a ring, or its first point if it has no area.
+//
+// It is the middle of the widest stretch inside the ring, on a level line at about half height that
+// goes through no point of the ring.
+priv fn shp_inner_point(ring: [Coord]) -> Coord {
+    let low = ring[0u64].y
+    let high = low
+    for p in ring {
+        low = if p.y < low { p.y } else { low }
+        high = if p.y > high { p.y } else { high }
+    }
+    let half = low / 2.0 + high / 2.0
+    for p in ring {
+        if p.y <= half && p.y > low {
+            low = p.y
+        }
+        if p.y > half && p.y < high {
+            high = p.y
+        }
+    }
+    let y = low / 2.0 + high / 2.0
+    let crossings: Vec<f64> = []
+    let from = ring[ring.len() - 1u64]
+    for to in ring {
+        if (from.y <= y) != (to.y <= y) {
+            crossings.push(shp_x_at(y, from, to))
+        }
+        from = to
+    }
+    std.slice.sort_f64(mut crossings)
+    let best = ring[0u64]
+    let widest = 0.0
+    for i in 0u64..crossings.len() / 2u64 {
+        let left = crossings[i * 2u64]
+        let width = crossings[i * 2u64 + 1u64] - left
+        if width > widest {
+            widest = width
+            best = coord_xy(left + width / 2.0, y)
+        }
+    }
+    best
+}
