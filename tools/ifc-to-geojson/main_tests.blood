@@ -1,0 +1,61 @@
+namespace ifc_to_geojson
+
+// Tests for what the program says when it stops or warns, on made-up files.
+
+const CLI_TEST_FILE: str = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);
+#4=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#5=IFCUNITASSIGNMENT((#4));
+#6=IFCPROJECT('P',$,'P',$,$,$,$,(#3),#5);
+#7=IFCSITE('S',$,'S',$,$,$,$,$,.ELEMENT.,(48,51,24),(2,21,8),0.,$,$);
+#8=IFCRELAGGREGATES('A',$,$,$,#6,(#7));
+#9=IFCPROJECTEDCRS('EPSG:2154',$,'RGF93',$,$,$,$);
+#10=IFCMAPCONVERSION(#3,#9,EAST,NORTH,0.,$,$,$);
+ENDSEC;
+END-ISO-10303-21;
+"#
+
+priv fn cli_test_map_pos(east: str, north: str, site: str) -> plasma.IfcMapPosition fails { plasma.StepError, plasma.IfcMapError } {
+    let text = CLI_TEST_FILE.replace("EAST", east).replace("NORTH", north).replace("(48,51,24),(2,21,8)", site)
+    plasma.read_ifc_map_position(plasma.read_step(std.bytes.of_str(text))?)?
+}
+
+test "ifc-to-geojson says what to do about a grid that it doesn't know" {
+    let args = cli_parse_args(["in.ifc"])?
+    let placed = cli_test_map_pos("652469.", "6862035.", "(48,51,24),(2,21,8)")?
+    let why = match try cli_resolve_position(args, placed) {
+        .Ok(_) => "",
+        .Err(e) => cli_error_text(e),
+    }
+    assert why.contains("'EPSG:2154' (datum: RGF93)")
+    assert why.contains("--tmerc")
+    assert why.contains("--rough")
+    assert !why.contains("never placed")
+
+    // The grid's own zero is no place for a building. Without a site there is no rough way either.
+    let zero = cli_other_grid_text("EPSG:2154", cli_test_map_pos("0.", "0.", "$,$")?)
+    assert zero.contains("never placed")
+    assert !zero.contains("--rough")
+    assert cli_never_placed(cli_test_map_pos("0.", "0.", "$,$")?)
+    assert !cli_never_placed(cli_test_map_pos("0.", "1.", "$,$")?)
+}
+
+test "ifc-to-geojson errors are sentences" {
+    let old = plasma.IfcError {
+        kind: .UnsupportedSchema, record_id: .None, target_id: .None, detail: "IFC2X_FINAL",
+    }
+    assert cli_error_text(CliError.Export(.Rooms(.Ifc(old))))
+        == "the file is in the schema IFC2X_FINAL; this program reads IFC2X3, IFC4 and IFC4X3"
+    let bare = plasma.IfcError {
+        kind: .MissingLengthUnit, record_id: .Some(12u64), target_id: .None, detail: "",
+    }
+    assert cli_error_text(CliError.Export(.Rooms(.Ifc(bare)))) == "the file doesn't say its length unit (record #12)"
+    assert cli_error_text(CliError.Step(plasma.StepError { kind: .UnexpectedEnd, at: 7u64 }))
+        == "the input is not a readable IFC (STEP) file: it ends too soon, at byte 7"
+}

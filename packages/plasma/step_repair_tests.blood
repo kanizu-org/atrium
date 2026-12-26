@@ -1,0 +1,96 @@
+namespace plasma
+
+// Tests for `step_repair.blood`, on made-up texts with the damage that real files have.
+
+priv fn step_repair_test_file(text: [u8]) -> Vec<u8> {
+    let bytes = std.slice.to_vec(b"ISO-10303-21;HEADER;/* it's */ENDSEC;DATA;#1=A('")
+    repair_push(mut bytes, text)
+    repair_push(mut bytes, b"','ok');ENDSEC;END-ISO-10303-21;")
+    bytes
+}
+
+// The text as `read_step` has it after the repair.
+priv fn step_repair_test_text(text: [u8], damaged: u64) -> str fails { StepError } {
+    let bytes = step_repair_test_file(text)
+    let repair = repair_step_texts(bytes)
+    assert repair.damaged_texts == damaged
+    assert (repair.first_at is .None) == (damaged == 0u64)
+    let file = read_step(repair.bytes)?
+    let values = file.entities[0u64].records[0u64].values
+    assert values.len() == 2u64 && values[1u64] == .Text("ok")
+    match values[0u64] {
+        .Text(t) => t.clone(),
+        _ => "not a text",
+    }
+}
+
+test "step_repair keeps what is good and marks what isn't" {
+    // Written by a program that put a byte order mark in front of each letter and one byte too few.
+    assert step_repair_test_text(b"1\\X2\\FEFF968E00\\X0\\ F", 1u64)? == "1\u{FEFF}階\u{FFFD} F"
+    // Letters of one code page without an escape: `Büro` in Latin-1, and `階` in Shift-JIS.
+    assert step_repair_test_text(b"B\xFCro", 1u64)? == "B\u{FFFD}ro"
+    assert step_repair_test_text(b"1\x8AK", 1u64)? == "1\u{FFFD}K"
+    // A tab, and a path in Windows with its `\` as they are.
+    assert step_repair_test_text(b"a\tb", 1u64)? == "a\u{FFFD}b"
+    assert step_repair_test_text(b"C:\\temp", 1u64)? == "C:\u{FFFD}temp"
+    // No end, half a pair, no character at all, and a number that is no character.
+    assert step_repair_test_text(b"\\X2\\00E9", 1u64)? == "é\u{FFFD}"
+    assert step_repair_test_text(b"\\X2\\00E9D83D\\X0\\!", 1u64)? == "é\u{FFFD}!"
+    assert step_repair_test_text(b"\\X2\\\\X0\\!", 1u64)? == "\u{FFFD}!"
+    assert step_repair_test_text(b"\\X4\\0001F60000110000\\X0\\!", 1u64)? == "😀\u{FFFD}!"
+    // Two in one text count once.
+    assert step_repair_test_text(b"\xFC \xFC", 1u64)? == "\u{FFFD} \u{FFFD}"
+}
+
+test "step_repair leaves good texts as they are" {
+    let good: Vec<Vec<u8>> = [
+        std.slice.to_vec(b"it''s"), std.slice.to_vec(b"\\\\"), std.slice.to_vec(b"\\S\\d"), std.slice.to_vec(b"\\S\\'"), std.slice.to_vec(b"\\PA\\"), std.slice.to_vec(b"\\X\\E9"), std.slice.to_vec(b"\\X2\\968ED83DDE00\\X0\\"),
+        std.slice.to_vec(b"\\X4\\0001F600\\X0\\"), std.slice.to_vec(b"\xE9\x9A\x8E"), std.slice.to_vec(b"a\r\nb"), std.slice.to_vec(b""),
+    ]
+    for text in good {
+        let bytes = step_repair_test_file(text)
+        let _ = read_step(bytes)?
+        assert repair_step_texts(bytes) == StepRepair { bytes: std.slice.to_vec(bytes), damaged_texts: 0u64, first_at: .None }
+    }
+    // Small hexadecimal digits are easy to read, so they aren't damage.
+    assert step_repair_test_text(b"\\X2\\968e\\X0\\\\X\\e9", 0u64)? == "階é"
+}
+
+test "step_repair says where the first damage is" {
+    let bytes = b"ISO-10303-21;HEADER;ENDSEC;DATA;#1=A('a','b\xFC');#2=A('\xFC');ENDSEC;END-ISO-10303-21;"
+    let repair = repair_step_texts(bytes)
+    assert repair.damaged_texts == 2u64
+    assert repair.first_at == .Some(43u64)
+}
+
+// After a repair, `read_step` never complains about a text again, whatever was in the file.
+test "step_repair makes every text readable" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let parts: Vec<Vec<u8>> = [
+        std.slice.to_vec(b"\\"), std.slice.to_vec(b"\\X2\\"), std.slice.to_vec(b"\\X4\\"), std.slice.to_vec(b"\\X0\\"), std.slice.to_vec(b"\\X\\"), std.slice.to_vec(b"\\S\\"), std.slice.to_vec(b"\\P"), std.slice.to_vec(b"A\\"), std.slice.to_vec(b"'"), std.slice.to_vec(b"''"), std.slice.to_vec(b"00E9"), std.slice.to_vec(b"D83D"), std.slice.to_vec(b"DE00"),
+        std.slice.to_vec(b"0001F600"), std.slice.to_vec(b"e"), std.slice.to_vec(b"\xFC"), std.slice.to_vec(b"\xE9\x9A\x8E"), std.slice.to_vec(b"\t"), std.slice.to_vec(b"/*"), std.slice.to_vec(b"*/"), std.slice.to_vec(b","), std.slice.to_vec(b" "),
+    ]
+    for _ in 0u64..200u64 {
+        let text: Vec<u8> = []
+        for _ in 0u64..rng.below(12u64) {
+            repair_push(mut text, parts[rng.below(parts.len())])
+        }
+        let bytes = step_repair_test_file(text)
+        let repair = repair_step_texts(bytes)
+        try {
+            let _ = read_step(repair.bytes)?
+        } catch {
+            error => assert error.kind != .InvalidText,
+        }
+        // A second time finds nothing.
+        let again = repair_step_texts(repair.bytes)
+        assert again.damaged_texts == 0u64 && again.bytes == repair.bytes
+        // Damage is where `read_step` finds it, unless something else is wrong before.
+        try {
+            let _ = read_step(bytes)?
+        } catch {
+            error => assert error.kind != .InvalidText || repair.first_at is .Some(_)
+                || repair.bytes != bytes,
+        }
+    }
+}

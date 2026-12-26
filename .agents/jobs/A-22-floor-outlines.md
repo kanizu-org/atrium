@@ -42,6 +42,8 @@ Things to get right:
 - **Rooms joined are not the floor.** Walls between them stay open as gaps. Say so in the doc comment and the help, and don't close them.
 - **Openings stay covered.** Stairwells and shafts are usually separate records (`IFCOPENINGELEMENT`), and taking them out needs a difference of polygons, which Atrium doesn't have. Say so in the same places.
 - Join in the project's own x and y, and only then go to longitude and latitude.
+- **One outline can need joining too.** In a real file, a column that touches the wall is drawn as part of the room's outer boundary, so the ring touches itself in one point. That is one polygon, and still not a valid one. So put every room through the join, not only those with several outlines.
+- **Join before writing.** The pieces of a real mesh include slivers that become a line once GeoJSON rounds them, and the writer refuses those.
 - A room in a room lies inside it, so it changes nothing about the floor. A storey inside a storey gets its own outline.
 
 ## Leave alone
@@ -57,6 +59,7 @@ Things to get right:
 - A mesh room and the same room as an extruded solid get the same outline, to the grid size.
 - Roof slabs and landings are left out, and an unreadable slab is listed.
 - Every polygon in the program's output is valid in Shapely. Shapely may be installed in the agent's own cloud workspace for this check, and never becomes part of the repository.
+- A room whose outer ring touches itself in one point comes out valid and with the same area.
 - A-19's reference rooms still match.
 
 ## Checks
