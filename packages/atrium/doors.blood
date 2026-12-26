@@ -115,6 +115,7 @@ pub fn read_doors(file: plasma.StepFile, rooms: BuildingRooms, max_arc_sagitta_m
         // Nothing is joined or cut here.
         grid_m: 0.0,
         layer_step_m: 0.0,
+        close_gaps_m: 0.0,
     }
 
     let list = door_room_list(rooms)

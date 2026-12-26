@@ -136,7 +136,7 @@ pub struct GeoJsonExport {
     pub floors_from_slabs: u64
     /// How many openings, such as stairwells and shafts, were cut out of those slabs.
     pub cut_openings: u64
-    /// How many of those were made from rooms. The walls between the rooms stay open as gaps.
+    /// How many of those were made from rooms. Their outer walls are missing.
     pub floors_from_rooms: u64
     /// Every slab, part of a slab, opening or shape of a storey that a floor's outline does without because
     /// it couldn't be read, in feature order, with its reason.
@@ -270,6 +270,8 @@ pub fn describe_available_positions(avail: AvailablePositions) -> str {
 ///   `decimals` gives.
 /// - `layer_step_m`: how far the top of a slab may lie above another's to be a layer on it, in **metres**
 ///   (no default; e.g. `0.5`), as for `read_building_rooms`.
+/// - `close_gaps_m`: up to which width gaps between the rooms are filled in a floor that is made of them, in
+///   **metres** (no default; e.g. `0.6`, or `0` to leave them), as for `read_building_rooms`.
 /// - `position`: caller-selected positioning strategy (`MapConversion`, `Caller`, or `RoughSite`;
 ///   no default).
 /// - `decimals`: GeoJSON coordinate decimal places (`0..=15`; no default; `6` ≈ 10 cm, `9` ≈ 0.1 mm).
@@ -286,13 +288,14 @@ pub fn ifc_to_geojson(
     max_arc_sagitta_m: f64,
     join_grid_m: f64,
     layer_step_m: f64,
+    close_gaps_m: f64,
     position: PositionSource,
     decimals: u8,
     properties: PropertyChoice,
     door_reach_m: Option<f64>,
 ) -> GeoJsonExport fails { GeoJsonExportError } {
     let rooms = try {
-        read_building_rooms(file, max_arc_sagitta_m, join_grid_m, layer_step_m)?
+        read_building_rooms(file, max_arc_sagitta_m, join_grid_m, layer_step_m, close_gaps_m)?
     } catch {
         e => fail GeoJsonExportError.Rooms(e)
     }
@@ -909,6 +912,9 @@ priv fn geojson_make_floor_feature(
         plasma.GeoJsonProperty { name: "outline", value: plasma.GeoJsonValue.Text(outline_label) },
         plasma.GeoJsonProperty { name: "position", value: plasma.GeoJsonValue.Text(proj.position_label.clone()) },
     ]
+    if floor.gaps_closed_m is .Some(width) {
+        props.push(plasma.GeoJsonProperty { name: "gaps_closed_m", value: plasma.GeoJsonValue.Number(width) })
+    }
     property_add(mut sets, file, floor.id, mut props)
     plasma.GeoJsonFeature {
         id: .Some(plasma.GeoJsonId.Text(floor.global_id.clone())),

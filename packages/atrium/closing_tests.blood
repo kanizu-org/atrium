@@ -1,0 +1,165 @@
+namespace atrium
+
+// Tests for `closing.blood`: floors made of rooms, with their gaps closed. The outlines were worked out
+// by hand, in millimetres.
+
+// A file with a floor that has a room on each of these lines.
+priv fn closing_test_file(rooms: [str]) -> plasma.StepFile fails { plasma.StepError } {
+    let records = ""
+    let ids = ""
+    for i in 0u64..rooms.len() {
+        let base = 1000u64 + i * 200u64
+        records.push(outline_test_solid(base, rooms[i]))
+        records.push(outline_test_room(100u64 + i, base + 90u64))
+        ids.push(if i > 0u64 { "," } else { "" })
+        ids.push("#${100u64 + i}")
+    }
+    outline_test_file("IFC4", OUTLINE_TEST_MILLIMETRES, "$$", "${records}${outline_test_rooms(ids)}")?
+}
+
+// That floor, with its gaps closed up to `width_m`.
+priv fn closing_test_floor(rooms: [str], width_m: f64) -> Floor fails { plasma.StepError, RoomsError } {
+    let building = read_building_rooms(closing_test_file(rooms)?, 0.01, 0.001, 0.5, width_m)?
+    building.floors[0u64].clone()
+}
+
+// The area of all rooms that the floor leaves out, in square metres.
+priv fn closing_test_left_out(floor: Floor) -> f64 fails { marrow.OverlayError } {
+    let rooms: Vec<RoomPolygon2D> = []
+    for room in floor.rooms {
+        if room.shape is RoomShape.Outline(o) {
+            rooms.append_move(o.polygons.clone())
+        }
+    }
+    let whole = if floor.shape is RoomShape.Outline(o) { o.polygons.clone() } else { [] }
+    let left = flat_areas()
+    flat_push(mut left, rooms)
+    let covered = flat_areas()
+    flat_push(mut covered, whole)
+    let out = marrow.difference_areas(left.points, left.ring_ends, left.area_ends, covered.points, covered.ring_ends, covered.area_ends, 0.0001)?
+    // Holes run the other way round, so their area counts against that of the outer lines.
+    let twice = 0.0
+    let start = 0u64
+    for end in out.ring_ends {
+        for i in start..end {
+            let a = out.points[i]
+            let b = out.points[if i + 1u64 < end { i + 1u64 } else { start }]
+            twice += a.x * b.y - b.x * a.y
+        }
+        start = end
+    }
+    twice / 2.0
+}
+
+const CLOSING_TEST_LEFT: str = "0.,0. 4000.,0. 4000.,3000. 0.,3000."
+
+test "closing the wall between two rooms makes one floor" {
+    let rooms: [str; 2] = [CLOSING_TEST_LEFT, "4200.,0. 8000.,0. 8000.,3000. 4200.,3000."]
+    let floor = closing_test_floor(rooms, 0.6)?
+    assert outline_test_show(floor.shape) == "OutlineSource.Rooms: 0,0 8000,0 8000,3000 0,3000"
+    assert floor.gaps_closed_m == .Some(0.6)
+    // The rooms stay as they are.
+    assert outline_test_show(floor.rooms[1u64].shape) == "OutlineSource.Body: 4200,0 8000,0 8000,3000 4200,3000"
+
+    // A wall as wide as this, and wider, stays open. So does every wall with 0.
+    let open = "OutlineSource.Rooms: 0,0 4000,0 4000,3000 0,3000 | 4200,0 8000,0 8000,3000 4200,3000"
+    let narrow = closing_test_floor(rooms, 0.19)?
+    assert outline_test_show(narrow.shape) == open && narrow.gaps_closed_m == .Some(0.19)
+    let none = closing_test_floor(rooms, 0.0)?
+    assert outline_test_show(none.shape) == open && none.gaps_closed_m is .None
+}
+
+test "closing keeps the corners that a smaller room makes" {
+    let floor = closing_test_floor([CLOSING_TEST_LEFT, "4200.,0. 8000.,0. 8000.,2000. 4200.,2000."], 0.6)?
+    assert outline_test_show(floor.shape) == "OutlineSource.Rooms: 0,0 8000,0 8000,2000 4000,2000 4000,3000 0,3000"
+    assert closing_test_left_out(floor)? < 1.0e-9
+}
+
+test "closing keeps a courtyard that is wider and fills one that is narrower" {
+    // Four rooms around it, with walls of 100 mm.
+    for wide in [true, false] {
+        let right = if wide { 5000u64 } else { 4500u64 }
+        let rooms = [
+            "0.,0. 9000.,0. 9000.,2900. 0.,2900.",
+            "0.,3000. 4000.,3000. 4000.,4000. 0.,4000.",
+            "${right}.,3000. 9000.,3000. 9000.,4000. ${right}.,4000.",
+            "0.,4100. 9000.,4100. 9000.,6000. 0.,6000.",
+        ]
+        let floor = closing_test_floor(rooms, 0.6)?
+        let hole = if wide { " / 4000,2900 4000,4100 5000,4100 5000,2900" } else { "" }
+        assert outline_test_show(floor.shape) == "OutlineSource.Rooms: 0,0 9000,0 9000,6000 0,6000$hole"
+        assert closing_test_left_out(floor)? < 1.0e-9
+    }
+}
+
+test "closing covers a round room and its neighbour" {
+    // A circle of 2 m around (2, 2), as a line with 72 corners, and a room 100 mm to its right.
+    let circle = ""
+    for i in 0u64..72u64 {
+        let turn = std.f64.TAU * i.to_f64() / 72.0
+        let x = (2000.0 + 2000.0 * turn.cos()).round()
+        let y = (2000.0 + 2000.0 * turn.sin()).round()
+        circle.push("${if i > 0u64 { " " } else { "" }}${x.to_i64()}.,${y.to_i64()}.")
+    }
+    let alone = closing_test_floor([circle.clone()], 0.6)?
+    let round = if alone.shape is RoomShape.Outline(o) { o.polygons.clone() } else { [] }
+    assert round.len() == 1u64 && round[0u64].holes.is_empty() && round[0u64].outer.len() == 73u64
+    assert closing_test_left_out(alone)? < 0.02
+
+    let floor = closing_test_floor([circle, "4100.,0. 8000.,0. 8000.,4000. 4100.,4000."], 0.6)?
+    let both = if floor.shape is RoomShape.Outline(o) { o.polygons.clone() } else { [] }
+    assert both.len() == 1u64 && both[0u64].holes.is_empty()
+    assert closing_test_left_out(floor)? < 0.04
+}
+
+test "closing keeps a small room at the back of a sharp nook" {
+    // Two wings with a nook between them that is 0.5 m wide at one end and 1 m at the other. It fills up to
+    // where it is 0.6 m wide, 1.6 m along. The mitred corner there reaches 1.5 m back, across a cupboard.
+    let rooms: [str; 3] = [
+        "0.,-3000. 8000.,-3000. 8000.,0. 0.,0.",
+        "0.,500. 8000.,1000. 8000.,4000. 0.,3500.",
+        "900.,100. 1300.,100. 1300.,500. 900.,500.",
+    ]
+    let floor = closing_test_floor(rooms, 0.6)?
+    assert closing_test_left_out(floor)? < 0.001
+    assert floor.gaps_closed_m == .Some(0.6)
+}
+
+test "closing leaves floors made of slabs alone" {
+    let slab = "${outline_test_solid(1000u64, CLOSING_TEST_LEFT)}${outline_test_solid(1200u64, "4200.,0. 8000.,0. 8000.,3000. 4200.,3000.")}${outline_test_slab(200u64, "#1090", ".FLOOR.")}${outline_test_slab(201u64, "#1290", ".FLOOR.")}"
+    let file = outline_test_file("IFC4", OUTLINE_TEST_MILLIMETRES, "$$", "${slab}${outline_test_contained("#200,#201")}")?
+    let floor = read_building_rooms(file, 0.01, 0.001, 0.5, 0.6)?.floors[0u64].clone()
+    assert outline_test_show(floor.shape) == "OutlineSource.Slabs: 0,0 4000,0 4000,3000 0,3000 | 4200,0 8000,0 8000,3000 4200,3000"
+    assert floor.gaps_closed_m is .None
+}
+
+test "closing is written to GeoJSON with its width" {
+    let file = closing_test_file([CLOSING_TEST_LEFT, "4200.,0. 8000.,0. 8000.,3000. 4200.,3000."])?
+    let place = PositionSource.Caller {
+        transform: transfuse.Similarity2D { tx: 500000.0, ty: 0.0, rotation_rad: 0.0, scale: 1.0 },
+        projection: transfuse.UtmZone.from_wgs84_epsg(32631u32)?.projection(),
+    }
+    let closed = ifc_to_geojson(file, 0.01, 0.001, 0.5, 0.25, place.clone(), 9u8, .Nothing, .None)?
+    assert closed.geojson.contains("\"outline\":\"rooms\"") && closed.geojson.contains("\"gaps_closed_m\":0.25")
+    assert !closed.geojson.contains("MultiPolygon")
+    let open = ifc_to_geojson(file, 0.01, 0.001, 0.5, 0.0, place, 9u8, .Nothing, .None)?
+    assert !open.geojson.contains("gaps_closed_m") && open.geojson.contains("MultiPolygon")
+}
+
+test "closing stops at a width that is no distance" {
+    let file = outline_test_file("IFC4", OUTLINE_TEST_MILLIMETRES, "$$", "")?
+    for width in [-0.1f64, std.f64.NAN, std.f64.INFINITY] {
+        assert (try read_building_rooms(file, 0.01, 0.001, 0.5, width)) is .Err(RoomsError.InvalidOptions { .. })
+    }
+}
+
+test "closing works far from zero" {
+    // In a map grid, 5,000 km north of the equator.
+    let floor = closing_test_floor([
+        "600000000.,5000000000. 600004000.,5000000000. 600004000.,5000003000. 600000000.,5000003000.",
+        "600004200.,5000000000. 600008000.,5000000000. 600008000.,5000003000. 600004200.,5000003000.",
+    ], 0.6)?
+    assert floor.shape is RoomShape.Outline(o) && o.polygons.len() == 1u64 && o.polygons[0u64].holes.is_empty()
+    assert floor.shape is RoomShape.Outline(o) && o.polygons[0u64].outer.len() == 5u64
+        && (o.polygons[0u64].outer[2u64].x_m - 600008.0).abs() < 1.0e-6
+}
