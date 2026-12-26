@@ -1,9 +1,9 @@
 ---
 id: A-40
 title: The GeoJSON shows doors and which rooms they connect
-status: codex
+status: claimed
 waits_on:
-agent:
+agent: Claude Code, 2026-12-26T10:43Z
 ---
 
 # A-40: Doors, and the rooms that they connect

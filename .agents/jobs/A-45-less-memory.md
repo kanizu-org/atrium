@@ -1,9 +1,9 @@
 ---
 id: A-45
 title: Large IFC files need half the memory
-status: codex
+status: claimed
 waits_on:
-agent:
+agent: Claude Code, 2026-12-26T10:43Z
 ---
 
 # A-45: Read large IFC files in half the memory

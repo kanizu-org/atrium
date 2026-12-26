@@ -1,9 +1,9 @@
 ---
 id: A-33
 title: The GeoJSON carries what the IFC file knows about each room
-status: codex
+status: claimed
 waits_on:
-agent:
+agent: Claude Code, 2026-12-26T10:43Z
 ---
 
 # A-33: Room properties in the GeoJSON

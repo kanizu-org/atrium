@@ -1,9 +1,9 @@
 ---
 id: A-44
 title: transfuse shifts between datums
-status: codex
+status: claimed
 waits_on:
-agent:
+agent: Claude Code, 2026-12-26T10:43Z
 ---
 
 # A-44: Shift between datums
