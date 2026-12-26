@@ -14,8 +14,9 @@ This repository is public. Job files, commits and PRs hold only what public code
 |---|---|
 | `open` | Ready to start, unless its branch exists (see below). |
 | `waiting` | Not yet. `waits_on` names the jobs that come first. It's ready once those say `done` on `main`. |
+| `codex` | Kept for Codex cloud (see below). No other agent takes it. |
 | `claimed` | An agent is working on it. |
-| `done` | Set in the job's own PR, so `main` says done once Daniel merges. |
+| `done` | Set in the job's own PR, so `main` says done once it is merged. |
 
 ## Do a job
 
@@ -45,6 +46,26 @@ This repository is public. Job files, commits and PRs hold only what public code
 The branch is the claim because a status changed on an unmerged branch doesn't show on `main`, while a branch name shows to everyone at once. To free an abandoned job, Daniel deletes its branch.
 
 If you can't push or open a PR, commit on your local branch and tell Daniel. The job isn't claimed until the branch is on GitHub. Don't use a fork or another branch name.
+
+## In Codex cloud
+
+Codex works without the internet, so it can't look for a claim or push one. Jobs with `status: codex` are therefore kept for it: the status is the claim, and steps 2 and 3 above don't apply. Daniel starts one Codex task for each job, from `main`. Several can run at once if their files don't overlap, and each job says which it shares.
+
+If you are Codex, and Daniel named a job:
+
+1. **Read** the job file. Go on only if it says `status: codex` and every job in `waits_on` says `done` in your checkout. If not, change nothing and say so.
+2. **Your tools** are already installed by [`.agents/codex/setup.sh`](../codex/setup.sh). If `blood` isn't found, run `export PATH="$HOME/.blood/bin:$PATH"`.
+   - `~/atrium-checks/bin/python` has Shapely, pyproj, IfcOpenShell and pyogrio (GDAL), to check results with. Nothing in the repository may need them.
+   - `~/atrium-models` has five real buildings, with licences that allow this: `DigitalHub.ifc` and `LargeBuilding.ifc` (Revit), `Institute.ifc` and `SmileyWest.ifc` (ArchiCAD), and `Duplex.ifc` (Revit, IFC2X3). Their sources are in [`REAL-FILES.md`](../../tools/ifc-to-geojson/REAL-FILES.md). Neither they nor files made from them go into the repository.
+   - If something is missing, don't work around it. Say what, and go on with what can be done without it.
+3. **Do the whole job**, inside its scope, on the branch that you were given.
+4. **Run the job's checks**, and fix what fails. Run them one after the other, because a few tests measure time and can fail on a busy machine. If one of those fails, run it again alone.
+5. **Finish** with `status: done` in the job file and `agent: Codex` with the UTC time, and commit everything.
+6. **Describe the pull request**, titled `A-32: <title>`: what changed, every check that you ran with its result, and what you couldn't check. Put the same into your last message. Daniel opens the pull request from there.
+
+Another agent reviews it. If Daniel passes findings on to you, fix them in the same task.
+
+Anyone who frees such a job for other agents changes its status to `open`.
 
 ## Rules for these jobs
 
