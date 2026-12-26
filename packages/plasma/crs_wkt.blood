@@ -1,0 +1,741 @@
+namespace plasma
+
+// Projected coordinate systems from their text, called WKT (well-known text).
+//
+// GIS programs, `.prj` files and databases all write it, in three forms:
+// - WKT2 (ISO 19162), `PROJCRS[...]`,
+// - WKT1 (OGC 01-009) as GDAL writes it, `PROJCS[...]` with `AUTHORITY`,
+// - WKT1 as Esri writes it, the content of `.prj` files.
+//
+// Only transverse Mercator and Lambert conformal conic grids are read. Nothing is looked up: what the
+// text doesn't say is an error, and a datum shift is passed on and never applied.
+
+/// How deep the brackets of a text may be nested.
+pub const CRS_WKT_MAX_DEPTH: u64 = 32u64
+
+/// A projection with its parameters. Angles are in degrees, north and east positive, and lengths in
+/// metres, whatever units the text has. Longitudes count from Greenwich, also if the text has another
+/// prime meridian.
+@derive(Copy, Eq, Show)
+pub enum CrsProjection {
+    /// EPSG method 9807.
+    TransverseMercator {
+        origin_lat_deg: f64
+        origin_lon_deg: f64
+        scale_factor: f64
+        false_easting_m: f64
+        false_northing_m: f64
+    }
+    /// Lambert conformal conic with one standard parallel, EPSG method 9801.
+    LambertOneParallel {
+        origin_lat_deg: f64
+        origin_lon_deg: f64
+        scale_factor: f64
+        false_easting_m: f64
+        false_northing_m: f64
+    }
+    /// Lambert conformal conic with two standard parallels, EPSG method 9802.
+    LambertTwoParallels {
+        origin_lat_deg: f64
+        origin_lon_deg: f64
+        first_parallel_deg: f64
+        second_parallel_deg: f64
+        origin_easting_m: f64
+        origin_northing_m: f64
+    }
+}
+
+/// One axis of the grid, in the order of the text.
+@derive(Eq, Show)
+pub struct CrsAxis {
+    /// As the text has it, such as `Easting` or `northing (Y)`.
+    pub name: str
+    /// In lower case: `east`, `north`, `west`, `south`, `up`, or whatever the text says.
+    pub direction: str
+}
+
+/// One number of a datum shift, in the unit that the text has.
+@derive(Eq, Show)
+pub struct CrsShiftNumber {
+    pub name: str
+    pub value: f64
+    /// Name of the unit, such as `metre` or `arc-second`.
+    pub unit: str
+}
+
+/// A shift to another datum, mostly WGS 84, that comes with the text. It isn't applied.
+@derive(Eq, Show)
+pub struct CrsDatumShift {
+    /// Name of the method. `TOWGS84` for the list of three or seven numbers in WKT1, whose rotations
+    /// are those of a position vector.
+    pub method: str
+    pub numbers: Vec<CrsShiftNumber>
+    /// Files of shifts that the text names.
+    pub files: Vec<str>
+}
+
+/// A projected coordinate system, as its text describes it.
+@derive(Eq, Show)
+pub struct ProjectedCrs {
+    pub name: str
+    /// EPSG number of the system, if the text gives one.
+    pub epsg_code: Option<u32>
+    /// Name of the datum or datum ensemble.
+    pub datum_name: str
+    pub ellipsoid_name: str
+    pub semi_major_m: f64
+    /// 0 for a sphere, as in the text.
+    pub inverse_flattening: f64
+    pub prime_meridian_name: str
+    /// Degrees east of Greenwich.
+    pub prime_meridian_deg: f64
+    /// Name of the projection method as the text has it.
+    pub method_name: str
+    pub projection: CrsProjection
+    /// Metres for each unit of the grid, such as 0.3048 for feet.
+    pub metres_per_unit: f64
+    /// Empty if the text names no axes. Then they are easting and northing.
+    pub axes: Vec<CrsAxis>
+    pub datum_shift: Option<CrsDatumShift>
+}
+
+/// What is wrong with the text of a coordinate system.
+@derive(Copy, Eq, Show)
+pub enum CrsWktErrorKind {
+    /// Not a text of this kind, or it ends too soon.
+    Syntax
+    /// Brackets nested more than `CRS_WKT_MAX_DEPTH` deep.
+    TooDeep
+    /// A system of latitude and longitude, without a projection.
+    Geographic
+    /// Neither a projected nor a geographic system, for example a local or a vertical one. `detail` is
+    /// the first word.
+    NotProjected
+    /// A projection method that isn't read. `detail` is its name.
+    UnsupportedMethod
+    /// A part that has to be there is missing. `detail` is its name.
+    Missing
+    /// A number or unit that makes no sense. `detail` is the name of the part.
+    InvalidValue
+}
+
+/// What is wrong with the text of a coordinate system, and where.
+@derive(Eq, Show)
+pub struct CrsWktError {
+    pub kind: CrsWktErrorKind
+    pub detail: str
+    /// Position of the byte, counted from 0, for `Syntax` and `TooDeep`.
+    pub at: Option<u64>
+}
+
+/// Reads a projected coordinate system from its text: WKT2, or WKT1 as GDAL or Esri writes it.
+///
+/// Of a compound system it takes the horizontal part, and of a bound one the system that is bound. EPSG
+/// numbers of methods and parameters count more than their names. Names are compared without regard to
+/// case, blanks, underscores and hyphens.
+///
+/// **Prime meridian in WKT1:** programs write it in degrees, although the standard asks for the unit of
+/// the geographic part. So it is read in degrees, unless it is Paris with its value in grads.
+pub fn read_crs_wkt(text: str) -> ProjectedCrs fails { CrsWktError } {
+    let root = crs_wkt_parse(text)?
+    let shift: Option<CrsDatumShift> = .None
+    let node = crs_wkt_horizontal(root, mut shift)?
+    crs_wkt_projected(node, move shift)?
+}
+
+/// Whether the grid's first axis points east and the second one north, or the text names no axes.
+pub fn ProjectedCrs.is_east_north(crs: ProjectedCrs) -> bool {
+    crs.axes.len() == 0u64
+        || crs.axes.len() >= 2u64 && crs.axes[0u64].direction == "east" && crs.axes[1u64].direction == "north"
+}
+
+// --- Text to tree ---
+
+priv enum CrsWktItem {
+    Text(str)
+    Number(f64)
+    // A bare word, such as `east`.
+    Word(str)
+    Node(CrsWktNode)
+}
+
+priv struct CrsWktNode {
+    // In upper case.
+    keyword: str
+    items: Vec<CrsWktItem>
+}
+
+priv fn crs_wkt_err(kind: CrsWktErrorKind, detail: str) -> CrsWktError {
+    CrsWktError { kind, detail: detail.clone(), at: .None }
+}
+
+priv fn crs_wkt_syntax(at: u64) -> CrsWktError {
+    CrsWktError { kind: .Syntax, detail: "", at: .Some(at) }
+}
+
+priv fn crs_wkt_parse(text: str) -> CrsWktNode fails { CrsWktError } {
+    let bytes = std.bytes.of_str(text)
+    let data = bytes.view_of()
+    let at: u64 = 0u64
+    // A byte order mark, as Windows programs like to write.
+    if data.len() >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8 {
+        at = 3u64
+    }
+    crs_wkt_blanks(data, mut at)
+    let start = at
+    let node = match crs_wkt_item(text, data, mut at, 0u64)? {
+        .Node(node) => node,
+        _ => fail crs_wkt_syntax(start),
+    }
+    crs_wkt_blanks(data, mut at)
+    // Esri writes a system of heights after the horizontal one, without a part around both.
+    if at < data.len() && data[at] == ',' {
+        at += 1u64
+        crs_wkt_blanks(data, mut at)
+        let after = at
+        if crs_wkt_item(text, data, mut at, 0u64)? is .Node(heights) && heights.keyword == "VERTCS" {
+            crs_wkt_blanks(data, mut at)
+        } else {
+            fail crs_wkt_syntax(after)
+        }
+    }
+    // Some programs end the text with a zero byte.
+    while at < data.len() && data[at] == 0u8 {
+        at += 1u64
+    }
+    if at < data.len() {
+        fail crs_wkt_syntax(at)
+    }
+    node
+}
+
+priv fn crs_wkt_blanks(data: [u8], mut at: u64) {
+    while at < data.len() && (data[at] == ' ' || data[at] == 9u8 || data[at] == 10u8 || data[at] == 13u8) {
+        at += 1u64
+    }
+}
+
+priv fn crs_wkt_word_byte(b: u8) -> bool {
+    b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_'
+}
+
+priv fn crs_wkt_item(text: str, data: [u8], mut at: u64, depth: u64) -> CrsWktItem fails { CrsWktError } {
+    if at >= data.len() {
+        fail crs_wkt_syntax(at)
+    }
+    let start = at
+    let first = data[at]
+    if first == '"' {
+        return .Text(crs_wkt_quoted(text, data, mut at)?)
+    }
+    if first >= '0' && first <= '9' || first == '-' || first == '+' || first == '.' {
+        while at < data.len() && (crs_wkt_word_byte(data[at]) || data[at] == '-' || data[at] == '+' || data[at] == '.') {
+            at += 1u64
+        }
+        let digits = if first == '+' { start + 1u64 } else { start }
+        let value = try {
+            std.num.parse_f64(text[digits..at])?
+        } catch {
+            _ => fail crs_wkt_syntax(start)
+        }
+        if !value.is_finite() {
+            fail crs_wkt_syntax(start)
+        }
+        return .Number(value)
+    }
+    while at < data.len() && crs_wkt_word_byte(data[at]) {
+        at += 1u64
+    }
+    if at == start {
+        fail crs_wkt_syntax(at)
+    }
+    let word = text[start..at]
+    crs_wkt_blanks(data, mut at)
+    if at >= data.len() || data[at] != '[' && data[at] != '(' {
+        return .Word(word.clone())
+    }
+    if depth >= CRS_WKT_MAX_DEPTH {
+        fail CrsWktError { kind: .TooDeep, detail: "", at: .Some(start) }
+    }
+    let close: u8 = if data[at] == '[' { ']' } else { ')' }
+    at += 1u64
+    let items: Vec<CrsWktItem> = []
+    loop () {
+        crs_wkt_blanks(data, mut at)
+        items.push(crs_wkt_item(text, data, mut at, depth + 1u64)?)
+        crs_wkt_blanks(data, mut at)
+        if at >= data.len() {
+            fail crs_wkt_syntax(at)
+        }
+        if data[at] == close {
+            at += 1u64
+            break
+        }
+        if data[at] != ',' {
+            fail crs_wkt_syntax(at)
+        }
+        at += 1u64
+        continue()
+    }
+    .Node(CrsWktNode { keyword: word.upper(), items })
+}
+
+// A text in quotes, in which two quotes stand for one.
+priv fn crs_wkt_quoted(text: str, data: [u8], mut at: u64) -> str fails { CrsWktError } {
+    at += 1u64
+    let out = ""
+    let from = at
+    while at < data.len() {
+        if data[at] != '"' {
+            at += 1u64
+            continue
+        }
+        out.push(text[from..at])
+        at += 1u64
+        if at < data.len() && data[at] == '"' {
+            out.push("\"")
+            at += 1u64
+            from = at
+            continue
+        }
+        return out
+    }
+    fail crs_wkt_syntax(at)
+}
+
+// --- Finding parts ---
+
+priv fn crs_wkt_in(word: str, words: [str]) -> bool {
+    for i in 0u64..words.len() {
+        if words[i] == word {
+            return true
+        }
+    }
+    false
+}
+
+// The first part with one of these keywords.
+priv fn CrsWktNode.part(node: CrsWktNode, keywords: [str]) -> Option<view CrsWktNode> {
+    for i in 0u64..node.items.len() {
+        if node.items[i] is .Node(inner) && crs_wkt_in(inner.keyword, keywords) {
+            return .Some(inner)
+        }
+    }
+    .None
+}
+
+priv fn CrsWktNode.need(node: CrsWktNode, keywords: [str]) -> view CrsWktNode fails { CrsWktError } {
+    node.part(keywords) ?? {
+        fail crs_wkt_err(.Missing, "${keywords[0u64]} in ${node.keyword}")
+    }
+}
+
+priv fn CrsWktNode.name(node: CrsWktNode) -> str {
+    if node.items.len() > 0u64 && node.items[0u64] is .Text(name) { name.clone() } else { "" }
+}
+
+priv fn CrsWktNode.number(node: CrsWktNode, at: u64) -> f64 fails { CrsWktError } {
+    if node.items.len() > at {
+        match node.items[at] {
+            .Number(value) => return value,
+            // Some programs put numbers in quotes.
+            .Text(text) => {
+                if (try std.num.parse_f64(text.trim())) is .Ok(value) && value.is_finite() {
+                    return value
+                }
+            }
+            _ => {}
+        }
+    }
+    fail crs_wkt_err(.InvalidValue, "${node.keyword} ${node.name()}")
+}
+
+// The number in `ID["EPSG",9807]` or `AUTHORITY["EPSG","9807"]`.
+priv fn CrsWktNode.epsg(node: CrsWktNode) -> Option<u32> {
+    for item in node.items {
+        if item is .Node(id) && (id.keyword == "ID" || id.keyword == "AUTHORITY") && crs_wkt_key(id.name()) == "epsg" {
+            let code = (try id.number(1u64)).ok()?
+            if code >= 1.0 && code <= 4294967295.0 && code == code.round() {
+                return .Some(code.to_u32())
+            }
+        }
+    }
+    .None
+}
+
+// A name without what programs write in different ways.
+priv fn crs_wkt_key(name: str) -> str {
+    let out = ""
+    for c in name.lower().chars() {
+        if c != ' ' && c != '_' && c != '-' && c != '(' && c != ')' {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+// --- Units ---
+
+const CRS_WKT_DEGREE: f64 = 0.017453292519943295
+const CRS_WKT_GRAD: f64 = 0.015707963267948967
+
+// How much a unit is in metres, radians or the plain number.
+priv fn crs_wkt_factor(unit: CrsWktNode) -> f64 fails { CrsWktError } {
+    let factor = unit.number(1u64)?
+    if factor <= 0.0 {
+        fail crs_wkt_err(.InvalidValue, "${unit.keyword} ${unit.name()}")
+    }
+    factor
+}
+
+// Degrees in the unit with this many radians. Texts have 15 digits of it, which would move a latitude of
+// 52 degrees by its last bits.
+priv fn crs_wkt_degrees_per(radians: f64) -> f64 {
+    if (radians / CRS_WKT_DEGREE - 1.0).abs() < 1.0e-13 {
+        return 1.0
+    }
+    if (radians / CRS_WKT_GRAD - 1.0).abs() < 1.0e-13 {
+        return 0.9
+    }
+    radians / CRS_WKT_DEGREE
+}
+
+// --- Systems ---
+
+const CRS_WKT_PROJECTED: [str; 3] = ["PROJCRS", "PROJECTEDCRS", "PROJCS"]
+const CRS_WKT_GEOGRAPHIC: [str; 6] = ["GEOGCRS", "GEOGRAPHICCRS", "GEODCRS", "GEODETICCRS", "GEOGCS", "GEOCCS"]
+
+// The projected system in a compound or bound one. A shift found on the way there goes into `shift`.
+priv fn crs_wkt_horizontal(root: CrsWktNode, mut shift: Option<CrsDatumShift>) -> view CrsWktNode from { root } fails { CrsWktError } {
+    let node: view CrsWktNode = root
+    // Each step goes one level down, and the depth is limited.
+    while true {
+        if crs_wkt_in(node.keyword, CRS_WKT_PROJECTED[..]) {
+            return node
+        }
+        if crs_wkt_in(node.keyword, CRS_WKT_GEOGRAPHIC[..]) {
+            fail crs_wkt_err(.Geographic, node.name())
+        }
+        if node.keyword == "BOUNDCRS" {
+            if shift is .None {
+                shift = crs_wkt_bound_shift(node)
+            }
+            let source = node.need(["SOURCECRS"])?
+            node = crs_wkt_first_node(source)?
+        } else if node.keyword == "COMPD_CS" || node.keyword == "COMPOUNDCRS" {
+            node = crs_wkt_first_node(node)?
+        } else {
+            fail crs_wkt_err(.NotProjected, node.keyword)
+        }
+    }
+    fail crs_wkt_err(.NotProjected, root.keyword)
+}
+
+priv fn crs_wkt_first_node(node: CrsWktNode) -> view CrsWktNode fails { CrsWktError } {
+    for i in 0u64..node.items.len() {
+        if node.items[i] is .Node(inner) {
+            return inner
+        }
+    }
+    fail crs_wkt_err(.Missing, "a system in ${node.keyword}")
+}
+
+priv fn crs_wkt_projected(node: CrsWktNode, move shift: Option<CrsDatumShift>) -> ProjectedCrs fails { CrsWktError } {
+    let old = node.keyword == "PROJCS"
+    let base = node.need(["BASEGEOGCRS", "BASEGEODCRS", "GEOGCS"])?
+    let datum = base.need(["DATUM", "GEODETICDATUM", "TRF", "ENSEMBLE"])?
+    let ellipsoid = datum.need(["ELLIPSOID", "SPHEROID"])?
+    let semi_major_m = ellipsoid.number(1u64)?
+    if ellipsoid.part(["LENGTHUNIT", "UNIT"]) is .Some(unit) {
+        semi_major_m = semi_major_m * crs_wkt_factor(unit)?
+    }
+    let inverse_flattening = ellipsoid.number(2u64)?
+    if semi_major_m <= 0.0 || inverse_flattening < 0.0 {
+        fail crs_wkt_err(.InvalidValue, "${ellipsoid.keyword} ${ellipsoid.name()}")
+    }
+    if old && shift is .None && datum.part(["TOWGS84"]) is .Some(list) {
+        shift = .Some(crs_wkt_towgs84(list)?)
+    }
+
+    // Unit of angles that have none of their own.
+    let base_degrees = match base.part(["ANGLEUNIT", "UNIT"]) {
+        .Some(unit) => crs_wkt_degrees_per(crs_wkt_factor(unit)?),
+        .None => {
+            if old {
+                fail crs_wkt_err(.Missing, "UNIT in GEOGCS")
+            }
+            1.0
+        }
+    }
+
+    let prime_name = "Greenwich"
+    let prime_deg = 0.0
+    if base.part(["PRIMEM", "PRIMEMERIDIAN"]) is .Some(prime) {
+        prime_name = prime.name()
+        let value = prime.number(1u64)?
+        let degrees = if old { 1.0 } else { base_degrees }
+        if prime.part(["ANGLEUNIT", "UNIT"]) is .Some(unit) {
+            degrees = crs_wkt_degrees_per(crs_wkt_factor(unit)?)
+        } else if old && crs_wkt_key(prime_name) == "paris" && (value - 2.5969213).abs() < 1.0e-6 {
+            degrees = 0.9
+        }
+        prime_deg = value * degrees
+    }
+
+    let axes: Vec<CrsAxis> = []
+    let axis_unit: Option<f64> = .None
+    for item in node.items {
+        if item is .Node(axis) && axis.keyword == "AXIS" {
+            if axis.items.len() < 2u64 {
+                fail crs_wkt_err(.InvalidValue, "AXIS ${axis.name()}")
+            }
+            let direction = match axis.items[1u64] {
+                .Word(word) => word.lower(),
+                _ => fail crs_wkt_err(.InvalidValue, "AXIS ${axis.name()}"),
+            }
+            if direction != "up" && direction != "down" && axis.part(["LENGTHUNIT", "UNIT"]) is .Some(unit) {
+                let factor = crs_wkt_factor(unit)?
+                if axis_unit is .Some(other) && other != factor {
+                    fail crs_wkt_err(.InvalidValue, "AXIS ${axis.name()}")
+                }
+                axis_unit = .Some(factor)
+            }
+            axes.push(CrsAxis { name: axis.name(), direction })
+        }
+    }
+    let metres_per_unit = axis_unit ?? crs_wkt_factor(node.need(["LENGTHUNIT", "UNIT"])?)?
+
+    // In WKT1 the parameters stand beside the method, and in WKT2 both are in a part of their own.
+    let conversion: view CrsWktNode = if old { node } else { node.need(["CONVERSION"])? }
+    let method = conversion.need(["METHOD", "PROJECTION"])?
+    let given = CrsWktParameters { node: conversion, degrees: base_degrees, metres: metres_per_unit, prime_deg }
+    let projection = crs_wkt_projection(method, given)?
+
+    ProjectedCrs {
+        name: node.name(),
+        epsg_code: node.epsg(),
+        datum_name: datum.name(),
+        ellipsoid_name: ellipsoid.name(),
+        semi_major_m,
+        inverse_flattening,
+        prime_meridian_name: prime_name,
+        prime_meridian_deg: prime_deg,
+        method_name: method.name(),
+        projection,
+        metres_per_unit,
+        axes,
+        datum_shift: shift,
+    }
+}
+
+// --- Projections ---
+
+@derive(Copy)
+priv struct CrsWktParameters {
+    node: view CrsWktNode
+    // Units of parameters that have none of their own.
+    degrees: f64
+    metres: f64
+    prime_deg: f64
+}
+
+// The value and part of a parameter with this EPSG number, or with one of these names when it has no
+// number.
+priv fn CrsWktNode.parameter(node: CrsWktNode, code: u32, names: [str]) -> Option<view CrsWktNode> {
+    for i in 0u64..node.items.len() {
+        if node.items[i] is .Node(inner) && inner.keyword == "PARAMETER" {
+            let same = match inner.epsg() {
+                .Some(number) => number == code,
+                .None => crs_wkt_in(crs_wkt_key(inner.name()), names),
+            }
+            if same {
+                return .Some(inner)
+            }
+        }
+    }
+    .None
+}
+
+// The value of a parameter times what its unit is worth.
+priv fn crs_wkt_scaled(parameter: CrsWktNode, unit: f64) -> f64 fails { CrsWktError } {
+    let value = parameter.number(1u64)? * unit
+    if !value.is_finite() {
+        fail crs_wkt_err(.InvalidValue, "PARAMETER ${parameter.name()}")
+    }
+    value
+}
+
+priv fn CrsWktParameters.angle(given: CrsWktParameters, code: u32, names: [str]) -> f64 fails { CrsWktError } {
+    let parameter = given.node.parameter(code, names) ?? {
+        fail crs_wkt_err(.Missing, "PARAMETER ${names[0u64]}")
+    }
+    let unit = match parameter.part(["ANGLEUNIT", "UNIT"]) {
+        .Some(own) => crs_wkt_degrees_per(crs_wkt_factor(own)?),
+        .None => given.degrees,
+    }
+    crs_wkt_scaled(parameter, unit)?
+}
+
+priv fn CrsWktParameters.length(given: CrsWktParameters, code: u32, names: [str]) -> f64 fails { CrsWktError } {
+    let parameter = given.node.parameter(code, names) ?? {
+        fail crs_wkt_err(.Missing, "PARAMETER ${names[0u64]}")
+    }
+    let unit = match parameter.part(["LENGTHUNIT", "UNIT"]) {
+        .Some(own) => crs_wkt_factor(own)?,
+        .None => given.metres,
+    }
+    crs_wkt_scaled(parameter, unit)?
+}
+
+priv fn CrsWktParameters.latitude(given: CrsWktParameters) -> f64 fails { CrsWktError } {
+    given.angle(8801u32, ["latitudeofnaturalorigin", "latitudeoforigin", "latitudeofcenter"])?
+}
+
+// Counted from Greenwich, and brought back into the half circle on both sides of it.
+priv fn CrsWktParameters.longitude(given: CrsWktParameters, code: u32) -> f64 fails { CrsWktError } {
+    let names = [
+        "longitudeofnaturalorigin", "longitudeoffalseorigin", "centralmeridian", "longitudeoforigin", "longitudeofcenter",
+    ]
+    let value = given.angle(code, names)? + given.prime_deg
+    if value > 180.0 && value <= 540.0 {
+        value - 360.0
+    } else if value < -180.0 && value >= -540.0 {
+        value + 360.0
+    } else {
+        value
+    }
+}
+
+priv fn CrsWktParameters.scale(given: CrsWktParameters) -> Option<f64> fails { CrsWktError } {
+    let parameter = given.node.parameter(8805u32, ["scalefactoratnaturalorigin", "scalefactor"]) ?? {
+        return .None
+    }
+    let unit = match parameter.part(["SCALEUNIT", "UNIT"]) {
+        .Some(own) => crs_wkt_factor(own)?,
+        .None => 1.0,
+    }
+    .Some(crs_wkt_scaled(parameter, unit)?)
+}
+
+@derive(Copy)
+priv enum CrsWktMethod {
+    TransverseMercator
+    LambertOne
+    LambertTwo
+    // Esri has one name for both, and the parallels tell which.
+    LambertEsri
+}
+
+priv fn crs_wkt_method(method: CrsWktNode) -> CrsWktMethod fails { CrsWktError } {
+    if method.epsg() is .Some(code) {
+        return match code {
+            9807u32 => .TransverseMercator,
+            9801u32 => .LambertOne,
+            9802u32 => .LambertTwo,
+            _ => fail crs_wkt_err(.UnsupportedMethod, method.name()),
+        }
+    }
+    let key = crs_wkt_key(method.name())
+    // Esri has two more names for transverse Mercator: one for some countries, and one for a formula
+    // that holds farther from the central meridian.
+    if key == "transversemercator" || key == "gausskruger" || key == "transversemercatorcomplex" {
+        .TransverseMercator
+    } else if key == "lambertconicconformal1sp" || key == "lambertconformalconic1sp" {
+        .LambertOne
+    } else if key == "lambertconicconformal2sp" || key == "lambertconformalconic2sp" {
+        .LambertTwo
+    } else if key == "lambertconformalconic" {
+        .LambertEsri
+    } else {
+        fail crs_wkt_err(.UnsupportedMethod, method.name())
+    }
+}
+
+priv fn crs_wkt_projection(method: CrsWktNode, given: CrsWktParameters) -> CrsProjection fails { CrsWktError } {
+    let kind = crs_wkt_method(method)?
+    if kind is .TransverseMercator || kind is .LambertOne {
+        let scale_factor = given.scale()? ?? {
+            fail crs_wkt_err(.Missing, "PARAMETER scalefactor")
+        }
+        let origin_lat_deg = given.latitude()?
+        let origin_lon_deg = given.longitude(8802u32)?
+        let false_easting_m = given.length(8806u32, ["falseeasting"])?
+        let false_northing_m = given.length(8807u32, ["falsenorthing"])?
+        return if kind is .TransverseMercator {
+            .TransverseMercator { origin_lat_deg, origin_lon_deg, scale_factor, false_easting_m, false_northing_m }
+        } else {
+            .LambertOneParallel { origin_lat_deg, origin_lon_deg, scale_factor, false_easting_m, false_northing_m }
+        }
+    }
+
+    let origin_lat_deg = given.angle(8821u32, ["latitudeoffalseorigin", "latitudeoforigin", "latitudeofnaturalorigin", "latitudeofcenter"])?
+    let origin_lon_deg = given.longitude(8822u32)?
+    let first = given.angle(8823u32, ["latitudeof1ststandardparallel", "standardparallel1"])?
+    let easting_m = given.length(8826u32, ["eastingatfalseorigin", "falseeasting"])?
+    let northing_m = given.length(8827u32, ["northingatfalseorigin", "falsenorthing"])?
+    let second_names = ["latitudeof2ndstandardparallel", "standardparallel2"]
+    let second = if kind is .LambertEsri && given.node.parameter(8824u32, second_names) is .None {
+        first
+    } else {
+        given.angle(8824u32, second_names)?
+    }
+    let scale_factor = given.scale()? ?? 1.0
+    if kind is .LambertEsri && first == second && (first - origin_lat_deg).abs() < 1.0e-9 {
+        return .LambertOneParallel {
+            origin_lat_deg,
+            origin_lon_deg,
+            scale_factor,
+            false_easting_m: easting_m,
+            false_northing_m: northing_m,
+        }
+    }
+    // Two parallels and a scale factor on top is another method.
+    if (scale_factor - 1.0).abs() > 1.0e-12 {
+        fail crs_wkt_err(.UnsupportedMethod, "${method.name()} with a scale factor")
+    }
+    .LambertTwoParallels {
+        origin_lat_deg,
+        origin_lon_deg,
+        first_parallel_deg: first,
+        second_parallel_deg: second,
+        origin_easting_m: easting_m,
+        origin_northing_m: northing_m,
+    }
+}
+
+// --- Datum shifts ---
+
+priv fn crs_wkt_towgs84(list: CrsWktNode) -> CrsDatumShift fails { CrsWktError } {
+    let names = ["X", "Y", "Z", "rotation X", "rotation Y", "rotation Z", "scale"]
+    let numbers: Vec<CrsShiftNumber> = []
+    if list.items.len() != 3u64 && list.items.len() != 7u64 {
+        fail crs_wkt_err(.InvalidValue, "TOWGS84")
+    }
+    for i in 0u64..list.items.len() {
+        let unit = if i < 3u64 { "metre" } else if i < 6u64 { "arc-second" } else { "parts per million" }
+        numbers.push(CrsShiftNumber { name: names[i].clone(), value: list.number(i)?, unit })
+    }
+    CrsDatumShift { method: "TOWGS84", numbers, files: [] }
+}
+
+// The shift of a bound system. It is kept as far as it can be read, since the grid works without it.
+priv fn crs_wkt_bound_shift(bound: CrsWktNode) -> Option<CrsDatumShift> {
+    let shift = bound.part(["ABRIDGEDTRANSFORMATION"])?
+    let method = shift.part(["METHOD"])?
+    let numbers: Vec<CrsShiftNumber> = []
+    let files: Vec<str> = []
+    for item in shift.items {
+        if item is .Node(part) {
+            if part.keyword == "PARAMETER" && (try part.number(1u64)) is .Ok(value) {
+                let unit = match part.part(["LENGTHUNIT", "ANGLEUNIT", "SCALEUNIT", "UNIT"]) {
+                    .Some(own) => own.name(),
+                    .None => "",
+                }
+                numbers.push(CrsShiftNumber { name: part.name(), value, unit })
+            } else if part.keyword == "PARAMETERFILE" && part.items.len() > 1u64 && part.items[1u64] is .Text(file) {
+                files.push(file.clone())
+            }
+        }
+    }
+    .Some(CrsDatumShift { method: method.name(), numbers, files })
+}

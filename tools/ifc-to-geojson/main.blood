@@ -6,9 +6,9 @@ namespace ifc_to_geojson
 // feature counts, and every room left without an outline (with its reason) to stderr.
 //
 // Never makes up a place: picks WGS84 UTM automatically for EPSG:32601-32660 and 32701-32760,
-// accepts explicit transverse Mercator (`--tmerc`) or Lambert conformal conic (`--lcc2`, `--lcc1`)
-// parameters or similarity alignment
-// (`--similarity`) for other grids, and requires `--rough` to use rough IFCSITE lat/lon placement.
+// takes other grids from their WKT text (`--crs`) or as numbers of a transverse Mercator (`--tmerc`)
+// or Lambert conformal conic grid (`--lcc2`, `--lcc1`), takes a similarity alignment
+// (`--similarity`), and requires `--rough` to use rough IFCSITE lat/lon placement.
 
 @derive(Eq, Show)
 pub enum CliError {
@@ -31,12 +31,12 @@ priv enum CliEncoding {
 }
 
 /// The options that name a grid, for messages.
-const CLI_GRID_OPTIONS: str = "--epsg, --tmerc, --lcc2 or --lcc1"
+const CLI_GRID_OPTIONS: str = "--crs, --epsg, --tmerc, --lcc2 or --lcc1"
 
-/// A grid from the options or from the file's EPSG code.
-priv enum CliGrid {
-    Tmerc(transfuse.TransverseMercator)
-    Lcc(transfuse.LambertConformalConic)
+/// The grid of `--crs`, with what its text says about it.
+priv struct CliCrs {
+    crs: plasma.ProjectedCrs
+    grid: atrium.MapGrid
 }
 
 priv struct CliArgs {
@@ -49,6 +49,7 @@ priv struct CliArgs {
     rough: bool
     site_id: Option<u64>
     ifc2x3_lon: Option<atrium.Ifc2x3LongitudeSign>
+    crs_path: Option<str>
     epsg: Option<u32>
     tmerc: Option<transfuse.TransverseMercatorParams>
     lcc: Option<transfuse.LambertConformalConic>
@@ -58,7 +59,7 @@ priv struct CliArgs {
 }
 
 priv fn cli_help_text() -> str {
-    "Usage: ifc-to-geojson [OPTIONS] <INPUT.ifc>\n\nConvert IFC floors and rooms into RFC 7946 GeoJSON (WGS84 longitude, latitude).\nWrites GeoJSON to stdout (or -o FILE) and writes CRS/datum info, counts, and any\nrooms left without an outline to stderr.\n\nOptions:\n  -h, --help                 Show this help text\n  -o, --output <FILE>        Write GeoJSON to FILE instead of stdout\n  --decimals <0..15>         Coordinate decimal places (default: 9; 6 is ~10 cm, which\n                             can make narrow shapes cross themselves)\n  --sagitta <METRES>         Max circular-arc deviation in metres (default: 0.01)\n  --grid <METRES>            Step of the grid on which overlapping and touching parts of a\n                             room or floor are joined; corners move to it (default: 0.001)\n  --epsg <CODE>              WGS84 UTM EPSG code (32601..32660 or 32701..32760)\n  --tmerc <A,INV_F,LAT0,LON0,K0,FE,FN>\n                             Transverse Mercator parameters (metres & decimal degrees):\n                             semi_major_m,inv_flattening,origin_lat,origin_lon,scale,false_e,false_n\n  --lcc2 <A,INV_F,LATF,LONF,LAT1,LAT2,EF,NF>\n                             Lambert conformal conic with two standard parallels (metres & degrees):\n                             semi_major_m,inv_flattening,false_origin_lat,false_origin_lon,\n                             parallel_1,parallel_2,easting_at_origin,northing_at_origin\n  --lcc1 <A,INV_F,LAT0,LON0,K0,FE,FN>\n                             Lambert conformal conic with one standard parallel (metres & degrees):\n                             semi_major_m,inv_flattening,origin_lat,origin_lon,scale,false_e,false_n\n  --similarity <TX,TY,ROT_RAD,SCALE>\n                             Caller 2D similarity transform (project metres -> map metres);\n                             must be paired with --epsg, --tmerc, --lcc2 or --lcc1\n  --rough                    Use rough IFCSITE RefLatitude/RefLongitude + TrueNorth placement\n  --site-id <ID>             STEP record #id of IFCSITE when multiple sites carry lat/lon\n  --ifc2x3-lon <east|west>   Longitude positive direction for rough placement on IFC2X3 files\n  --encoding <auto|standard|utf-8|shift-jis>\n                             How names with letters beyond ASCII were written (default: auto)\n  --properties <none|all|NAME,NAME>\n                             Which property sets and quantities of rooms and floors to write,\n                             such as Pset_SpaceCommon (default: none)\n\nPositioning:\n  Without --rough or --similarity, uses the file's IFCMAPCONVERSION. WGS84 UTM codes\n  EPSG:32601-32660 and EPSG:32701-32760 are picked automatically via UtmZone.from_wgs84_epsg;\n  for another transverse Mercator grid pass --tmerc, and for a Lambert conformal conic one\n  --lcc2 or --lcc1. A file without a map conversion fails and lists what position records\n  it does contain unless you pass --rough or --similarity.\n\nGrids in feet:\n  These options take metres, also for a grid in feet, so convert its false easting and\n  northing. Check which foot the grid uses: 1,968,500 US survey feet (1200/3937 m) are\n  600,000 m, and as many international feet (0.3048 m) are 1.2 m less. The file's own\n  eastings and northings stay as they are, in the unit that the file states.\n\nFloors:\n  A floor's outline is the storey's own shape, or else its floor slabs joined, or else its\n  rooms joined; the property outline says which (footprint, slabs or rooms). Openings such\n  as stairwells and shafts stay covered in slabs. Rooms joined are not the whole floor: the\n  walls between them stay open as gaps. Slabs that can't be read are listed on stderr.\n\nNames:\n  Some programs write names in the wrong encoding, so that they come out garbled. With auto,\n  names are read as UTF-8 or Shift-JIS only where the whole file shows that it was written\n  that way, and stderr says so. standard turns this off. utf-8 and shift-jis read every name\n  in that encoding if it can be read in it.\n\nProperty sets:\n  They come out in properties, by set and name. JSON has nowhere to say a unit, so lengths,\n  areas and volumes are in metres, m2 and m3, whatever unit the file uses. All other measures\n  stay as the file has them. Values are passed on unchecked, and some programs write wrong ones.\n\nDatum note:\n  transfuse never shifts between datums, whereas RFC 7946 GeoJSON expects WGS84. For a grid\n  on another datum, output coordinates differ from WGS84 by the datum shift (well under a\n  metre for many modern datums, around 100 m for others such as the British National Grid).\n"
+    "Usage: ifc-to-geojson [OPTIONS] <INPUT.ifc>\n\nConvert IFC floors and rooms into RFC 7946 GeoJSON (WGS84 longitude, latitude).\nWrites GeoJSON to stdout (or -o FILE) and writes CRS/datum info, counts, and any\nrooms left without an outline to stderr.\n\nOptions:\n  -h, --help                 Show this help text\n  -o, --output <FILE>        Write GeoJSON to FILE instead of stdout\n  --decimals <0..15>         Coordinate decimal places (default: 9; 6 is ~10 cm, which\n                             can make narrow shapes cross themselves)\n  --sagitta <METRES>         Max circular-arc deviation in metres (default: 0.01)\n  --grid <METRES>            Step of the grid on which overlapping and touching parts of a\n                             room or floor are joined; corners move to it (default: 0.001)\n  --crs <FILE>               File with the WKT text of the grid, such as a .prj file: transverse\n                             Mercator or Lambert conformal conic, in WKT2, GDAL's or Esri's WKT1\n  --epsg <CODE>              WGS84 UTM EPSG code (32601..32660 or 32701..32760)\n  --tmerc <A,INV_F,LAT0,LON0,K0,FE,FN>\n                             Transverse Mercator parameters (metres & decimal degrees):\n                             semi_major_m,inv_flattening,origin_lat,origin_lon,scale,false_e,false_n\n  --lcc2 <A,INV_F,LATF,LONF,LAT1,LAT2,EF,NF>\n                             Lambert conformal conic with two standard parallels (metres & degrees):\n                             semi_major_m,inv_flattening,false_origin_lat,false_origin_lon,\n                             parallel_1,parallel_2,easting_at_origin,northing_at_origin\n  --lcc1 <A,INV_F,LAT0,LON0,K0,FE,FN>\n                             Lambert conformal conic with one standard parallel (metres & degrees):\n                             semi_major_m,inv_flattening,origin_lat,origin_lon,scale,false_e,false_n\n  --similarity <TX,TY,ROT_RAD,SCALE>\n                             Caller 2D similarity transform (project metres -> map metres);\n                             must be paired with --crs, --epsg, --tmerc, --lcc2 or --lcc1\n  --rough                    Use rough IFCSITE RefLatitude/RefLongitude + TrueNorth placement\n  --site-id <ID>             STEP record #id of IFCSITE when multiple sites carry lat/lon\n  --ifc2x3-lon <east|west>   Longitude positive direction for rough placement on IFC2X3 files\n  --encoding <auto|standard|utf-8|shift-jis>\n                             How names with letters beyond ASCII were written (default: auto)\n  --properties <none|all|NAME,NAME>\n                             Which property sets and quantities of rooms and floors to write,\n                             such as Pset_SpaceCommon (default: none)\n\nPositioning:\n  Without --rough or --similarity, uses the file's IFCMAPCONVERSION. WGS84 UTM codes\n  EPSG:32601-32660 and EPSG:32701-32760 are picked automatically via UtmZone.from_wgs84_epsg;\n  for another grid pass its text with --crs, or its numbers with --tmerc, --lcc2 or --lcc1.\n  GIS programs write the text, and so does: gdalsrsinfo -o wkt2 EPSG:2154\n  A file without a map conversion fails and lists what position records it does contain\n  unless you pass --rough or --similarity.\n\nGrids in feet:\n  --crs reads the grid's unit from the text. --tmerc, --lcc2 and --lcc1 take metres, also for\n  a grid in feet, so convert its false easting and northing. Check which foot the grid uses:\n  1,968,500 US survey feet (1200/3937 m) are 600,000 m, and as many international feet\n  (0.3048 m) are 1.2 m less. The file's own eastings and northings stay as they are, in the\n  unit that the file states.\n\nFloors:\n  A floor's outline is the storey's own shape, or else its floor slabs joined, or else its\n  rooms joined; the property outline says which (footprint, slabs or rooms). Openings such\n  as stairwells and shafts stay covered in slabs. Rooms joined are not the whole floor: the\n  walls between them stay open as gaps. Slabs that can't be read are listed on stderr.\n\nNames:\n  Some programs write names in the wrong encoding, so that they come out garbled. With auto,\n  names are read as UTF-8 or Shift-JIS only where the whole file shows that it was written\n  that way, and stderr says so. standard turns this off. utf-8 and shift-jis read every name\n  in that encoding if it can be read in it.\n\nProperty sets:\n  They come out in properties, by set and name. JSON has nowhere to say a unit, so lengths,\n  areas and volumes are in metres, m2 and m3, whatever unit the file uses. All other measures\n  stay as the file has them. Values are passed on unchecked, and some programs write wrong ones.\n\nDatum note:\n  transfuse never shifts between datums, whereas RFC 7946 GeoJSON expects WGS84. For a grid\n  on another datum, output coordinates differ from WGS84 by the datum shift (well under a\n  metre for many modern datums, around 100 m for others such as the British National Grid).\n"
 }
 
 priv fn cli_parse_csv_f64s(raw: str, expected: u64, flag: str) -> Vec<f64> fails { CliError } {
@@ -148,6 +149,7 @@ priv fn cli_parse_args(argv: [str]) -> CliArgs fails { CliError } {
     let rough = false
     let site_id: Option<u64> = .None
     let ifc2x3_lon: Option<atrium.Ifc2x3LongitudeSign> = .None
+    let crs_path: Option<str> = .None
     let epsg: Option<u32> = .None
     let tmerc: Option<transfuse.TransverseMercatorParams> = .None
     let lcc: Option<transfuse.LambertConformalConic> = .None
@@ -260,6 +262,12 @@ priv fn cli_parse_args(argv: [str]) -> CliArgs fails { CliError } {
             }
             properties = cli_parse_properties(argv[i + 1u64])?
             i += 2u64
+        } else if arg == "--crs" {
+            if i + 1u64 >= n {
+                fail CliError.Usage("--crs requires a file with the grid's WKT text, such as a .prj file")
+            }
+            crs_path = .Some(argv[i + 1u64].clone())
+            i += 2u64
         } else if arg == "--epsg" {
             if i + 1u64 >= n {
                 fail CliError.Usage("--epsg requires an EPSG code (32601..32660 or 32701..32760)")
@@ -332,11 +340,17 @@ priv fn cli_parse_args(argv: [str]) -> CliArgs fails { CliError } {
         if input_path is .None {
             fail CliError.Usage("missing input IFC file path (try --help)")
         }
-        let has_grid = epsg is .Some(_) || tmerc is .Some(_) || lcc is .Some(_)
+        let grids = 0u64
+        for given in [crs_path is .Some(_), epsg is .Some(_), tmerc is .Some(_), lcc is .Some(_)] {
+            if given {
+                grids += 1u64
+            }
+        }
+        let has_grid = grids > 0u64
         if rough && (similarity is .Some(_) || has_grid) {
             fail CliError.Usage("--rough cannot be combined with --similarity, ${CLI_GRID_OPTIONS}")
         }
-        if (epsg is .Some(_) && tmerc is .Some(_)) || (lcc is .Some(_) && (epsg is .Some(_) || tmerc is .Some(_))) {
+        if grids > 1u64 {
             fail CliError.Usage("specify at most one of ${CLI_GRID_OPTIONS}")
         }
         if similarity is .Some(_) && !has_grid {
@@ -354,6 +368,7 @@ priv fn cli_parse_args(argv: [str]) -> CliArgs fails { CliError } {
         rough,
         site_id,
         ifc2x3_lon,
+        crs_path,
         epsg,
         tmerc,
         lcc,
@@ -367,14 +382,14 @@ priv fn cli_build_explicit_projection(
     epsg: Option<u32>,
     tmerc: Option<transfuse.TransverseMercatorParams>,
     lcc: Option<transfuse.LambertConformalConic>,
-) -> Option<CliGrid> fails { CliError } {
+) -> Option<atrium.MapGrid> fails { CliError } {
     if epsg is .Some(code) {
         let u = try {
             transfuse.UtmZone.from_wgs84_epsg(code)?
         } catch {
-            _ => fail CliError.Projection("EPSG:${code} is not a WGS84 UTM zone (32601..32660 or 32701..32760); pass --tmerc, --lcc2 or --lcc1 instead")
+            _ => fail CliError.Projection("EPSG:${code} is not a WGS84 UTM zone (32601..32660 or 32701..32760); pass --crs, --tmerc, --lcc2 or --lcc1 instead")
         }
-        return .Some(CliGrid.Tmerc(u.projection()))
+        return .Some(atrium.MapGrid.Tmerc(u.projection()))
     }
     if tmerc is .Some(params) {
         let tm = try {
@@ -382,10 +397,10 @@ priv fn cli_build_explicit_projection(
         } catch {
             e => fail CliError.Projection("invalid --tmerc parameters: ${std.text.show(e)}")
         }
-        return .Some(CliGrid.Tmerc(tm))
+        return .Some(atrium.MapGrid.Tmerc(tm))
     }
     if lcc is .Some(l) {
-        return .Some(CliGrid.Lcc(l.clone()))
+        return .Some(atrium.MapGrid.Lcc(l.clone()))
     }
     .None
 }
@@ -396,7 +411,7 @@ priv fn cli_other_grid_text(crs_label: str, map_pos: plasma.IfcMapPosition) -> s
     if map_pos.map_conversion is .Some(mc) && mc.target_crs.geodetic_datum is .Some(d) {
         datum_label = d.clone()
     }
-    let text = "the file's grid '${crs_label}' (datum: ${datum_label}) is not WGS84 UTM (EPSG:32601..32660 / 32701..32760). If it is another transverse Mercator grid, pass its numbers with --tmerc, or if it is a Lambert conformal conic one, with --lcc2 or --lcc1."
+    let text = "the file's grid '${crs_label}' (datum: ${datum_label}) is not WGS84 UTM (EPSG:32601..32660 / 32701..32760). If it is a transverse Mercator or Lambert conformal conic grid, pass a file with its WKT text, such as a .prj file, with --crs. Or pass its numbers with --tmerc, --lcc2 or --lcc1."
     if cli_never_placed(map_pos) {
         text = "${text} ${CLI_NEVER_PLACED}"
     }
@@ -419,6 +434,7 @@ priv fn cli_never_placed(map_pos: plasma.IfcMapPosition) -> bool {
 
 priv fn cli_resolve_position(
     args: CliArgs,
+    crs: Option<CliCrs>,
     map_pos: plasma.IfcMapPosition,
 ) -> atrium.PositionSource fails { CliError } {
     if args.rough {
@@ -428,15 +444,18 @@ priv fn cli_resolve_position(
         }
     }
 
-    let explicit_proj = cli_build_explicit_projection(args.epsg, args.tmerc, args.lcc)?
+    let explicit_proj = match crs {
+        .Some(given) => Option.Some(given.grid.clone()),
+        .None => cli_build_explicit_projection(args.epsg, args.tmerc, args.lcc)?,
+    }
 
     if args.similarity is .Some(sim) {
         let proj = explicit_proj ?? {
             fail CliError.Usage("--similarity requires ${CLI_GRID_OPTIONS}")
         }
         return match move proj {
-            CliGrid.Tmerc(projection) => atrium.PositionSource.Caller { transform: sim, projection },
-            CliGrid.Lcc(projection) => atrium.PositionSource.CallerLcc { transform: sim, projection },
+            atrium.MapGrid.Tmerc(projection) => atrium.PositionSource.Caller { transform: sim, projection },
+            atrium.MapGrid.Lcc(projection) => atrium.PositionSource.CallerLcc { transform: sim, projection },
         }
     }
 
@@ -464,7 +483,7 @@ priv fn cli_resolve_position(
                         fail CliError.Projection(cli_other_grid_text(crs_label, map_pos))
                     }
                 }
-                CliGrid.Tmerc(u.projection())
+                atrium.MapGrid.Tmerc(u.projection())
             }
             .None => {
                 let crs_label = mc.target_crs.name ?? "<unnamed>"
@@ -474,8 +493,8 @@ priv fn cli_resolve_position(
     }
 
     match move proj {
-        CliGrid.Tmerc(projection) => atrium.PositionSource.MapConversion { projection },
-        CliGrid.Lcc(projection) => atrium.PositionSource.MapConversionLcc { projection },
+        atrium.MapGrid.Tmerc(projection) => atrium.PositionSource.MapConversion { projection },
+        atrium.MapGrid.Lcc(projection) => atrium.PositionSource.MapConversionLcc { projection },
     }
 }
 
@@ -585,7 +604,18 @@ priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { C
         e => fail CliError.MapPos(e)
     }
 
-    let pos_source = cli_resolve_position(args, map_pos)?
+    let crs: Option<CliCrs> = match args.crs_path {
+        .Some(crs_path) => {
+            let crs_bytes = try {
+                std.sys.Fs.read(crs_path)?
+            } catch {
+                e => fail CliError.Io("failed to read '${crs_path}': ${std.text.show(e)}")
+            }
+            .Some(cli_read_crs(crs_bytes.view_of(), crs_path)?)
+        }
+        .None => .None,
+    }
+    let pos_source = cli_resolve_position(args, crs, map_pos)?
 
     let result = try {
         atrium.ifc_to_geojson(step, args.sagitta_m, args.grid_m, pos_source, args.decimals, args.properties)?
@@ -612,10 +642,17 @@ priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { C
     }
 
     // Write CRS/datum info, counts, and rooms without outlines to stderr.
+    if crs is .Some(given) {
+        for note in cli_crs_notes(given.crs, args.similarity is .None, map_pos) {
+            std.sys.Stdio.eprintln(note)
+        }
+    }
     if result.position_label == "map_conversion" {
-        let crs_text = result.map_crs_name ?? "<unnamed>"
-        let datum_text = result.map_crs_datum ?? "<unspecified>"
-        std.sys.Stdio.eprintln("grid: ${crs_text} | datum: ${datum_text}")
+        if crs is .None {
+            let crs_text = result.map_crs_name ?? "<unnamed>"
+            let datum_text = result.map_crs_datum ?? "<unspecified>"
+            std.sys.Stdio.eprintln("grid: ${crs_text} | datum: ${datum_text}")
+        }
         if cli_never_placed(map_pos) {
             std.sys.Stdio.eprintln("warning: ${CLI_NEVER_PLACED}")
         }
@@ -650,6 +687,69 @@ priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { C
 }
 
 /// What didn't come out of the property sets.
+/// Reads the text of `--crs` and makes its grid.
+priv fn cli_read_crs(bytes: [u8], path: str) -> CliCrs fails { CliError } {
+    // Only names have letters beyond ASCII. Old files have them in the encoding of their country, which
+    // nothing in the file tells, so there they become question marks.
+    let text = match try std.text.from_utf8_slice(bytes) {
+        .Ok(text) => text,
+        .Err(_) => {
+            let plain: Vec<u8> = []
+            for b in bytes {
+                plain.push(if b < 128u8 { b } else { '?' })
+            }
+            (try std.text.from_utf8(plain)).ok() ?? ""
+        }
+    }
+    let crs = try { plasma.read_crs_wkt(text)? } catch {
+        e => fail CliError.Projection("--crs: '${path}' ${cli_crs_error_text(e)}")
+    }
+    let grid = try { atrium.map_grid_from_crs(crs)? } catch {
+        e => fail CliError.Projection("--crs: the numbers of '${crs.name}' in '${path}' make no grid: ${std.text.show(e)}")
+    }
+    CliCrs { crs, grid }
+}
+
+/// What is wrong with the text of `--crs`, to go after the file's name.
+priv fn cli_crs_error_text(e: plasma.CrsWktError) -> str {
+    let place = match e.at {
+        .Some(at) => ", at byte ${at}",
+        .None => "",
+    }
+    match e.kind {
+        plasma.CrsWktErrorKind.Syntax => "is no WKT text of a coordinate system${place}",
+        plasma.CrsWktErrorKind.TooDeep => "has too many brackets inside each other${place}",
+        plasma.CrsWktErrorKind.Geographic => "has latitudes and longitudes ('${e.detail}') and no map grid, so it can't place a building",
+        plasma.CrsWktErrorKind.NotProjected => "holds no map grid, but ${e.detail}",
+        plasma.CrsWktErrorKind.UnsupportedMethod => "has the projection '${e.detail}'; this program has transverse Mercator and Lambert conformal conic",
+        plasma.CrsWktErrorKind.Missing => "lacks ${e.detail}",
+        plasma.CrsWktErrorKind.InvalidValue => "has a value that can't be right: ${e.detail}",
+    }
+}
+
+/// The grid that `--crs` gave, and what the user has to know about it.
+priv fn cli_crs_notes(crs: plasma.ProjectedCrs, uses_file: bool, map_pos: plasma.IfcMapPosition) -> Vec<str> {
+    let code = match crs.epsg_code {
+        .Some(number) => " (EPSG:${number})",
+        .None => "",
+    }
+    let notes: Vec<str> = ["grid: ${crs.name}${code} | datum: ${crs.datum_name} | from --crs"]
+    if uses_file && map_pos.map_conversion is .Some(mc) && mc.target_crs.epsg_code is .Some(own) && crs.epsg_code is .Some(given) && own != given {
+        notes.push("warning: the IFC file's map conversion is for EPSG:${own}, and --crs gave EPSG:${given}, which was used")
+    }
+    if !crs.is_east_north() {
+        let order = ""
+        for axis in crs.axes {
+            order = if order == "" { axis.direction.clone() } else { "${order}, ${axis.direction}" }
+        }
+        notes.push("note: the grid's axes are ${order}. The IFC file's eastings and northings were still taken as east and north")
+    }
+    if crs.datum_shift is .Some(shift) {
+        notes.push("note: the grid's text has a datum shift (${shift.method}), which was not applied")
+    }
+    notes
+}
+
 priv fn cli_property_notes(report: atrium.PropertyReport) -> Vec<str> {
     let notes: Vec<str> = []
     for name in report.unknown_sets {

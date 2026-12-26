@@ -1,9 +1,9 @@
 ---
 id: A-36
 title: Take the map grid from the text that GIS programs write
-status: claimed
+status: done
 waits_on:
-agent: Claude Code, 2026-12-26T10:43Z
+agent: Claude Code, 2026-12-26T11:07Z
 ---
 
 # A-36: Read a coordinate system from its text

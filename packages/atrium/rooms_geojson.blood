@@ -402,20 +402,14 @@ pub fn write_rooms_geojson(
 
 // --- Internal coordinate projector & GeoJSON builders ---
 
-/// A grid of either projection, so that the positioning code is written once.
-priv enum GridProjection {
-    Tmerc(transfuse.TransverseMercator)
-    Lcc(transfuse.LambertConformalConic)
-}
-
 /// `PositionSource` with the kind of positioning and the kind of projection apart.
 priv enum GridPosition {
     MapConversion {
-        projection: GridProjection
+        projection: MapGrid
     }
     Caller {
         transform: transfuse.Similarity2D
-        projection: GridProjection
+        projection: MapGrid
     }
     RoughSite {
         site_id: Option<u64>
@@ -426,18 +420,18 @@ priv enum GridPosition {
 priv fn geojson_grid_position(position: PositionSource) -> GridPosition {
     match position {
         PositionSource.MapConversion { projection } => GridPosition.MapConversion {
-            projection: GridProjection.Tmerc(projection),
+            projection: MapGrid.Tmerc(projection),
         },
         PositionSource.MapConversionLcc { projection } => GridPosition.MapConversion {
-            projection: GridProjection.Lcc(projection),
+            projection: MapGrid.Lcc(projection),
         },
         PositionSource.Caller { transform, projection } => GridPosition.Caller {
             transform,
-            projection: GridProjection.Tmerc(projection),
+            projection: MapGrid.Tmerc(projection),
         },
         PositionSource.CallerLcc { transform, projection } => GridPosition.Caller {
             transform,
-            projection: GridProjection.Lcc(projection),
+            projection: MapGrid.Lcc(projection),
         },
         PositionSource.RoughSite { site_id, ifc2x3_longitude } => GridPosition.RoughSite {
             site_id,
@@ -447,16 +441,16 @@ priv fn geojson_grid_position(position: PositionSource) -> GridPosition {
 }
 
 priv fn geojson_inverse(
-    projection: GridProjection,
+    projection: MapGrid,
     coord: transfuse.ProjectedCoord,
 ) -> transfuse.GeoCoord fails { GeoJsonExportError } {
     match projection {
-        GridProjection.Tmerc(tm) => try {
+        MapGrid.Tmerc(tm) => try {
             tm.inverse(coord)?
         } catch {
             e => fail GeoJsonExportError.Projection(e)
         },
-        GridProjection.Lcc(lcc) => try {
+        MapGrid.Lcc(lcc) => try {
             lcc.inverse(coord)?
         } catch {
             e => fail GeoJsonExportError.LccProjection(e)
@@ -475,11 +469,11 @@ priv enum ResolvedProjectorKind {
         factor_y: f64
         project_unit_m: f64
         map_unit_m: f64
-        projection: GridProjection
+        projection: MapGrid
     }
     CallerSim {
         transform: transfuse.Similarity2D
-        projection: GridProjection
+        projection: MapGrid
     }
     Rough {
         origin_x_m: f64
