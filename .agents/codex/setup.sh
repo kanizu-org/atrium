@@ -64,6 +64,7 @@ grep -qsF .atrium-env "$HOME/.bashrc" || printf '\n. "$HOME/.atrium-env"\n' >> "
 # Only for checking results. Nothing in the repository may import or need them.
 checks="$HOME/atrium-checks"
 [ -x "$checks/bin/pip" ] || python3 -m venv --clear "$checks" || {
+  as_root apt-get update -qq
   as_root apt-get install -y -qq python3-venv >/dev/null
   python3 -m venv --clear "$checks"
 }
