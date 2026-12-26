@@ -1,9 +1,9 @@
 ---
 id: A-22
 title: atrium gives floors an outline, and rooms that are stored as meshes too
-status: waiting
+status: claimed
 waits_on: A-19, A-20, A-21
-agent:
+agent: Claude Code, 2026-12-26T07:35Z
 ---
 
 # A-22: Outlines for floors and mesh rooms
