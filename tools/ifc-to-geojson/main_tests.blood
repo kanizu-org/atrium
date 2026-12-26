@@ -282,11 +282,23 @@ test "ifc-to-geojson joins on a grid of 1 mm unless told otherwise" {
 }
 
 test "ifc-to-geojson says what the floors leave out" {
-    assert cli_floor_notes(0u64, 0u64, 0u64).is_empty()
-    let both = cli_floor_notes(3u64, 2u64, 1u64)
+    assert cli_floor_notes(0u64, 0u64, 0u64, 0.6).is_empty()
+    let both = cli_floor_notes(3u64, 2u64, 1u64, 0.0)
     assert both.len() == 2u64
     assert both[0u64].contains("3 floor(s)") && both[0u64].contains("2 opening(s) in them, such as stairwells and shafts, were cut out")
     assert both[1u64].contains("1 floor(s)") && both[1u64].contains("walls are left out as gaps")
+    let closed = cli_floor_notes(0u64, 0u64, 1u64, 0.6)
+    assert closed.len() == 1u64 && closed[0u64].contains("gaps up to 0.6 m") && closed[0u64].contains("outer walls are missing")
+}
+
+test "ifc-to-geojson takes the width of the gaps to close" {
+    assert cli_parse_args(["in.ifc"])?.close_gaps_m == 0.6
+    assert cli_parse_args(["--close-gaps", "0", "in.ifc"])?.close_gaps_m == 0.0
+    assert cli_parse_args(["--close-gaps", "0.25", "in.ifc"])?.close_gaps_m == 0.25
+    for bad in ["-0.1", "nan", "inf", "wide"] {
+        assert (try cli_parse_args(["--close-gaps", bad.clone(), "in.ifc"])).err() is .Some(CliError.Usage(_))
+    }
+    assert (try cli_parse_args(["in.ifc", "--close-gaps"])).err() is .Some(CliError.Usage(_))
 }
 
 test "ifc-to-geojson takes names of property sets and says which ones no room has" {

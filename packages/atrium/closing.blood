@@ -1,0 +1,60 @@
+namespace atrium
+
+// Closes the gaps that walls leave between the rooms of a floor.
+//
+// The rooms grow by half the width of a gap, so that two with a wall between them meet, and then shrink by
+// as much. What was a gap stays filled, and all other sides go back to where they were.
+
+// How far a corner of the grown rooms may reach from the corner that it belongs to, in multiples of the
+// distance. Sharper corners, of less than about 23 degrees, are cut off there, which can leave a notch.
+const CLOSING_MITRE_LIMIT: f64 = 5.0
+
+// The grid while the rooms grow and shrink is this many times as fine as the caller's. A side of a few cells
+// turns when it snaps, and the mitred corners at its ends would move with it.
+const CLOSING_FINER: f64 = 4096.0
+
+// The polygons joined, with gaps up to `width_m` filled.
+priv fn close_polygons(polygons: [RoomPolygon2D], width_m: f64, grid_m: f64) -> Vec<RoomPolygon2D>
+    fails { marrow.BufferError, marrow.OverlayError, marrow.UnionError }
+{
+    let rooms = flat_areas()
+    flat_push(mut rooms, polygons)
+    if rooms.points.is_empty() {
+        return []
+    }
+    // Buildings can stand thousands of kilometres from zero, which is too far for the fine grid.
+    let from = marrow.Point2 {
+        x: (rooms.points[0u64].x / grid_m).round() * grid_m,
+        y: (rooms.points[0u64].y / grid_m).round() * grid_m,
+    }
+    for p in mut rooms.points {
+        p = marrow.Point2 { x: p.x - from.x, y: p.y - from.y }
+    }
+
+    let fine_m = grid_m / CLOSING_FINER
+    let corners = marrow.CornerStyle.Mitre { limit: CLOSING_MITRE_LIMIT }
+    let grown = marrow.buffer_areas(rooms.points, rooms.ring_ends, rooms.area_ends, width_m / 2.0, corners, fine_m)?
+    let closed = marrow.buffer_areas(grown.points, grown.ring_ends, grown.area_ends, -width_m / 2.0, corners, fine_m)?
+
+    // The tip of a sharp nook can reach across a small room that stands farther back in it. Then the rooms
+    // go in again. What only rounding leaves out is thinner than half a cell of the caller's grid, and
+    // vanishes here.
+    let out = marrow.difference_areas(rooms.points, rooms.ring_ends, rooms.area_ends, closed.points, closed.ring_ends, closed.area_ends, fine_m)?
+    let lost = marrow.buffer_areas(out.points, out.ring_ends, out.area_ends, -grid_m / 4.0, corners, fine_m)?
+    let all = FlatAreas { points: closed.points.clone(), ring_ends: closed.ring_ends.clone(), area_ends: closed.area_ends.clone() }
+    if !lost.area_ends.is_empty() {
+        let points = all.points.len()
+        let rings = all.ring_ends.len()
+        all.points.append_copy(rooms.points)
+        for end in rooms.ring_ends {
+            all.ring_ends.push(points + end)
+        }
+        for end in rooms.area_ends {
+            all.area_ends.push(rings + end)
+        }
+    }
+    for p in mut all.points {
+        p = marrow.Point2 { x: p.x + from.x, y: p.y + from.y }
+    }
+    joined_polygons(marrow.union_areas(all.points, all.ring_ends, all.area_ends, grid_m)?)
+}

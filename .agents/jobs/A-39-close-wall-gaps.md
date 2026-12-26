@@ -1,9 +1,9 @@
 ---
 id: A-39
 title: Floors made from rooms have no gaps at the walls
-status: claimed
+status: done
 waits_on: A-37, A-38
-agent: Claude Code, 2026-12-26T10:43Z
+agent: Claude Code, 2026-12-26T13:35Z
 ---
 
 # A-39: Close the gaps at the walls

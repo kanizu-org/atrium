@@ -19,7 +19,8 @@ pub enum OutlineSource {
     Mesh
     /// A floor's slabs, joined.
     Slabs
-    /// A floor's rooms, joined. The walls between them are missing.
+    /// A floor's rooms, joined. The outer walls are missing, and those between the rooms unless
+    /// `Floor.gaps_closed_m` says that the gaps are closed.
     Rooms
 }
 
@@ -45,6 +46,7 @@ priv struct OutlineOptions {
     metres_per_unit: f64
     grid_m: f64
     layer_step_m: f64
+    close_gaps_m: f64
 }
 
 /// Joins polygons that overlap or touch, on a square grid of `grid_m` metres.

@@ -96,10 +96,10 @@ test "openings follow the layers of a floor" {
 
     // The caller says how far apart layers may lie.
     let file = outline_test_file("IFC2X3", CUT_TEST_METRES, "$$", "${raw}${screed}${outline_test_contained("#100,#200")}")?
-    assert outline_test_show(read_building_rooms(file, 0.01, 0.001, 0.05)?.floors[0u64].shape) == CUT_TEST_HOLED
-    assert outline_test_show(read_building_rooms(file, 0.01, 0.001, 0.1)?.floors[0u64].shape) == CUT_TEST_WHOLE
+    assert outline_test_show(read_building_rooms(file, 0.01, 0.001, 0.05, 0.0)?.floors[0u64].shape) == CUT_TEST_HOLED
+    assert outline_test_show(read_building_rooms(file, 0.01, 0.001, 0.1, 0.0)?.floors[0u64].shape) == CUT_TEST_WHOLE
     for bad in [-0.1f64, std.f64.NAN, std.f64.INFINITY] {
-        assert (try read_building_rooms(file, 0.01, 0.001, bad)).err() is .Some(RoomsError.InvalidOptions { .. })
+        assert (try read_building_rooms(file, 0.01, 0.001, bad, 0.0)).err() is .Some(RoomsError.InvalidOptions { .. })
     }
 }
 

@@ -97,13 +97,17 @@ pub struct Floor {
     /// - Slabs are those that `IFCRELCONTAINEDINSPATIALSTRUCTURE` ties to the storey, without roofs
     ///   and landings. **Openings that go right through are cut out**, such as stairwells and shafts,
     ///   unless something fills them or another layer of the floor covers them.
-    /// - **Rooms joined are not the floor**: the walls between them stay open as gaps.
+    /// - **Rooms joined are not the floor**: its outer walls are missing, so it ends at the inside of the
+    ///   facade. The walls between the rooms are gaps, unless the caller has them closed.
     pub shape: RoomShape
     /// Slabs, parts of slabs, openings, or a shape of the storey's own that couldn't be read. The outline
     /// is made without them. Openings that would take the whole floor away are here too.
     pub unused_shapes: Vec<UnusedShape>
     /// How many openings were cut out of the slabs.
     pub cut_openings: u64
+    /// Up to which width gaps between the rooms were closed, if the outline is made of rooms and the
+    /// caller asked for it.
+    pub gaps_closed_m: Option<f64>
 }
 
 /// All floors and rooms extracted from an IFC file in project coordinates (metres).
@@ -125,7 +129,7 @@ pub struct BuildingRooms {
 /// What went wrong when extracting floors and rooms from an IFC `StepFile`.
 @derive(Eq, Show)
 pub enum RoomsError {
-    /// `max_arc_sagitta_m` or `join_grid_m` was NaN, infinite, or not above zero, or `layer_step_m` was NaN,
+    /// `max_arc_sagitta_m` or `join_grid_m` was NaN, infinite, or not above zero, or `layer_step_m` or `close_gaps_m` was NaN,
     /// infinite, or below zero.
     InvalidOptions { detail: str }
     /// Reading the IFC schema version, project units, or spatial tree failed.
@@ -147,6 +151,11 @@ pub enum RoomsError {
 ///   on it, such as a screed, in **metres** (finite and not negative; no default, for example `0.5`). An
 ///   opening in the lower slab stays covered where such a layer has no opening. A slab that lies higher,
 ///   such as the ceiling, doesn't cover it.
+/// - `close_gaps_m`: in a floor that is made of its rooms, gaps up to this width are filled, in **metres**
+///   (finite and not negative; no default, for example `0.6`, which is wider than nearly all walls). `0`
+///   leaves them. Two wings that stand closer than this grow together, and a light shaft or hall without a
+///   room that is narrower fills up. Corners are mitred up to 5 times half the width, so a nook sharper than
+///   23 degrees, or beside a round room, can keep a small notch. No room ever loses anything.
 /// - Output coordinates and heights are in the project geometry context's X/Y/Z axes in **metres**.
 /// - A room whose shape is missing or unsupported remains in the list with
 ///   `RoomShape.Missing { reason }` rather than failing the whole file.
@@ -156,6 +165,7 @@ pub fn read_building_rooms(
     max_arc_sagitta_m: f64,
     join_grid_m: f64,
     layer_step_m: f64,
+    close_gaps_m: f64,
 ) -> BuildingRooms fails { RoomsError } {
     if !max_arc_sagitta_m.is_finite() || max_arc_sagitta_m <= 0.0 {
         fail RoomsError.InvalidOptions { detail: "max_arc_sagitta_m must be finite and > 0" }
@@ -165,6 +175,9 @@ pub fn read_building_rooms(
     }
     if !layer_step_m.is_finite() || layer_step_m < 0.0 {
         fail RoomsError.InvalidOptions { detail: "layer_step_m must be finite and >= 0" }
+    }
+    if !close_gaps_m.is_finite() || close_gaps_m < 0.0 {
+        fail RoomsError.InvalidOptions { detail: "close_gaps_m must be finite and >= 0" }
     }
 
     let structure = try {
@@ -187,6 +200,7 @@ pub fn read_building_rooms(
         metres_per_unit: m_per_unit,
         grid_m: join_grid_m,
         layer_step_m,
+        close_gaps_m,
     }
 
     // Track nearest ancestor storey index and nearest ancestor site record id for every spatial element.
@@ -228,6 +242,7 @@ pub fn read_building_rooms(
                 shape: RoomShape.Missing { reason: "no_slabs_or_rooms" },
                 unused_shapes: [],
                 cut_openings: 0u64,
+                gaps_closed_m: .None,
             })
         } else {
             if inherited_floor is .Some(f_idx) {
@@ -363,6 +378,17 @@ priv fn outline_floors(
                 }
             }
             shape = outline_join(OutlineSource.Rooms, polygons, lowest, .None, options.grid_m)
+            if options.close_gaps_m > 0.0 && shape is RoomShape.Outline(o) {
+                let closed: Option<Vec<RoomPolygon2D>> = try close_polygons(polygons, options.close_gaps_m, options.grid_m)
+                if closed is .Some(closed) && !closed.is_empty() {
+                    shape = RoomShape.Outline(RoomOutline {
+                        source: o.source, polygons: closed, lowest_height_m: lowest, highest_height_m: .None,
+                    })
+                    floors[i].gaps_closed_m = .Some(options.close_gaps_m)
+                } else {
+                    sum.unused.push(unused_shape(file, floors[i].id, "gaps_not_closed"))
+                }
+            }
         }
         if shape is RoomShape.Outline(_) {
             floors[i].shape = shape
