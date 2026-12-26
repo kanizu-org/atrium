@@ -1,0 +1,32 @@
+{
+  "target": "`triangulate`",
+  "summary": "cuts a polygon with holes into triangles",
+  "blood": {
+    "package": "packages/fibrin",
+    "source": "triangulate.blood",
+    "tests": "triangulate_tests.blood",
+    "words": {
+      "signature": "triangulate_with(points: [GridPoint], ring_ends: [u64], spots: [GridPoint]) -> Vec<Triangle> fails { MeshError }"
+    },
+    "acceptance": "packages/fibrin/triangulate_acceptance_tests.blood",
+    "change_acceptance": "compare/mesh/change/spots_tests.blood",
+    "edit": [
+      "    let middle = lo + (hi - lo) / 2\n    let left = w.join_all",
+      "    let middle = lo + (hi - lo) / (1 + 1)\n    let left = w.join_all"
+    ]
+  },
+  "rust": {
+    "package": "compare/mesh/rust",
+    "source": "src/lib.rs",
+    "tests": "tests/mesh.rs",
+    "words": {
+      "signature": "triangulate_with(points: &[GridPoint], ring_ends: &[usize], spots: &[GridPoint]) -> Result<Vec<Triangle>, MeshError>"
+    },
+    "acceptance": "compare/mesh/rust/tests/acceptance.rs",
+    "change_acceptance": "compare/mesh/change/spots.rs",
+    "edit": [
+      "        let middle = lo + (hi - lo) / 2;\n        let left = self.join_all",
+      "        let middle = lo + (hi - lo) / (1 + 1);\n        let left = self.join_all"
+    ]
+  }
+}

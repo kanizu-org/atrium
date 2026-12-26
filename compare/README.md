@@ -22,6 +22,35 @@ Kanizu is compared on results, speed and size only. Its code is older, does more
 | `plasma` WKB geometry | Read and write OGC ISO WKB and PostGIS EWKB geometry | [`wkb/`](wkb/README.md) |
 | `plasma` STEP text | Read the text format of IFC into records, with any mistake located to the byte | [`step/`](step/README.md) |
 | `capillary` shortest paths | Shortest paths, nearest targets and closed links in a weighted network | [`route/`](route/README.md) |
+| `fibrin` triangles | Cut a floor slab, roof or lake with holes into triangles | [`mesh/`](mesh/README.md) |
+
+## All parts side by side
+
+How Blood compares with plain Rust. 1 means the same, and below 1 means that Blood takes less. The speeds were measured again for this table on 2026-12-26, all on one shared 4-core cloud machine (Intel Xeon at 2.30 GHz) with Blood 0.0.23 and Rust 1.100.1. Each is the middle of three whole runs, from the best job of the part to the worst.
+
+| Part | Time | Library size | Tokens to write it | Tokens to change it | Compiler stops while writing, Blood and Rust | Agents right |
+|---|---:|---:|---:|---:|---:|---:|
+| Plane zones | 1.29–1.37 | 0.27 | not scored | not scored | not scored | not scored |
+| Label points | 1.04–1.87 | 0.36 | 1.7 | 1.1 | 3, 3, 3 and 0, 0, 0 | 12 of 12 |
+| WKB geometry | 0.85–1.21 | 0.42 | not recorded | not recorded | 0, 2, 2 and 0, 1, 0 | 12 of 12 |
+| Shortest paths | 0.66–1.28 | 0.37 | not recorded | not recorded | 1, 0, 1 and 1, 0, 0 | 12 of 12 |
+| STEP text | 0.75–0.96 | 0.54 | 2.2 | 1.1 | 6, 3, 3 and 0, 0, 0 | 12 of 12 |
+| Points in areas | 0.86–1.06 | 1.29 | 2.4 | 1.4 | 7, 1, 7 and 0, 2, 0 | 12 of 12 |
+| Triangles | 1.06–1.14 | 0.41 | 1.7 | 1.5 | 2, 6, 1 and 1, 1, 0 | 18 of 18 |
+
+**Where Blood keeps up.** Of the 57 jobs timed, 20 were faster in Blood and 51 took at most a quarter longer than in Rust. It is ahead where a job makes many small texts and lists, such as reading STEP, and level where memory sets the pace, such as indexes, networks and threads.
+
+**Where it falls behind.** Long loops over floats: conversion between coordinate systems, and label points in polygons with hundreds of corners or more. The first versions were also less even. Before tuning, single jobs took up to 2.5 times (boxes), 4.1 times (label points) and 2.0 times (triangles) as long. Three causes explain most of that, and each was a small thing to fix once found: `.min` and `.max` on floats, sorting with a comparison of floats, and a list of small structs that is filled and emptied all the time. The same code cost Rust far less or nothing.
+
+**How agents did.** All 78 tries were right, and nearly all of their tests caught every planted bug. What differs is the way there. Writing a part in Blood took about twice the tokens, with 12 to 40 looks at the documentation where Rust had none, and more stops by the compiler. Changing code that is already there cost 1.1 to 1.5 times as much. In four parts the agents' own tests found faults in the versions that were written first for this repository.
+
+**What this can't tell yet.**
+
+- **Which language leads to fewer mistakes.** Nobody has made one that got through, so the parts are too small or too well specified to show it.
+- **Large code.** Every part is one file of a few hundred lines. Nothing here shows how either language does with many packages, many people or years of changes.
+- **Other models, and later ones.** Models know Rust well and Blood hardly at all. The gap in tokens may be mostly that.
+- **Real data and other machines.** Nearly all data is made up, and all timing was on Linux on Intel processors. No Windows, Mac, phone or browser.
+- **Kanizu.** Only label points, WKB and shortest paths have code in Kanizu that could be timed.
 
 ## What gets scored
 

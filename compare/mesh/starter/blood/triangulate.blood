@@ -1,0 +1,43 @@
+namespace fibrin
+
+/// A corner on a whole-number grid, for example in millimetres.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct GridPoint {
+    pub x: i32
+    pub y: i32
+}
+
+/// Positions of three corners, counter-clockwise.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Triangle {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+/// What is wrong with a polygon. When several apply, the first one here is the answer.
+@derive(Copy, Eq, Show)
+pub enum MeshError {
+    /// No ring, a ring with fewer than 3 corners, or `ring_ends` that don't fit.
+    BadRings
+    /// A coordinate is beyond `MAX_GRID` on either side of zero.
+    CoordinateOutOfRange
+    /// Two corners are in the same place.
+    DuplicatePoint
+    /// Two edges share a point that isn't a corner of both.
+    CrossingEdges
+    /// A hole isn't inside the outline, or is inside another hole.
+    HoleOutside
+}
+
+/// The farthest from zero that a coordinate may be.
+pub const MAX_GRID: i32 = 500000000i32
+
+/// Cuts the first ring, without the others, into triangles.
+///
+/// `ring_ends` holds, for each ring, the position in `points` just after its last corner. All
+/// edges are kept, no points are added, and the triangles are as far from slivers as that allows.
+pub fn triangulate(points: [GridPoint], ring_ends: [u64]) -> Vec<Triangle> fails { MeshError } {
+    // Not written yet.
+    fail MeshError.BadRings
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "atrium_mesh_cabi"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "fibrin", source: .Path { path: "../../../packages/fibrin" } }
+    ]
+    ffi: Ffi {
+        symbols: ["atrium_mesh_triangulate"]
+    }
+}

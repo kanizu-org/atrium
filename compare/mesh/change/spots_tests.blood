@@ -1,0 +1,354 @@
+namespace fibrin
+
+// Written by compare/mesh/cases.py. Change that file, not this one.
+
+priv fn at(x: i32, y: i32) -> GridPoint {
+    GridPoint { x, y }
+}
+
+// SplitMix64.
+@derive(Copy)
+priv struct TestRandom {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn TestRandom.below(mut r: TestRandom, n: u64) -> i64 {
+    r.state += 0x9E3779B97F4A7C15u64
+    let z = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    ((z ^ (z >> 31u64)) % n).to_i64()
+}
+
+priv struct TestShape {
+    points: Vec<GridPoint>
+    ends: Vec<u64>
+}
+
+priv fn TestShape.add(mut shape: TestShape, x: i64, y: i64) {
+    shape.points.push(at(x.to_i32(), y.to_i32()))
+}
+
+// Two ragged lines from left to right, one above and one below.
+priv fn ragged_strip(seed: u64, teeth: u64, step: u64, high: u64) -> TestShape {
+    let r = TestRandom { state: seed }
+    let shape = TestShape { points: [], ends: [] }
+    let left = -(teeth * step).to_i64() / 2i64
+    for i in 0u64..teeth {
+        let x = left + (i * step).to_i64() + r.below(step)
+        shape.add(x, -1i64 - r.below(high))
+    }
+    let top: Vec<GridPoint> = []
+    for i in 0u64..teeth {
+        let x = left + (i * step).to_i64() + r.below(step)
+        top.push(at(x.to_i32(), (1i64 + r.below(high)).to_i32()))
+    }
+    for i in 0u64..teeth {
+        shape.points.push(top[teeth - 1u64 - i])
+    }
+    shape.ends.push(2u64 * teeth)
+    shape
+}
+
+// A square plate with side x side rectangular holes. `loose` = 1 puts them in a strict grid.
+priv fn plate(seed: u64, side: u64, cell: u64, loose: u64) -> TestShape {
+    let r = TestRandom { state: seed }
+    let half = (side * cell / 2u64).to_i64()
+    let shape = TestShape { points: [], ends: [] }
+    shape.add(-half - 1i64, -half - 1i64)
+    shape.add(half + 1i64, -half - 1i64)
+    shape.add(half + 1i64, half + 1i64)
+    shape.add(-half - 1i64, half + 1i64)
+    shape.ends.push(4u64)
+    let most = (cell - loose - 2u64).to_i64()
+    for j in 0u64..side {
+        for i in 0u64..side {
+            let x = (i * cell).to_i64() - half + 1i64 + r.below(loose)
+            let y = (j * cell).to_i64() - half + 1i64 + r.below(loose)
+            let w = most - r.below(loose)
+            let h = most - r.below(loose)
+            shape.add(x, y)
+            shape.add(x + w, y)
+            shape.add(x + w, y + h)
+            shape.add(x, y + h)
+            shape.ends.push(shape.points.len())
+        }
+    }
+    shape
+}
+
+// One long corridor, rolled up. Many corners share a line or a circle.
+priv fn spiral(turns: u64, gap: u64) -> TestShape {
+    let g = gap.to_i64()
+    let size = 4i64 * turns.to_i64() * g
+    let shape = TestShape { points: [], ends: [] }
+    let inner = TestShape { points: [], ends: [] }
+    for k in 0u64..turns {
+        let a = 2i64 * k.to_i64() * g
+        let b = size + 2i64 * g - a
+        let first = k == 0u64
+        shape.add(a - if first { 0i64 } else { 2i64 * g }, a)
+        shape.add(b, a)
+        shape.add(b, b)
+        shape.add(a, b)
+        inner.add(if first { a + g } else { a - g }, a + g)
+        inner.add(b - g, a + g)
+        inner.add(b - g, b - g)
+        inner.add(a + g, b - g)
+    }
+    let count = inner.points.len()
+    for i in 0u64..count {
+        shape.points.push(inner.points[count - 1u64 - i])
+    }
+    shape.ends.push(2u64 * count)
+    shape
+}
+
+priv fn twice_turn(a: GridPoint, b: GridPoint, c: GridPoint) -> i64 {
+    let abx = b.x.to_i64() - a.x.to_i64()
+    let aby = b.y.to_i64() - a.y.to_i64()
+    let acx = c.x.to_i64() - a.x.to_i64()
+    let acy = c.y.to_i64() - a.y.to_i64()
+    abx * acy - aby * acx
+}
+
+// Adds x * y to a number in three parts of 31 bits, the highest one with the sign. `x` isn't
+// below 0, and both are below 2^61 or so.
+priv fn add_product(mut sum: [i64; 3], x: i64, y: i64) {
+    let mask = (1i64 << 31) - 1i64
+    let (x1, x0) = (x >> 31, x & mask)
+    let (y1, y0) = (y >> 31, y & mask)
+    let low = x0 * y0
+    let middle = x1 * y0 + x0 * y1 + (low >> 31)
+    sum[0u64] += low & mask
+    sum[1u64] += middle & mask
+    sum[2u64] += x1 * y1 + (middle >> 31)
+}
+
+priv fn lies_in_circle(a: GridPoint, b: GridPoint, c: GridPoint, d: GridPoint) -> bool {
+    let dx = d.x.to_i64()
+    let dy = d.y.to_i64()
+    let (ax, ay) = (a.x.to_i64() - dx, a.y.to_i64() - dy)
+    let (bx, by) = (b.x.to_i64() - dx, b.y.to_i64() - dy)
+    let (cx, cy) = (c.x.to_i64() - dx, c.y.to_i64() - dy)
+    let sum: [i64; 3] = [0i64, 0i64, 0i64]
+    add_product(mut sum, ax * ax + ay * ay, bx * cy - by * cx)
+    add_product(mut sum, bx * bx + by * by, cx * ay - cy * ax)
+    add_product(mut sum, cx * cx + cy * cy, ax * by - ay * bx)
+    let middle = sum[1u64] + (sum[0u64] >> 31)
+    let high = sum[2u64] + (middle >> 31)
+    let mask = (1i64 << 31) - 1i64
+    high > 0i64 || (high == 0i64 && (middle & mask) + (sum[0u64] & mask) > 0i64)
+}
+
+// Twice the area of the outline without its holes.
+priv fn twice_area(points: [GridPoint], ends: [u64]) -> i64 {
+    let total = 0i64
+    let start = 0u64
+    for end in ends {
+        // Seen from the ring's first corner, so that nothing gets too large.
+        let ring = 0i64
+        for i in (start + 1u64)..(end - 1u64) {
+            ring += twice_turn(points[start], points[i], points[i + 1u64])
+        }
+        let size = if ring < 0i64 { -ring } else { ring }
+        total += if start == 0u64 { size } else { -size }
+        start = end
+    }
+    total
+}
+
+priv fn side_key(a: u64, b: u64) -> u64 {
+    (a << 32) | b
+}
+
+// The first rule of SPEC.md that the triangles break, or an empty text.
+priv fn broken_rule(points: [GridPoint], ends: [u64], triangles: [Triangle]) -> str {
+    // Each point beyond the rings lies inside and adds two triangles.
+    let corners = ends[ends.len() - 1u64]
+    if triangles.len() + 2u64 != corners + 2u64 * (points.len() - corners + ends.len() - 1u64) {
+        return "there are ${triangles.len()} triangles"
+    }
+    // The far corner of each side.
+    let sides = Map.with_capacity<u64, u64>(3u64 * triangles.len())
+    let area = 0i64
+    for t in triangles {
+        if t.a >= points.len() || t.b >= points.len() || t.c >= points.len() {
+            return "a corner that isn't there"
+        }
+        let twice = twice_turn(points[t.a], points[t.b], points[t.c])
+        if twice <= 0i64 {
+            return "a triangle that is flat or turns right: ${t.a} ${t.b} ${t.c}"
+        }
+        area += twice
+        for (a, b, c) in [(t.a, t.b, t.c), (t.b, t.c, t.a), (t.c, t.a, t.b)] {
+            if sides.contains(side_key(a, b)) {
+                return "two triangles on the same side of ${a} ${b}"
+            }
+            sides.insert(side_key(a, b), c)
+        }
+    }
+    if area != twice_area(points, ends) {
+        return "the area is wrong"
+    }
+    let kept = Map.with_capacity<u64, bool>(points.len())
+    let start = 0u64
+    for end in ends {
+        for i in start..end {
+            let next = if i + 1u64 == end { start } else { i + 1u64 }
+            if sides.contains(side_key(i, next)) == sides.contains(side_key(next, i)) {
+                return "the edge ${i} ${next} isn't kept"
+            }
+            kept.insert(side_key(i, next), true)
+            kept.insert(side_key(next, i), true)
+        }
+        start = end
+    }
+    for t in triangles {
+        for (a, b, c) in [(t.a, t.b, t.c), (t.b, t.c, t.a), (t.c, t.a, t.b)] {
+            if kept.contains(side_key(a, b)) {
+                continue
+            }
+            let Some(d) = sides.get_cloned(side_key(b, a)) else { return "nothing beyond ${a} ${b}" }
+            if lies_in_circle(points[a], points[b], points[c], points[d]) {
+                return "corner ${d} is in the circle of ${a} ${b} ${c}"
+            }
+        }
+    }
+    ""
+}
+
+priv fn expect_mesh(points: Vec<GridPoint>, ends: Vec<u64>) {
+    try {
+        assert broken_rule(points, ends, triangulate(points, ends)?) == ""
+    } catch {
+        error => assert "${error}" == "",
+    }
+}
+
+priv fn expect_error(points: Vec<GridPoint>, ends: Vec<u64>, wanted: MeshError) {
+    let found: Option<MeshError> = .None
+    try {
+        let _ = triangulate(points, ends)?
+    } catch {
+        error => found = .Some(error),
+    }
+    assert found == .Some(wanted)
+}
+
+// Like `expect_mesh`, with loose points. `used` says which of those lie inside.
+priv fn expect_spots(points: Vec<GridPoint>, ends: Vec<u64>, spots: Vec<GridPoint>, used: Vec<bool>) {
+    let all = points.clone()
+    // Where each position is once the unused points are left out.
+    let place: Vec<u64> = []
+    for i in 0u64..points.len() {
+        place.push(i)
+    }
+    for i in 0u64..spots.len() {
+        place.push(if used[i] { all.len() } else { u64.MAX })
+        if used[i] {
+            all.push(spots[i])
+        }
+    }
+    try {
+        let triangles: Vec<Triangle> = []
+        for t in triangulate_with(points, ends, spots)? {
+            assert t.a < place.len() && t.b < place.len() && t.c < place.len()
+            triangles.push(Triangle { a: place[t.a], b: place[t.b], c: place[t.c] })
+        }
+        assert broken_rule(all, ends, triangles) == ""
+    } catch {
+        error => assert "${error}" == "",
+    }
+}
+
+priv fn expect_spots_error(points: Vec<GridPoint>, ends: Vec<u64>, spots: Vec<GridPoint>, wanted: MeshError) {
+    let found: Option<MeshError> = .None
+    try {
+        let _ = triangulate_with(points, ends, spots)?
+    } catch {
+        error => found = .Some(error),
+    }
+    assert found == .Some(wanted)
+}
+
+test "no loose points at all" {
+    expect_spots([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64], [], [])
+    expect_spots([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 4), at(6, 4), at(6, 6), at(4, 6)], [4u64, 8u64], [], [])
+}
+
+test "loose points inside" {
+    expect_spots([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64], [at(5, 5)], [true])
+    expect_spots([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64], [at(1, 1), at(2, 2), at(3, 3), at(9, 9), at(1, 9)], [true, true, true, true, true])
+    expect_spots([at(0, 0), at(1000, 0), at(0, 1000)], [3u64], [at(499, 500), at(1, 1), at(998, 1), at(1, 998), at(333, 333)], [true, true, true, true, true])
+    expect_spots([at(-500000000, -500000000), at(500000000, -500000000), at(500000000, 500000000), at(-500000000, 500000000)], [4u64], [at(499999999, 499999999), at(0, -499999999), at(0, 0)], [true, true, true])
+}
+
+test "loose points outside are left out" {
+    expect_spots([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64], [at(20, 5), at(5, 5), at(-1, -1), at(11, 10), at(10, 11)], [false, true, false, false, false])
+    expect_spots([at(0, 0), at(30, 0), at(30, 40), at(20, 40), at(20, 10), at(10, 10), at(10, 40), at(0, 40)], [8u64], [at(15, 20), at(15, 5), at(15, 11)], [false, true, false])
+    expect_spots([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64], [at(500000000, 500000000), at(-500000000, 500000000), at(500000000, -500000000), at(-500000000, -500000000)], [false, false, false, false])
+}
+
+test "loose points in a hole are left out" {
+    expect_spots([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 4), at(6, 4), at(6, 6), at(4, 6)], [4u64, 8u64], [at(5, 5), at(3, 3), at(7, 5)], [false, true, true])
+    expect_spots([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(1, 1), at(9, 1), at(9, 9), at(1, 9)], [4u64, 8u64], [at(2, 2), at(5, 5), at(8, 7)], [false, false, false])
+    expect_spots([at(0, 10), at(10, 10), at(10, 0), at(0, 0), at(1, 9), at(9, 9), at(9, 1), at(1, 1)], [4u64, 8u64], [at(2, 2), at(5, 5), at(8, 7)], [false, false, false])
+}
+
+test "a loose point in line with an edge" {
+    expect_spots([at(0, 0), at(30, 0), at(30, 40), at(20, 40), at(20, 10), at(10, 10), at(10, 40), at(0, 40)], [8u64], [at(5, 10), at(25, 10), at(15, 40), at(10, 5)], [true, true, false, true])
+}
+
+test "errors that only a loose point has" {
+    expect_spots_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64], [at(500000001, 0)], .CoordinateOutOfRange)
+    expect_spots_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64], [at(5, 5), at(0, -500000001)], .CoordinateOutOfRange)
+    expect_spots_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64], [at(0, 0)], .DuplicatePoint)
+    expect_spots_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64], [at(5, 5), at(6, 6), at(5, 5)], .DuplicatePoint)
+    expect_spots_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64], [at(20, 5), at(20, 5)], .DuplicatePoint)
+    expect_spots_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 4), at(6, 4), at(6, 6), at(4, 6)], [4u64, 8u64], [at(6, 6)], .DuplicatePoint)
+    expect_spots_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64], [at(5, 0)], .CrossingEdges)
+    expect_spots_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(4, 4), at(6, 4), at(6, 6), at(4, 6)], [4u64, 8u64], [at(1, 1), at(4, 5)], .CrossingEdges)
+    expect_spots_error([at(0, 0), at(100, 50), at(0, 100)], [3u64], [at(50, 25)], .CrossingEdges)
+}
+
+test "the order of errors holds for loose points too" {
+    expect_spots_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [3u64], [at(500000001, 0)], .BadRings)
+    expect_spots_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [5u64], [at(5, 5)], .BadRings)
+    expect_spots_error([], [], [at(5, 5), at(6, 6), at(7, 8)], .BadRings)
+    expect_spots_error([at(0, 0), at(10, 0), at(10, 10)], [4u64], [at(5, 5)], .BadRings)
+    expect_spots_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64], [at(5, 5), at(5, 5), at(500000001, 0)], .CoordinateOutOfRange)
+    expect_spots_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10)], [4u64], [at(5, 0), at(5, 0)], .DuplicatePoint)
+    expect_spots_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(20, 0), at(30, 0), at(30, 10)], [4u64, 7u64], [at(5, 0)], .CrossingEdges)
+    expect_spots_error([at(0, 0), at(10, 0), at(10, 10), at(0, 10), at(20, 0), at(30, 0), at(30, 10)], [4u64, 7u64], [at(5, 5)], .HoleOutside)
+}
+
+test "many heights in a plate with holes" {
+    let shape = plate(7u64, 20u64, 1000u64, 200u64)
+    let r = TestRandom { state: 8u64 }
+    let spots: Vec<GridPoint> = []
+    let used: Vec<bool> = []
+    // Each cell of the plate gets one point near its lower left corner, between the holes, and
+    // one in the middle of its hole.
+    for j in 0i64..20i64 {
+        for i in 0i64..20i64 {
+            spots.push(at((i * 1000i64 - 10000i64).to_i32(), (j * 1000i64 - 10000i64 + r.below(900u64)).to_i32()))
+            used.push(true)
+            spots.push(at((i * 1000i64 - 9500i64 + r.below(100u64)).to_i32(), (j * 1000i64 - 9500i64).to_i32()))
+            used.push(false)
+        }
+    }
+    expect_spots(shape.points, shape.ends, spots, used)
+}
+
+test "a grid of 40,000 heights" {
+    let spots: Vec<GridPoint> = []
+    for y in 0i64..200i64 {
+        for x in 0i64..200i64 {
+            spots.push(at((x * 1000i64 - 99500i64).to_i32(), (y * 1000i64 - 99500i64).to_i32()))
+        }
+    }
+    let square: Vec<GridPoint> = [at(-100000, -100000), at(100000, -100000), at(100000, 100000), at(-100000, 100000)]
+    expect_spots(square, [4u64], spots, Vec.filled(40000u64, true))
+}

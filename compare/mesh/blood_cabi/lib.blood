@@ -1,0 +1,36 @@
+namespace atrium_mesh_cabi
+
+// Where the last corner of polygon `i` ends among all points or ring ends.
+priv fn start_of(ends: [u64], i: u64) -> u64 {
+    if i == 0u64 { 0u64 } else { ends[i - 1u64] }
+}
+
+/// Cuts many polygons into triangles, one after the other. `ring_ends` counts from the first
+/// corner of each polygon. Reports how many triangles there are.
+///
+/// Returns `0`, or `-1` when a polygon can't be cut.
+@export("atrium_mesh_triangulate")
+pub fn atrium_mesh_triangulate(
+    points: [fibrin.GridPoint],
+    ring_ends: [u64],
+    polygon_points: [u64],
+    polygon_rings: [u64],
+    mut out_count: u64,
+) -> i32 {
+    try {
+        let count = 0u64
+        for i in 0u64..polygon_points.len() {
+            let corners = points[start_of(polygon_points, i)..polygon_points[i]]
+            let rings = ring_ends[start_of(polygon_rings, i)..polygon_rings[i]]
+            count += fibrin.triangulate(corners, rings)?.len()
+        }
+        out_count = count
+        0i32
+    } catch {
+        fibrin.MeshError.BadRings
+            | fibrin.MeshError.CoordinateOutOfRange
+            | fibrin.MeshError.DuplicatePoint
+            | fibrin.MeshError.CrossingEdges
+            | fibrin.MeshError.HoleOutside => -1i32,
+    }
+}

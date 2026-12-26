@@ -1,0 +1,15 @@
+[package]
+name = "mesh-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+fibrin-mesh = { path = "../rust" }
+mesh-cdylib = { path = "../rust_cdylib" }
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+
+[workspace]
