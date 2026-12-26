@@ -45,6 +45,15 @@ pub enum PositionSource {
         transform: transfuse.Similarity2D
         projection: transfuse.TransverseMercator
     }
+    /// `MapConversion` for a file whose grid is Lambert conformal conic.
+    MapConversionLcc {
+        projection: transfuse.LambertConformalConic
+    }
+    /// `Caller` with a Lambert conformal conic grid.
+    CallerLcc {
+        transform: transfuse.Similarity2D
+        projection: transfuse.LambertConformalConic
+    }
     /// Rough placement from an `IFCSITE`'s `RefLatitude` / `RefLongitude` (WGS84 degrees) and the
     /// 3D model context's `TrueNorth`.
     ///
@@ -157,6 +166,8 @@ pub enum GeoJsonExportError {
     SitePlacement { site_id: u64, error: plasma.IfcPlaceError }
     /// Inverse transverse Mercator projection failed (for example out of domain or non-finite).
     Projection(transfuse.TmercError)
+    /// Inverse Lambert conformal conic projection failed (for example off the map or non-finite).
+    LccProjection(transfuse.LccError)
     /// Writing or validating the RFC 7946 GeoJSON output failed.
     GeoJson(plasma.GeoJsonError)
 }
@@ -337,6 +348,68 @@ pub fn write_rooms_geojson(
 
 // --- Internal coordinate projector & GeoJSON builders ---
 
+/// A grid of either projection, so that the positioning code is written once.
+priv enum GridProjection {
+    Tmerc(transfuse.TransverseMercator)
+    Lcc(transfuse.LambertConformalConic)
+}
+
+/// `PositionSource` with the kind of positioning and the kind of projection apart.
+priv enum GridPosition {
+    MapConversion {
+        projection: GridProjection
+    }
+    Caller {
+        transform: transfuse.Similarity2D
+        projection: GridProjection
+    }
+    RoughSite {
+        site_id: Option<u64>
+        ifc2x3_longitude: Option<Ifc2x3LongitudeSign>
+    }
+}
+
+priv fn geojson_grid_position(position: PositionSource) -> GridPosition {
+    match position {
+        PositionSource.MapConversion { projection } => GridPosition.MapConversion {
+            projection: GridProjection.Tmerc(projection),
+        },
+        PositionSource.MapConversionLcc { projection } => GridPosition.MapConversion {
+            projection: GridProjection.Lcc(projection),
+        },
+        PositionSource.Caller { transform, projection } => GridPosition.Caller {
+            transform,
+            projection: GridProjection.Tmerc(projection),
+        },
+        PositionSource.CallerLcc { transform, projection } => GridPosition.Caller {
+            transform,
+            projection: GridProjection.Lcc(projection),
+        },
+        PositionSource.RoughSite { site_id, ifc2x3_longitude } => GridPosition.RoughSite {
+            site_id,
+            ifc2x3_longitude,
+        },
+    }
+}
+
+priv fn geojson_inverse(
+    projection: GridProjection,
+    coord: transfuse.ProjectedCoord,
+) -> transfuse.GeoCoord fails { GeoJsonExportError } {
+    match projection {
+        GridProjection.Tmerc(tm) => try {
+            tm.inverse(coord)?
+        } catch {
+            e => fail GeoJsonExportError.Projection(e)
+        },
+        GridProjection.Lcc(lcc) => try {
+            lcc.inverse(coord)?
+        } catch {
+            e => fail GeoJsonExportError.LccProjection(e)
+        },
+    }
+}
+
 priv enum ResolvedProjectorKind {
     MapConv {
         eastings: f64
@@ -348,11 +421,11 @@ priv enum ResolvedProjectorKind {
         factor_y: f64
         project_unit_m: f64
         map_unit_m: f64
-        projection: transfuse.TransverseMercator
+        projection: GridProjection
     }
     CallerSim {
         transform: transfuse.Similarity2D
-        projection: transfuse.TransverseMercator
+        projection: GridProjection
     }
     Rough {
         origin_x_m: f64
@@ -377,8 +450,8 @@ priv fn geojson_resolve_projector(
     move avail: AvailablePositions,
     position: PositionSource,
 ) -> ResolvedProjector fails { GeoJsonExportError } {
-    match position {
-        PositionSource.MapConversion { projection } => {
+    match geojson_grid_position(position) {
+        GridPosition.MapConversion { projection } => {
             let conv = match map_pos.map_conversion {
                 .Some(mc) => mc,
                 .None => {
@@ -447,13 +520,13 @@ priv fn geojson_resolve_projector(
                 map_crs_datum: crs_datum,
             }
         }
-        PositionSource.Caller { transform, projection } => ResolvedProjector {
+        GridPosition.Caller { transform, projection } => ResolvedProjector {
             kind: ResolvedProjectorKind.CallerSim { transform, projection },
             position_label: "caller",
             map_crs_name: .None,
             map_crs_datum: .None,
         },
-        PositionSource.RoughSite { site_id, ifc2x3_longitude } => {
+        GridPosition.RoughSite { site_id, ifc2x3_longitude } => {
             if map_pos.sites.len() == 0u64 {
                 let desc = describe_available_positions(avail)
                 fail GeoJsonExportError.MissingSitePosition {
@@ -569,19 +642,11 @@ priv fn geojson_project_point(
             let sy = y_file * scale * factor_y
             let easting_m = (eastings + x_axis_abscissa * sx - x_axis_ordinate * sy) * map_unit_m
             let northing_m = (northings + x_axis_ordinate * sx + x_axis_abscissa * sy) * map_unit_m
-            try {
-                projection.inverse(transfuse.projected_2d(easting_m, northing_m))?
-            } catch {
-                e => fail GeoJsonExportError.Projection(e)
-            }
+            geojson_inverse(projection, transfuse.projected_2d(easting_m, northing_m))?
         }
         ResolvedProjectorKind.CallerSim { transform, projection } => {
             let mapped = transform.apply(transfuse.projected_2d(pt.x_m, pt.y_m))
-            try {
-                projection.inverse(mapped)?
-            } catch {
-                e => fail GeoJsonExportError.Projection(e)
-            }
+            geojson_inverse(projection, mapped)?
         }
         ResolvedProjectorKind.Rough { origin_x_m, origin_y_m, tn_x, tn_y, projection } => {
             let dx_m = pt.x_m - origin_x_m
