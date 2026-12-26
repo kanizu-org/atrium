@@ -1,0 +1,114 @@
+namespace marrow
+
+priv fn overlay_rect(x: f64, y: f64, w: f64, h: f64) -> Vec<Point2> {
+    [Point2 { x, y }, Point2 { x: x+w, y }, Point2 { x: x+w, y: y+h }, Point2 { x, y: y+h }]
+}
+
+test "overlay metres: cut a hole, a corner and a channel through the hole" {
+    let x = 462000.0
+    let y = 5470000.0
+    let a = overlay_rect(x, y, 10.0, 10.0)
+    let b = overlay_rect(x+3.0, y+3.0, 4.0, 4.0)
+    let hole = difference_areas(a.view_of(), [4], [1], b.view_of(), [4], [1], 0.01)?
+    assert hole.area_ends.len() == 1u64 && hole.ring_ends.len() == 2u64
+    assert union_test_total_area(hole) == 84.0
+    let corner = overlay_rect(x+8.0, y+8.0, 4.0, 4.0)
+    let cut = difference_areas(a.view_of(), [4], [1], corner.view_of(), [4], [1], 0.01)?
+    assert cut.points.len() == 6u64 && union_test_total_area(cut) == 96.0
+    let strip = overlay_rect(x+4.0, y-1.0, 2.0, 12.0)
+    let halves = difference_areas(hole.points.view_of(), [4,8], [2], strip.view_of(), [4], [1], 0.01)?
+    let shared = intersect_areas(hole.points.view_of(), [4,8], [2], strip.view_of(), [4], [1], 0.01)?
+    assert halves.area_ends.len() == 2u64 && union_test_total_area(halves) == 72.0
+    assert shared.area_ends.len() == 2u64 && union_test_total_area(shared) == 12.0
+}
+
+test "overlay degrees: empty, disjoint, corner, shared side and identical" {
+    let a = overlay_rect(-120.0, -35.0, 0.25, 0.25)
+    let g = 0.000001
+    let whole = union_areas(a.view_of(), [4], [1], g)?
+    let empty = union_areas([], [], [], g)?
+    assert difference_areas(a.view_of(), [4], [1], [], [], [], g)? == whole
+    assert intersect_areas(a.view_of(), [4], [1], [], [], [], g)? == empty
+    assert difference_areas([], [], [], a.view_of(), [4], [1], g)? == empty
+    assert difference_areas(a.view_of(), [4], [1], a.view_of(), [4], [1], g)? == empty
+    assert intersect_areas(a.view_of(), [4], [1], a.view_of(), [4], [1], g)? == whole
+    for y in [-35.0f64, -34.75, -34.5] {
+        let b = overlay_rect(-119.75, y, 0.25, 0.25)
+        assert intersect_areas(a.view_of(), [4], [1], b.view_of(), [4], [1], g)? == empty
+        assert difference_areas(a.view_of(), [4], [1], b.view_of(), [4], [1], g)? == whole
+    }
+}
+
+test "overlay millimetres: opposite corners removed leave two touching squares" {
+    let x = 300000000.0
+    let y = -100000000.0
+    let a = overlay_rect(x, y, 2000.0, 2000.0)
+    let b = overlay_rect(x, y, 1000.0, 1000.0)
+    let c = overlay_rect(x+1000.0, y+1000.0, 1000.0, 1000.0)
+    let rev = c.clone()
+    for p in b { rev.push(p) }
+    for p in c { b.push(p) }
+    let cut = difference_areas(a.view_of(), [4], [1], b.view_of(), [4,8], [1,2], 1.0)?
+    assert cut.area_ends.len() == 2u64 && union_test_total_area(cut) == 2000000.0
+    assert difference_areas(a.view_of(), [4], [1], rev.view_of(), [4,8], [1,2], 1.0)? == cut
+    let shared = intersect_areas(a.view_of(), [4], [1], b.view_of(), [4,8], [1,2], 1.0)?
+    assert shared == intersect_areas(rev.view_of(), [4,8], [1,2], a.view_of(), [4], [1], 1.0)?
+    assert shared.area_ends.len() == 2u64 && union_test_total_area(shared) == 2000000.0
+}
+
+test "overlay counts coincident edges in both directions within each set" {
+    let a = overlay_rect(0.0, 0.0, 4.0, 4.0)
+    let b = overlay_rect(2.0, 0.0, 2.0, 4.0)
+    for i in 0u64..4u64 {
+        a.push(a[3u64-i])
+        b.push(b[3u64-i])
+    }
+    let d = difference_areas(a.view_of(), [4,8], [1,2], b.view_of(), [4,8], [1,2], 1.0)?
+    let t = intersect_areas(a.view_of(), [4,8], [1,2], b.view_of(), [4,8], [1,2], 1.0)?
+    assert d.points == overlay_rect(0.0, 0.0, 2.0, 4.0)
+    assert t.points == overlay_rect(2.0, 0.0, 2.0, 4.0)
+}
+
+test "overlay reports grid and input errors even opposite an empty set" {
+    let bad = overlay_rect(1.0e20, 0.0, 1.0, 1.0)
+    assert (try difference_areas([], [], [], [], [], [], 0.0)).err() == .Some(OverlayError.InvalidGridSize)
+    assert (try intersect_areas([], [4], [1], [], [], [], 1.0)).err() == .Some(OverlayError.A(UnionError.InvalidRings))
+    assert (try difference_areas([], [], [], bad.view_of(), [4], [1], 1.0)).err() == .Some(OverlayError.B(UnionError.InvalidCoordinate))
+}
+
+// For VM fuzzing, add `mut tape: std.Tape` after seed, remove the rng binding
+// and replace rng.below with tape.pick. Blood 0.0.23 refuses tape in release tests.
+test "overlay fuzz random and damaged input" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let a: Vec<Point2> = []
+    let b: Vec<Point2> = []
+    for _ in 0u64..(3u64 + rng.below(8u64)) {
+        a.push(Point2 { x: rng.below(15).to_f64(), y: rng.below(15).to_f64() })
+        b.push(Point2 { x: rng.below(15).to_f64(), y: rng.below(15).to_f64() })
+    }
+    let n = a.len()
+    let d = difference_areas(a.view_of(), [n], [1], b.view_of(), [n], [1], 1.0)?
+    let t = intersect_areas(a.view_of(), [n], [1], b.view_of(), [n], [1], 1.0)?
+    union_test_assert_ogc_valid(d, 1.0)
+    union_test_assert_ogc_valid(t, 1.0)
+    assert t == intersect_areas(b.view_of(), [n], [1], a.view_of(), [n], [1], 1.0)?
+    a[0].x = if rng.below(2) == 0 { 0.0 / 0.0 } else { 1.0e30 }
+    let end = if rng.below(2) == 0 { rng.below(20) } else { n }
+    assert (try difference_areas(a.view_of(), [end], [1], b.view_of(), [n], [1], 1.0)).ok() == .None
+    assert (try intersect_areas(b.view_of(), [n], [1], a.view_of(), [end], [1], 1.0)).ok() == .None
+}
+
+test "overlay diagonal crossings snap together and a pinched hole stays separate" {
+    let a = overlay_rect(0.0, 0.0, 10.0, 10.0)
+    let triangle = [Point2 { x: 0.0, y: 5.0 }, Point2 { x: 4.0, y: 1.0 }, Point2 { x: 4.0, y: 9.0 }]
+    let hole = difference_areas(a.view_of(), [4], [1], triangle, [3], [1], 1.0)?
+    assert hole.area_ends.len() == 1u64 && hole.ring_ends.len() == 2u64
+    assert union_test_total_area(hole) == 84.0
+
+    // The two edges cross x=10 at y=2.4 and 7.6, snapping to 2 and 8.
+    let wedge = [Point2 { x: 6.0, y: 5.0 }, Point2 { x: 26.0, y: -8.0 }, Point2 { x: 26.0, y: 18.0 }]
+    let t = intersect_areas(a.view_of(), [4], [1], wedge, [3], [1], 1.0)?
+    let d = difference_areas(a.view_of(), [4], [1], wedge, [3], [1], 1.0)?
+    assert t.points.len() == 3u64 && union_test_total_area(t) == 12.0
+    assert d.points.len() == 7u64 && union_test_total_area(d) == 88.0
+}
