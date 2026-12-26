@@ -128,7 +128,7 @@ priv fn add_product(mut sum: [i64; 3], x: i64, y: i64) {
     sum[2u64] += x1 * y1 + (middle >> 31)
 }
 
-priv fn is_in_circle(a: GridPoint, b: GridPoint, c: GridPoint, d: GridPoint) -> bool {
+priv fn lies_in_circle(a: GridPoint, b: GridPoint, c: GridPoint, d: GridPoint) -> bool {
     let dx = d.x.to_i64()
     let dy = d.y.to_i64()
     let (ax, ay) = (a.x.to_i64() - dx, a.y.to_i64() - dy)
@@ -213,7 +213,7 @@ priv fn broken_rule(points: [GridPoint], ends: [u64], triangles: [Triangle]) -> 
                 continue
             }
             let Some(d) = sides.get_cloned(side_key(b, a)) else { return "nothing beyond ${a} ${b}" }
-            if is_in_circle(points[a], points[b], points[c], points[d]) {
+            if lies_in_circle(points[a], points[b], points[c], points[d]) {
                 return "corner ${d} is in the circle of ${a} ${b} ${c}"
             }
         }
@@ -342,7 +342,7 @@ fn twice_turn(a: GridPoint, b: GridPoint, c: GridPoint) -> i64 {
     ux * vy - uy * vx
 }
 
-fn is_in_circle(a: GridPoint, b: GridPoint, c: GridPoint, d: GridPoint) -> bool {
+fn lies_in_circle(a: GridPoint, b: GridPoint, c: GridPoint, d: GridPoint) -> bool {
     let from = |p: GridPoint| (i128::from(p.x) - i128::from(d.x), i128::from(p.y) - i128::from(d.y));
     let ((ax, ay), (bx, by), (cx, cy)) = (from(a), from(b), from(c));
     (ax * ax + ay * ay) * (bx * cy - by * cx)
@@ -410,7 +410,7 @@ fn broken_rule(points: &[GridPoint], ends: &[usize], triangles: &[Triangle]) -> 
         let Some(&d) = sides.get(&(b, a)) else {
             return format!("nothing beyond {a} {b}");
         };
-        if is_in_circle(points[a], points[b], points[c], points[d]) {
+        if lies_in_circle(points[a], points[b], points[c], points[d]) {
             return format!("corner {d} is in the circle of {a} {b} {c}");
         }
     }

@@ -1,7 +1,7 @@
 ---
 id: A-13
 title: fibrin triangulates polygons with holes, scored against Rust
-status: claimed
+status: done
 waits_on:
 agent: Claude Code, 2026-12-25T21:35:00Z
 ---
