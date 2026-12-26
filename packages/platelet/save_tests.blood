@@ -1,0 +1,107 @@
+namespace platelet
+
+// These tests run on made-up disks. `compare/save/judge.py` cuts the power on the real one.
+
+fn new_file(name: str, text: str) -> NewFile {
+    NewFile { name: name.clone(), bytes: std.bytes.of_str(text) }
+}
+
+/// The names and contents in a folder, such as `a=1 b=2`.
+fn contents(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let found: Vec<str> = []
+    for entry in std.sys.Fs.list(folder)? {
+        let text = if entry.kind is .Dir { "(folder)" } else { std.sys.Fs.read_text(std.path.join(folder, entry.name))? }
+        found.push("${entry.name}=$text")
+    }
+    found.sort()
+    std.text.join(found, " ")
+}
+
+/// What went wrong in `replace_set`, or nothing.
+fn error_of(folder: str, files: [NewFile], remove: [str]) -> str needs { std.sys.Fs } {
+    try { replace_set(folder, files, remove)?; "" } catch { e => std.text.show(e) }
+}
+
+test "save puts files in place and takes others out" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        replace_set("/data/set", [new_file("a", "1"), new_file("b", "2")], [])?
+        assert contents("/data/set")? == "a=1 b=2"
+        std.sys.write_text("/data/set/other", "x")?
+        replace_set("/data/set", [new_file("b", "3"), new_file("c", "")], ["a", "not there"])?
+        assert contents("/data/set")? == "b=3 c= other=x"
+        assert !open_set("/data/set")?
+        assert !open_set("/data/nowhere")?
+        assert !std.sys.Fs.exists("/data/nowhere")?
+    }
+}
+
+test "save refuses bad names, repeated names and folders in the way" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/set/folder")?
+        for name in ["", ".", "..", "a/b", "a\\b", "a\nb", std.text.repeat("n", 256u64)] {
+            assert error_of("/set", [new_file(name, "1")], []).contains("InvalidName")
+            assert error_of("/set", [], [name.clone()]).contains("InvalidName")
+        }
+        assert error_of("/set", [new_file("a", "1"), new_file("A", "2")], []).contains("DuplicateName")
+        assert error_of("/set", [new_file("a", "1")], ["a"]).contains("DuplicateName")
+        assert error_of("/set", [new_file("a", "1"), new_file("folder", "2")], []).contains("NotAFile")
+        assert error_of("/set", [new_file("a", "1")], ["folder"]).contains("NotAFile")
+        assert contents("/set")? == "folder=(folder)"
+    }
+}
+
+test "save leaves other people's files alone, whatever they are called" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/set/.save-1")?
+        std.sys.write_text("/set/.save-0", "mine")?
+        std.sys.write_text("/set/.save-1/mark", "mine too")?
+        replace_set("/set", [new_file("a", "1"), new_file(".save-2", "2")], [])?
+        assert !open_set("/set")?
+        assert contents("/set")? == ".save-0=mine .save-1=(folder) .save-2=2 a=1"
+        assert std.sys.Fs.read_text("/set/.save-1/mark")? == "mine too"
+    }
+}
+
+test "save refuses a second one at the same time" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/set")?
+        let handle = hold("/set", false)?
+        assert error_of("/set", [new_file("a", "1")], []) == "SaveError.Busy"
+        std.sys.Fs.close(move handle)?
+        assert error_of("/set", [new_file("a", "1")], []) == ""
+    }
+}
+
+priv fn io<T>(move result: Result<T, SaveError>) -> T fails { std.sys.IoError } {
+    match move result {
+        .Ok(value) => value
+        .Err(.Io(e)) => fail e
+        .Err(_) => fail std.sys.io(.Invalid, "")
+    }
+}
+
+/// Two files change, one goes and one comes, with the power cut before and after every step.
+priv layer Cut: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/set")?
+        for name in ["a", "b", "c"] {
+            std.sys.Fs.write("/set/$name", std.bytes.of_str("old"))?
+        }
+    }
+    fn run() fails { std.sys.IoError } {
+        io(try replace_set("/set", [new_file("a", "new"), new_file("b", "new"), new_file("d", "new")], ["c"]))?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let _ = io(try open_set("/set"))?
+        let after = contents("/set") ?? "unreadable"
+        !io(try open_set("/set"))? && (after == "a=old b=old c=old" || after == "a=new b=new d=new")
+    }
+}
+
+test "save survives a power cut at every step" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Cut } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.passed()
+    assert sweep.edges() > 20u64
+}

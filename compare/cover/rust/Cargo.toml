@@ -1,0 +1,16 @@
+[package]
+name = "marrow_cover"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+fibrin-mesh = { path = "../../mesh/rust" }
+marrow-join = { path = "../../join/rust" }
+marrow-label = { path = "../../label/rust" }
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+
+[workspace]

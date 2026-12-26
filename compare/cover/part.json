@@ -1,0 +1,40 @@
+{
+  "target": "`cover_clean`",
+  "summary": "make areas fit together",
+  "blood": {
+    "package": "packages/marrow",
+    "needs": ["packages/fibrin"],
+    "source": ["cover.blood", "cover_nodes.blood", "cover_faces.blood", "cover_gaps.blood", "cover_outline.blood"],
+    "tests": "cover_tests.blood",
+    "keep": ["lib.blood", "label*.blood", "index*.blood", "cover*.blood"],
+    "words": {
+      "signature": "cover_clean_locked(points: [fibrin.GridPoint], ring_ends: [u64], area_ends: [u64], locked: [u64], options: CoverOptions) -> LockedCover fails { CoverError }",
+      "fields": "cover: CleanCover, moved: Vec<u64>"
+    },
+    "acceptance": "packages/marrow/cover_acceptance_tests.blood",
+    "change_acceptance": ["compare/cover/change/locked_tests.blood", "packages/marrow/cover_acceptance_tests.blood"],
+    "hunt_acceptance": ["compare/cover/hunt/hunt_tests.blood", "packages/marrow/cover_acceptance_tests.blood"],
+    "edit": [
+      "    let parts: Vec<CoverPart> = Vec.with_capacity(2 * edges.sides.len())\n",
+      "    let parts: Vec<CoverPart> = Vec.with_capacity(3 * edges.sides.len())\n"
+    ]
+  },
+  "rust": {
+    "package": "compare/cover/rust",
+    "needs": ["compare/mesh/rust", "compare/join/rust", "compare/label/rust"],
+    "source": ["src/lib.rs", "src/nodes.rs", "src/faces.rs", "src/gaps.rs", "src/outline.rs"],
+    "tests": "tests/cover.rs",
+    "leave_out": ["examples"],
+    "words": {
+      "signature": "cover_clean_locked(points: &[GridPoint], ring_ends: &[usize], area_ends: &[usize], locked: &[usize], options: CoverOptions) -> Result<LockedCover, CoverError>",
+      "fields": "cover: CleanCover, moved: Vec<usize>"
+    },
+    "acceptance": "compare/cover/rust/tests/acceptance.rs",
+    "change_acceptance": ["compare/cover/change/locked.rs", "compare/cover/rust/tests/acceptance.rs"],
+    "hunt_acceptance": ["compare/cover/hunt/hunt.rs", "compare/cover/rust/tests/acceptance.rs"],
+    "edit": [
+      "    let mut parts = Vec::with_capacity(2 * edges.sides.len());\n",
+      "    let mut parts = Vec::with_capacity(3 * edges.sides.len());\n"
+    ]
+  }
+}

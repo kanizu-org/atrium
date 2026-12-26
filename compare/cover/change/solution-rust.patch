@@ -1,0 +1,350 @@
+--- a/packages/cover/src/faces.rs
++++ b/packages/cover/src/faces.rs
+@@ -201,9 +201,10 @@
+     }
+ }
+ 
+-/// For each face, the area that keeps it. `NONE` for gaps and the endless one.
+-pub fn find_owners(faces: &Faces, areas: usize, rule: OverlapRule) -> Vec<usize> {
+-    let mut surface = vec![0; areas];
++/// For each face, the areas that keep it: the locked ones that it is inside of, or else one by the
++/// rule. None for gaps and the endless one.
++pub fn find_owners(faces: &Faces, is_locked: &[bool], rule: OverlapRule) -> AreaLists {
++    let mut surface = vec![0; is_locked.len()];
+     for (face, Face { double_area, .. }) in faces.faces.iter().enumerate() {
+         for &area in faces.inside.get(face) {
+             surface[area] += double_area;
+@@ -214,5 +215,16 @@
+         OverlapRule::Smallest => inside.iter().copied().min_by_key(|&area| (surface[area], area)),
+         OverlapRule::Largest => inside.iter().copied().min_by_key(|&area| (-surface[area], area)),
+     };
+-    (0..faces.faces.len()).map(|face| pick(faces.inside.get(face)).unwrap_or(NONE)).collect()
++    let mut owners = AreaLists::default();
++    let mut keepers = Vec::new();
++    for face in 0..faces.faces.len() {
++        let inside = faces.inside.get(face);
++        keepers.clear();
++        keepers.extend(inside.iter().copied().filter(|&area| is_locked[area]));
++        if keepers.is_empty() {
++            keepers.extend(pick(inside));
++        }
++        owners.push_odd(&mut keepers);
++    }
++    owners
+ }
+--- a/packages/cover/src/gaps.rs
++++ b/packages/cover/src/gaps.rs
+@@ -105,9 +105,10 @@
+         })
+     }
+ 
+-    /// Gives the gap to its neighbours, and returns those that got some of it, rising.
++    /// Gives the gap to its neighbours, and returns those that got some of it, rising. Without any,
++    /// it stays.
+     ///
+-    /// `owners` holds the area on the left of each arrow. This fills it in along the border, and
++    /// `owners` holds the area on the left of each arrow, or `NONE` where that can't grow. This fills it in along the border, and
+     /// adds the new borders in the middle of the gap to `inner`.
+     pub fn share_out(&self, net: &Net, owners: &mut [usize], inner: &mut Borders) -> Vec<usize> {
+         let mesh = &self.mesh;
+@@ -124,6 +125,9 @@
+             (from_border, Reverse((from.min(to), from.max(to))), side)
+         };
+         for (i, &arrow) in self.border.iter().enumerate() {
++            if owners[arrow ^ 1] == NONE {
++                continue;
++            }
+             let side = mesh.other_side[3 * count + i];
+             offers[side] = arrow;
+             waiting.push(entry(side, arrow));
+@@ -155,6 +159,8 @@
+         }
+         taken.sort_unstable();
+         taken.dedup();
++        // All triangles hang together, so either each one has an owner or none has.
++        taken.retain(|&area| area != NONE);
+         taken
+     }
+ }
+--- a/packages/cover/src/lib.rs
++++ b/packages/cover/src/lib.rs
+@@ -11,7 +11,7 @@
+ 
+ use faces::{Faces, OUTSIDE, find_faces, find_owners};
+ use gaps::{Gap, find_gaps};
+-use nodes::{Borders, NONE, Net, build_net};
++use nodes::{Borders, NONE, Net, Spot, build_net};
+ use outline::trace_outlines;
+ 
+ /// The farthest from zero that a coordinate may be.
+@@ -70,6 +70,14 @@
+     pub problems: Vec<CoverProblem>,
+ }
+ 
++/// What `cover_clean_locked` gives.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct LockedCover {
++    pub cover: CleanCover,
++    /// The locked areas with an edge that rounding moved. Rising.
++    pub moved: Vec<usize>,
++}
++
+ /// What is wrong with the input. When several apply, the first one here is the answer.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum CoverError {
+@@ -77,7 +85,7 @@
+     InvalidRings,
+     /// A coordinate is beyond `MAX_GRID` on either side of zero, or isn't a number.
+     CoordinateOutOfRange,
+-    /// `max_gap` is below 0 or above `MAX_GAP`, `cell` isn't above zero and finite, or `origin`
++    /// `max_gap` is below 0 or above `MAX_GAP`, a locked area isn't there, `cell` isn't above zero and finite, or `origin`
+     /// isn't finite.
+     InvalidOption,
+ }
+@@ -121,7 +129,7 @@
+     max_gap: i64,
+ ) -> Result<Vec<CoverProblem>, CoverError> {
+     check_input(points, ring_ends, area_ends, max_gap)?;
+-    let net = build_net(points, ring_ends, area_ends);
++    let (net, _) = build_net(points, ring_ends, area_ends);
+     let faces = find_faces(&net);
+     let mut problems = find_overlaps(&net, &faces, |_| Vec::new());
+     for gap in find_gaps(&net, &faces, max_gap) {
+@@ -142,14 +150,41 @@
+     area_ends: &[usize],
+     options: CoverOptions,
+ ) -> Result<CleanCover, CoverError> {
++    Ok(cover_clean_locked(points, ring_ends, area_ends, &[], options)?.cover)
++}
++
++/// Does the same as [`cover_clean`], but keeps the ground of the areas with the numbers in `locked`.
++///
++/// They get every overlap that they are in, all of them when there are several, and no part of a
++/// gap. Overlaps and gaps that nobody can solve stay, and their problems have an empty `given_to`.
++pub fn cover_clean_locked(
++    points: &[GridPoint],
++    ring_ends: &[usize],
++    area_ends: &[usize],
++    locked: &[usize],
++    options: CoverOptions,
++) -> Result<LockedCover, CoverError> {
+     check_input(points, ring_ends, area_ends, options.max_gap)?;
+-    let net = build_net(points, ring_ends, area_ends);
++    let mut is_locked = vec![false; area_ends.len()];
++    for &area in locked {
++        *is_locked.get_mut(area).ok_or(CoverError::InvalidOption)? = true;
++    }
++    let (net, mut moved) = build_net(points, ring_ends, area_ends);
++    moved.retain(|&area| is_locked[area]);
+     let faces = find_faces(&net);
+-    let face_owners = find_owners(&faces, area_ends.len(), options.overlaps);
+-    let mut problems = find_overlaps(&net, &faces, |face| vec![face_owners[face]]);
+-
+-    let mut owners: Vec<usize> =
+-        (0..2 * net.borders.sides.len()).map(|arrow| face_owners[faces.of_arrow(arrow)]).collect();
++    let face_owners = find_owners(&faces, &is_locked, options.overlaps);
++    let mut problems = find_overlaps(&net, &faces, |face| match face_owners.get(face) {
++        [owner] => vec![*owner],
++        _ => Vec::new(),
++    });
++
++    // Who can take a part of a gap that lies along each arrow, or has done so.
++    let mut owners: Vec<usize> = (0..2 * net.borders.sides.len())
++        .map(|arrow| match face_owners.get(faces.of_arrow(arrow)) {
++            &[owner] if !is_locked[owner] => owner,
++            _ => NONE,
++        })
++        .collect();
+     let mut borders = Borders::default();
+     for gap in find_gaps(&net, &faces, options.max_gap) {
+         let given_to = gap.share_out(&net, &mut owners, &mut borders);
+@@ -157,19 +192,27 @@
+     }
+     sort_problems(&mut problems);
+ 
+-    // The other new borders are those between two owners, or between one and nothing.
++    // The other new borders are those between places with different owners.
++    let mut both = Vec::new();
+     for (number, &side) in net.borders.sides.iter().enumerate() {
+-        let (left, right) = (owners[2 * number], owners[2 * number + 1]);
+-        if left != right {
+-            let mut both = vec![left, right];
+-            both.retain(|&area| area != NONE);
+-            borders.push(side, &mut both);
++        both.clear();
++        for arrow in [2 * number, 2 * number + 1] {
++            match owners[arrow] {
++                NONE => both.extend_from_slice(face_owners.get(faces.of_arrow(arrow))),
++                owner => both.push(owner),
++            }
+         }
++        borders.push(side, &mut both);
+     }
+-    let net = Net { nodes: net.nodes, borders };
+-    let outlines = trace_outlines(&net, &find_faces(&net), area_ends.len());
+-    let points = outlines.nodes.iter().map(|&node| grid_point(&net, node)).collect();
+-    Ok(CleanCover { points, ring_ends: outlines.ring_ends, area_ends: outlines.area_ends, problems })
++    let mut overlaps = vec![false; area_ends.len()];
++    for owners in (0..faces.faces.len()).map(|face| face_owners.get(face)).filter(|owners| owners.len() > 1) {
++        owners.iter().for_each(|&area| overlaps[area] = true);
++    }
++    let corners = net.nodes.clone();
++    let outlines = trace_outlines(Net { nodes: net.nodes, borders }, &overlaps);
++    let points = outlines.nodes.iter().map(|&node| grid_point(corners[node])).collect();
++    let cover = CleanCover { points, ring_ends: outlines.ring_ends, area_ends: outlines.area_ends, problems };
++    Ok(LockedCover { cover, moved })
+ }
+ 
+ fn check_input(
+@@ -228,11 +271,10 @@
+ }
+ 
+ fn lowest_corner(net: &Net, faces: &Faces, face: usize) -> GridPoint {
+-    grid_point(net, net.tail(faces.loops[faces.faces[face].outline].first))
++    grid_point(net.nodes[net.tail(faces.loops[faces.faces[face].outline].first)])
+ }
+ 
+-fn grid_point(net: &Net, node: usize) -> GridPoint {
+-    let spot = net.nodes[node];
++fn grid_point(spot: Spot) -> GridPoint {
+     GridPoint { x: spot.x as i32, y: spot.y as i32 }
+ }
+ 
+--- a/packages/cover/src/nodes.rs
++++ b/packages/cover/src/nodes.rs
+@@ -133,7 +133,8 @@
+     }
+ }
+ 
+-pub fn build_net(points: &[GridPoint], ring_ends: &[usize], area_ends: &[usize]) -> Net {
++/// Also gives the areas with an edge that no longer runs straight, rising.
++pub fn build_net(points: &[GridPoint], ring_ends: &[usize], area_ends: &[usize]) -> (Net, Vec<usize>) {
+     let (lines, areas) = collect_edges(points, ring_ends, area_ends);
+     let mut keys: Vec<u64> = points.iter().map(|&p| Spot::of(p).key()).collect();
+     add_crossings(&lines, &mut keys);
+@@ -149,8 +150,8 @@
+         edges.push(Side { low: node_at(line.a), high: node_at(line.b) }, &mut owners);
+     }
+     let nodes: Vec<Spot> = keys.iter().map(|&key| Spot::from_key(key)).collect();
+-    let borders = split_edges(&edges, &nodes);
+-    Net { nodes, borders }
++    let (borders, bent) = split_edges(&edges, &nodes);
++    (Net { nodes, borders }, bent)
+ }
+ 
+ /// The edges that came in, each place once, and the areas that have them an odd number of times.
+@@ -191,12 +192,18 @@
+ ///
+ /// A part of an edge lies a little beside it, so it may pass a pixel that the edge doesn't. It
+ /// stays as it is: the parts meet only in nodes all the same.
+-fn split_edges(edges: &Borders, nodes: &[Spot]) -> Borders {
++///
++/// Also gives the areas with an edge that has a node beside it, rising.
++fn split_edges(edges: &Borders, nodes: &[Spot]) -> (Borders, Vec<usize>) {
+     let node_of = |pass: u64| (pass & 0xffff_ffff) as usize;
++    let mut bent = Vec::new();
+     let mut parts = Vec::with_capacity(2 * edges.sides.len());
+     for run in find_passes(&edges.sides, nodes).chunk_by_mut(|a, b| *a >> 32 == *b >> 32) {
+         let number = (run[0] >> 32) as usize;
+         let side = edges.sides[number];
++        if run.iter().any(|&pass| turn(nodes[side.low], nodes[side.high], nodes[node_of(pass)]) != 0) {
++            bent.extend_from_slice(edges.areas.get(number));
++        }
+         if nodes[side.low].y > nodes[side.high].y {
+             // It goes down, so it passes nodes above each other the other way around.
+             for column in run.chunk_by_mut(|&m, &n| nodes[node_of(m)].x == nodes[node_of(n)].x) {
+@@ -218,7 +225,9 @@
+         }
+         borders.push(Side::from_key(same[0].0), &mut owners);
+     }
+-    borders
++    bent.sort_unstable();
++    bent.dedup();
++    (borders, bent)
+ }
+ 
+ /// Adds the nodes of all places where two edges cross, except where that is a corner anyway.
+--- a/packages/cover/src/outline.rs
++++ b/packages/cover/src/outline.rs
+@@ -1,7 +1,7 @@
+ //! Step 5: the outlines of everything that each area got.
+ 
+-use crate::faces::Faces;
+-use crate::nodes::{NONE, Net};
++use crate::faces::{Faces, find_faces};
++use crate::nodes::{Borders, NONE, Net, Side};
+ 
+ /// The rings of all areas, as nodes, in the form of the input.
+ #[derive(Default)]
+@@ -11,9 +11,52 @@
+     pub area_ends: Vec<usize>,
+ }
+ 
++/// Traces all areas from their borders. Those that `overlaps` says so of may lie over each other.
++pub fn trace_outlines(net: Net, overlaps: &[bool]) -> Outlines {
++    let mut rings = Vec::with_capacity(overlaps.len());
++    // Each area that lies over another one is traced on its own.
++    let mut single = Borders::default();
++    let mut apart = Vec::new();
++    for (number, &side) in net.borders.sides.iter().enumerate() {
++        let (over, mut others): (Vec<usize>, Vec<usize>) =
++            net.borders.areas.get(number).iter().partition(|&&area| overlaps[area]);
++        apart.extend(over.into_iter().map(|area| (area, number)));
++        single.push(side, &mut others);
++    }
++    apart.sort_unstable();
++    for part in apart.chunk_by(|a, b| a.0 == b.0) {
++        let sides: Vec<Side> = part.iter().map(|&(_, number)| net.borders.sides[number]).collect();
++        let mut numbers: Vec<usize> = sides.iter().flat_map(|side| [side.low, side.high]).collect();
++        numbers.sort_unstable();
++        numbers.dedup();
++        let new = |node: usize| numbers.partition_point(|&n| n < node);
++        let mut borders = Borders::default();
++        for side in sides {
++            borders.push(Side { low: new(side.low), high: new(side.high) }, &mut [part[0].0]);
++        }
++        let own = Net { nodes: numbers.iter().map(|&n| net.nodes[n]).collect(), borders };
++        let first = rings.len();
++        trace_rings(&own, &find_faces(&own), &mut rings);
++        for (_, ring) in &mut rings[first..] {
++            ring.iter_mut().for_each(|node| *node = numbers[*node]);
++        }
++    }
++    let net = Net { nodes: net.nodes, borders: single };
++    trace_rings(&net, &find_faces(&net), &mut rings);
++
++    rings.sort_unstable();
++    let mut outlines = Outlines::default();
++    for (area, ring) in rings {
++        outlines.area_ends.resize(area, outlines.ring_ends.len());
++        outlines.nodes.extend(ring);
++        outlines.ring_ends.push(outlines.nodes.len());
++    }
++    outlines.area_ends.resize(overlaps.len(), outlines.ring_ends.len());
++    outlines
++}
++
+ /// Takes faces that are inside of one area at most, and never on both sides of a border.
+-pub fn trace_outlines(net: &Net, faces: &Faces, areas: usize) -> Outlines {
+-    let mut rings = Vec::with_capacity(areas);
++fn trace_rings(net: &Net, faces: &Faces, rings: &mut Vec<(usize, Vec<usize>)>) {
+     let mut path: Vec<usize> = Vec::new();
+     // For each node, its place on the path, or `NONE`.
+     let mut place = vec![NONE; net.nodes.len()];
+@@ -30,16 +73,6 @@
+         }
+         rings.push((area, cut_ring(&mut path, 0, &mut place)));
+     }
+-
+-    rings.sort_unstable();
+-    let mut outlines = Outlines::default();
+-    for (area, ring) in rings {
+-        outlines.area_ends.resize(area, outlines.ring_ends.len());
+-        outlines.nodes.extend(ring);
+-        outlines.ring_ends.push(outlines.nodes.len());
+-    }
+-    outlines.area_ends.resize(areas, outlines.ring_ends.len());
+-    outlines
+ }
+ 
+ /// Takes the path from `start` on as a ring, which then starts at its lowest node.

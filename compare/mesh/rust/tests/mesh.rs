@@ -68,3 +68,20 @@ fn what_is_wrong() {
     assert_eq!(error(&[(0, 0), (5, 0), (5, 5), (0, 0)], &[4]), MeshError::DuplicatePoint);
     assert_eq!(error(&[(0, 0), (10, 10), (10, 0), (0, 10)], &[4]), MeshError::CrossingEdges);
 }
+
+#[test]
+fn rings_may_touch_when_asked() {
+    // A square with a hole that shares its lowest corner, as one ring and as two.
+    let points = grid(&[(0, 0), (10, 0), (10, 10), (0, 10), (0, 0), (2, 6), (6, 2)]);
+    for ends in [&[7][..], &[4, 7]] {
+        assert_eq!(triangulate(&points, ends), Err(MeshError::DuplicatePoint));
+        let triangles = triangulate_touching(&points, ends).unwrap();
+        assert_eq!(triangles.len(), 5);
+        assert!(triangles.iter().all(|t| twice(&points, t) > 0 && ![t.a, t.b, t.c].contains(&4)));
+        assert_eq!(triangles.iter().map(|t| twice(&points, t)).sum::<i64>(), 168);
+    }
+    let there_and_back = grid(&[(0, 0), (5, 5), (0, 0), (5, 5)]);
+    assert_eq!(triangulate_touching(&there_and_back, &[4]), Err(MeshError::CrossingEdges));
+    let with_a_tail = grid(&[(0, 0), (9, 0), (9, 9), (12, 12), (9, 9)]);
+    assert_eq!(triangulate_touching(&with_a_tail, &[5]), Err(MeshError::CrossingEdges));
+}

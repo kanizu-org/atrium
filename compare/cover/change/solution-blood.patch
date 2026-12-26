@@ -1,0 +1,349 @@
+--- a/packages/marrow/cover.blood
++++ b/packages/marrow/cover.blood
+@@ -53,6 +53,14 @@
+     pub problems: Vec<CoverProblem>
+ }
+ 
++/// What `cover_clean_locked` gives.
++@derive(Eq, Show)
++pub struct LockedCover {
++    pub cover: CleanCover
++    /// The locked areas with an edge that rounding moved. Rising.
++    pub moved: Vec<u64>
++}
++
+ /// What is wrong with the input. When several apply, the first one here is the answer.
+ @derive(Copy, Eq, Show)
+ pub enum CoverError {
+@@ -60,7 +68,7 @@
+     InvalidRings
+     /// A coordinate is beyond `fibrin.MAX_GRID` on either side of zero, or isn't a number.
+     CoordinateOutOfRange
+-    /// `max_gap` is below 0 or above `MAX_GAP`, `cell` isn't above zero and finite, or `origin`
++    /// `max_gap` is below 0 or above `MAX_GAP`, a locked area isn't there, `cell` isn't above zero and finite, or `origin`
+     /// isn't finite.
+     InvalidOption
+ }
+@@ -103,7 +111,8 @@
+     max_gap: i64,
+ ) -> Vec<CoverProblem> fails { CoverError } {
+     cover_check_input(points, ring_ends, area_ends, max_gap)?
+-    let net = cover_build_net(points, ring_ends, area_ends)
++    let bent: Vec<u64> = []
++    let net = cover_build_net(points, ring_ends, area_ends, mut bent)
+     let faces = cover_find_faces(net)
+     let problems = cover_find_overlaps(net, faces, { _ => .None })
+     for gap in cover_find_gaps(net, faces, max_gap) {
+@@ -124,14 +133,45 @@
+     area_ends: [u64],
+     options: CoverOptions,
+ ) -> CleanCover fails { CoverError } {
++    let LockedCover { cover, .. } = cover_clean_locked(points, ring_ends, area_ends, [], options)?
++    cover
++}
++
++/// Does the same as `cover_clean`, but keeps the ground of the areas with the numbers in `locked`.
++///
++/// They get every overlap that they are in, all of them when there are several, and no part of a
++/// gap. Overlaps and gaps that nobody can solve stay, and their problems have an empty `given_to`.
++pub fn cover_clean_locked(
++    points: [fibrin.GridPoint],
++    ring_ends: [u64],
++    area_ends: [u64],
++    locked: [u64],
++    options: CoverOptions,
++) -> LockedCover fails { CoverError } {
+     cover_check_input(points, ring_ends, area_ends, options.max_gap)?
+-    let net = cover_build_net(points, ring_ends, area_ends)
++    let is_locked = Vec.filled(area_ends.len(), false)
++    for area in locked {
++        if area >= area_ends.len() { fail CoverError.InvalidOption }
++        is_locked[area] = true
++    }
++    let moved: Vec<u64> = []
++    let net = cover_build_net(points, ring_ends, area_ends, mut moved)
++    moved.retain({ area => is_locked[area] })
++    moved.sort_unstable()
++    moved.dedup()
+     let faces = cover_find_faces(net)
+-    let face_owners = cover_find_owners(faces, area_ends.len(), options.overlaps)
+-    let problems = cover_find_overlaps(net, faces, { face => .Some(face_owners[face]) })
++    let face_owners = cover_find_owners(faces, is_locked, options.overlaps)
++    let problems = cover_find_overlaps(net, faces, { face =>
++        let keepers = cover_list(face_owners, face)
++        if keepers.len() == 1 { .Some(keepers[0]) } else { .None }
++    })
+ 
++    // Who can take a part of a gap that lies along each arrow, or has done so.
+     let arrows = 2 * net.borders.sides.len()
+-    let owners: Vec<u64> = Vec.from_fn(arrows, { arrow => face_owners[cover_face_of(faces, arrow)] })
++    let owners: Vec<u64> = Vec.from_fn(arrows, { arrow =>
++        let keepers = cover_list(face_owners, cover_face_of(faces, arrow))
++        if keepers.len() == 1 && !is_locked[keepers[0]] { keepers[0] } else { COVER_NONE }
++    })
+     let borders = cover_no_borders()
+     for gap in cover_find_gaps(net, faces, options.max_gap) {
+         let given_to = cover_share_out(net, gap, mut owners, mut borders)
+@@ -139,27 +179,36 @@
+     }
+     cover_sort_problems(mut problems)
+ 
+-    // The other new borders are those between two owners, or between one and nothing.
++    // The other new borders are those between places with different owners.
+     let both: Vec<u64> = []
+     for number in 0..net.borders.sides.len() {
+-        let left = owners[2 * number]
+-        let right = owners[2 * number + 1]
+-        if left != right {
+-            both.clear()
+-            if left != COVER_NONE { both.push(left) }
+-            if right != COVER_NONE { both.push(right) }
+-            cover_push_side(mut borders, net.borders.sides[number], mut both)
++        both.clear()
++        for arrow in (2 * number)..(2 * number + 2) {
++            if owners[arrow] != COVER_NONE {
++                both.push(owners[arrow])
++            } else {
++                for area in cover_list(face_owners, cover_face_of(faces, arrow)) { both.push(area) }
++            }
++        }
++        cover_push_side(mut borders, net.borders.sides[number], mut both)
++    }
++    let overlaps = Vec.filled(area_ends.len(), false)
++    for face in 0..faces.faces.len() {
++        let keepers = cover_list(face_owners, face)
++        if keepers.len() > 1 {
++            for area in keepers { overlaps[area] = true }
+         }
+     }
+     let clean = CoverNet { nodes: net.nodes.clone(), borders }
+-    let outlines = cover_trace_outlines(clean, cover_find_faces(clean), area_ends.len())
++    let outlines = cover_trace_outlines(clean, overlaps)
+     let CoverOutlines { nodes, ring_ends: new_ring_ends, area_ends: new_area_ends } = move outlines
+-    CleanCover {
++    let cover = CleanCover {
+         points: nodes.map({ node => cover_grid_point(clean, node) }),
+         ring_ends: new_ring_ends,
+         area_ends: new_area_ends,
+         problems,
+     }
++    LockedCover { cover, moved }
+ }
+ 
+ priv fn cover_check_input(points: [fibrin.GridPoint], ring_ends: [u64], area_ends: [u64], max_gap: i64)
+--- a/packages/marrow/cover_faces.blood
++++ b/packages/marrow/cover_faces.blood
+@@ -220,13 +220,15 @@
+     }
+ }
+ 
+-// For each face, the area that keeps it. `COVER_NONE` for gaps and the endless one.
+-priv fn cover_find_owners(faces: CoverFaces, areas: u64, rule: OverlapRule) -> Vec<u64> {
+-    let surface = Vec.filled(areas, 0i64)
++// For each face, the areas that keep it: the locked ones that it is inside of, or else one by the
++// rule. None for gaps and the endless one.
++priv fn cover_find_owners(faces: CoverFaces, is_locked: Vec<bool>, rule: OverlapRule) -> CoverLists {
++    let surface = Vec.filled(is_locked.len(), 0i64)
+     for face in 0..faces.faces.len() {
+         for area in cover_list(faces.inside, face) { surface[area] += faces.faces[face].double_area }
+     }
+-    let owners: Vec<u64> = Vec.with_capacity(faces.faces.len())
++    let owners = cover_no_lists()
++    let keepers: Vec<u64> = []
+     for face in 0..faces.faces.len() {
+         let owner = COVER_NONE
+         // The numbers rise, so the first one stays when two are the same.
+@@ -238,7 +240,12 @@
+             }
+             if is_better { owner = area }
+         }
+-        owners.push(owner)
++        keepers.clear()
++        for area in cover_list(faces.inside, face) {
++            if is_locked[area] { keepers.push(area) }
++        }
++        if keepers.len() == 0 && owner != COVER_NONE { keepers.push(owner) }
++        cover_push_odd(mut owners, mut keepers)
+     }
+     owners
+ }
+--- a/packages/marrow/cover_gaps.blood
++++ b/packages/marrow/cover_gaps.blood
+@@ -143,10 +143,11 @@
+     squared.to_i64()
+ }
+ 
+-// Gives the gap to its neighbours, and returns those that got some of it, rising.
++// Gives the gap to its neighbours, and returns those that got some of it, rising. Without any, it
++// stays.
+ //
+-// `owners` holds the area on the left of each arrow. This fills it in along the border, and adds
+-// the new borders in the middle of the gap to `inner`.
++// `owners` holds the area on the left of each arrow, or `COVER_NONE` where that can't grow. This
++// fills it in along the border, and adds the new borders in the middle of the gap to `inner`.
+ priv fn cover_share_out(
+     net: CoverNet,
+     gap: CoverGap,
+@@ -161,8 +162,10 @@
+     let waiting = std.BinaryHeap.new<CoverOffer>()
+     for i in 0..gap.border.len() {
+         let side = mesh.other_side[sides + i]
+-        offers[side] = gap.border[i]
+-        waiting.push(cover_offer(net, mesh, side, gap.border[i]))
++        if owners[gap.border[i] ^ 1] != COVER_NONE {
++            offers[side] = gap.border[i]
++            waiting.push(cover_offer(net, mesh, side, gap.border[i]))
++        }
+     }
+     while waiting.pop() is .Some(offer) {
+         let triangle = offer.side / 3
+@@ -188,6 +191,8 @@
+     }
+     taken.sort_unstable()
+     taken.dedup()
++    // All triangles hang together, so either each one has an owner or none has.
++    taken.retain({ area => area != COVER_NONE })
+     taken
+ }
+ 
+--- a/packages/marrow/cover_nodes.blood
++++ b/packages/marrow/cover_nodes.blood
+@@ -132,7 +132,13 @@
+ @inline
+ priv fn cover_head(net: CoverNet, arrow: u64) -> u64 { cover_tail(net, arrow ^ 1) }
+ 
+-priv fn cover_build_net(points: [fibrin.GridPoint], ring_ends: [u64], area_ends: [u64]) -> CoverNet {
++// Also adds the areas with an edge that no longer runs straight to `bent`, some more than once.
++priv fn cover_build_net(
++    points: [fibrin.GridPoint],
++    ring_ends: [u64],
++    area_ends: [u64],
++    mut bent: Vec<u64>,
++) -> CoverNet {
+     let found = cover_collect_edges(points, ring_ends, area_ends)
+     let keys: Vec<u64> = Vec.with_capacity(points.len())
+     for p in points { keys.push(cover_spot_key(cover_spot(p))) }
+@@ -150,7 +156,7 @@
+         cover_push_side(mut edges, side, mut owners)
+     }
+     let nodes: Vec<CoverSpot> = keys.map({ key => cover_spot_of(key) })
+-    let borders = cover_split_edges(edges, nodes)
++    let borders = cover_split_edges(edges, nodes, mut bent)
+     CoverNet { nodes, borders }
+ }
+ 
+@@ -224,7 +230,9 @@
+ //
+ // A part of an edge lies a little beside it, so it may pass a pixel that the edge doesn't. It stays
+ // as it is: the parts meet only in nodes all the same.
+-priv fn cover_split_edges(edges: CoverBorders, nodes: Vec<CoverSpot>) -> CoverBorders {
++//
++// Also adds the areas with an edge that has a node beside it to `bent`, some more than once.
++priv fn cover_split_edges(edges: CoverBorders, nodes: Vec<CoverSpot>, mut bent: Vec<u64>) -> CoverBorders {
+     let parts: Vec<CoverPart> = Vec.with_capacity(2 * edges.sides.len())
+     let passes = cover_find_passes(edges.sides, nodes)
+     let start = 0u64
+@@ -233,6 +241,14 @@
+         let end = start + 1
+         while end < passes.len() && passes[end] >> 32 == number { end += 1 }
+         let side = edges.sides[number]
++        let is_bent = false
++        for pass in passes[start..end] {
++            let node = nodes[pass & COVER_LOW_HALF]
++            is_bent = is_bent || cover_turn(nodes[side.low], nodes[side.high], node) != 0
++        }
++        if is_bent {
++            for area in cover_list(edges.areas, number) { bent.push(area) }
++        }
+         if nodes[side.low].y > nodes[side.high].y { cover_turn_columns(mut passes, start, end, nodes) }
+         for i in (start + 1)..end {
+             let part = cover_side(passes[i - 1] & COVER_LOW_HALF, passes[i] & COVER_LOW_HALF)
+--- a/packages/marrow/cover_outline.blood
++++ b/packages/marrow/cover_outline.blood
+@@ -15,9 +15,67 @@
+     nodes: Vec<u64>
+ }
+ 
++// Traces all areas from their borders. Those that `overlaps` says so of may lie over each other.
++priv fn cover_trace_outlines(net: CoverNet, overlaps: Vec<bool>) -> CoverOutlines {
++    let rings: Vec<CoverRing> = Vec.with_capacity(overlaps.len())
++    // Each area that lies over another one is traced on its own.
++    let single = CoverNet { nodes: net.nodes.clone(), borders: cover_no_borders() }
++    let apart: Vec<(u64, u64)> = []
++    let others: Vec<u64> = []
++    for number in 0..net.borders.sides.len() {
++        others.clear()
++        for area in cover_list(net.borders.areas, number) {
++            if overlaps[area] { apart.push((area, number)) } else { others.push(area) }
++        }
++        cover_push_side(mut single.borders, net.borders.sides[number], mut others)
++    }
++    apart.sort_unstable()
++    let start = 0u64
++    while start < apart.len() {
++        let area = apart[start].0
++        let end = start + 1
++        while end < apart.len() && apart[end].0 == area { end += 1 }
++        cover_trace_alone(net, area, [part.1 for part in apart[start..end]], mut rings)
++        start = end
++    }
++    cover_trace_rings(single, cover_find_faces(single), mut rings)
++
++    rings.sort_unstable()
++    let outlines = CoverOutlines { nodes: [], ring_ends: [], area_ends: Vec.with_capacity(overlaps.len()) }
++    for ring in rings {
++        while outlines.area_ends.len() < ring.area { outlines.area_ends.push(outlines.ring_ends.len()) }
++        outlines.nodes.append_copy(ring.nodes)
++        outlines.ring_ends.push(outlines.nodes.len())
++    }
++    while outlines.area_ends.len() < overlaps.len() { outlines.area_ends.push(outlines.ring_ends.len()) }
++    outlines
++}
++
++// Adds the rings of one area, from the numbers of all sides that it is on.
++priv fn cover_trace_alone(net: CoverNet, area: u64, sides: Vec<u64>, mut rings: Vec<CoverRing>) {
++    let numbers: Vec<u64> = []
++    for number in sides {
++        numbers.push(net.borders.sides[number].low)
++        numbers.push(net.borders.sides[number].high)
++    }
++    numbers.sort_unstable()
++    numbers.dedup()
++    let own = CoverNet { nodes: numbers.map({ n => net.nodes[n] }), borders: cover_no_borders() }
++    for number in sides {
++        let side = net.borders.sides[number]
++        // Both are there.
++        let low = numbers.binary_search(side.low) ?? COVER_NONE
++        let high = numbers.binary_search(side.high) ?? COVER_NONE
++        let owner: Vec<u64> = [area]
++        cover_push_side(mut own.borders, CoverSide { low, high }, mut owner)
++    }
++    let found: Vec<CoverRing> = []
++    cover_trace_rings(own, cover_find_faces(own), mut found)
++    for ring in found { rings.push(CoverRing { area, nodes: ring.nodes.map({ n => numbers[n] }) }) }
++}
++
+ // Takes faces that are inside of one area at most, and never on both sides of a border.
+-priv fn cover_trace_outlines(net: CoverNet, faces: CoverFaces, areas: u64) -> CoverOutlines {
+-    let rings: Vec<CoverRing> = Vec.with_capacity(areas)
++priv fn cover_trace_rings(net: CoverNet, faces: CoverFaces, mut rings: Vec<CoverRing>) {
+     let path: Vec<u64> = []
+     // For each node, its place on the path, or `COVER_NONE`.
+     let place = Vec.filled(net.nodes.len(), COVER_NONE)
+@@ -40,16 +98,6 @@
+         }
+         rings.push(CoverRing { area, nodes: cover_cut_ring(mut path, 0, mut place) })
+     }
+-
+-    rings.sort_unstable()
+-    let outlines = CoverOutlines { nodes: [], ring_ends: [], area_ends: Vec.with_capacity(areas) }
+-    for ring in rings {
+-        while outlines.area_ends.len() < ring.area { outlines.area_ends.push(outlines.ring_ends.len()) }
+-        outlines.nodes.append_copy(ring.nodes)
+-        outlines.ring_ends.push(outlines.nodes.len())
+-    }
+-    while outlines.area_ends.len() < areas { outlines.area_ends.push(outlines.ring_ends.len()) }
+-    outlines
+ }
+ 
+ // Takes the path from `start` on as a ring, which then starts at its lowest node.

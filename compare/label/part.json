@@ -3,6 +3,7 @@
     "package": "packages/marrow",
     "source": "label.blood",
     "tests": "label_tests.blood",
+    "keep": ["lib.blood", "label*.blood"],
     "acceptance": "packages/marrow/label_acceptance_tests.blood",
     "change_acceptance": "compare/label/change/enough_tests.blood",
     "edit": [

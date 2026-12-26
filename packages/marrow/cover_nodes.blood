@@ -1,0 +1,727 @@
+// Step 1 of `cover_clean`: every corner and every crossing becomes a node, and every edge runs
+// through the nodes whose pixels it passes. Also holds the sweep, which the next step uses too.
+namespace marrow
+
+// No slot, no line, no area.
+priv const COVER_NONE: u64 = 18446744073709551615
+
+// The low half of a number.
+priv const COVER_LOW_HALF: u64 = 0xffffffff
+
+// Added to a coordinate, so that it fits in 32 bits without a sign.
+priv const COVER_SHIFT: i64 = 2147483648
+
+// A place on the grid. Sorts from left to right, then upward.
+@derive(Copy, Eq, Ord)
+priv struct CoverSpot {
+    x: i64
+    y: i64
+}
+
+priv fn cover_spot(p: fibrin.GridPoint) -> CoverSpot {
+    CoverSpot { x: p.x.to_i64(), y: p.y.to_i64() }
+}
+
+// One number that sorts as the place does. Such numbers sort much faster than places.
+@inline
+priv fn cover_spot_key(p: CoverSpot) -> u64 {
+    cover_pair((p.x + COVER_SHIFT).to_u64(), (p.y + COVER_SHIFT).to_u64())
+}
+
+priv fn cover_spot_of(key: u64) -> CoverSpot {
+    CoverSpot { x: (key >> 32).to_i64() - COVER_SHIFT, y: (key & COVER_LOW_HALF).to_i64() - COVER_SHIFT }
+}
+
+priv fn cover_flip(p: CoverSpot) -> CoverSpot {
+    CoverSpot { x: p.y, y: p.x }
+}
+
+// Two numbers of 32 bits in one, which sorts by the first and then by the second.
+@inline
+priv fn cover_pair(high: u64, low: u64) -> u64 {
+    high << 32 | low
+}
+
+// Twice the area of `a`, `b`, `c`: above zero when they turn left. At most 2.1 * 10^18.
+@inline
+priv fn cover_turn(a: CoverSpot, b: CoverSpot, c: CoverSpot) -> i64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+// A list of area numbers, rising, for each of many things.
+priv struct CoverLists {
+    areas: Vec<u64>
+    ends: Vec<u64>
+}
+
+priv fn cover_no_lists() -> CoverLists {
+    CoverLists { areas: [], ends: [] }
+}
+
+@inline
+priv fn cover_list(lists: CoverLists, i: u64) -> [u64] {
+    let start = if i == 0 { 0u64 } else { lists.ends[i - 1] }
+    lists.areas[start..lists.ends[i]]
+}
+
+// Adds the list of all areas that are in `areas` an odd number of times. Sorts `areas`.
+priv fn cover_push_odd(mut lists: CoverLists, mut areas: Vec<u64>) {
+    if areas.len() > 1 { areas.sort_unstable() }
+    let start = lists.areas.len()
+    for area in areas {
+        // The second one of a pair takes the first one away.
+        let count = lists.areas.len()
+        if count > start && lists.areas[count - 1] == area {
+            lists.areas.truncate(count - 1)
+        } else {
+            lists.areas.push(area)
+        }
+    }
+    lists.ends.push(lists.areas.len())
+}
+
+// A straight piece of border between two nodes. `low` comes first from left to right.
+@derive(Copy)
+priv struct CoverSide {
+    low: u64
+    high: u64
+}
+
+// Between two nodes, whichever comes first.
+priv fn cover_side(a: u64, b: u64) -> CoverSide {
+    if a < b { CoverSide { low: a, high: b } } else { CoverSide { low: b, high: a } }
+}
+
+// Sides, and for each one the areas that it is a border of.
+priv struct CoverBorders {
+    sides: Vec<CoverSide>
+    areas: CoverLists
+}
+
+priv fn cover_no_borders() -> CoverBorders {
+    CoverBorders { sides: [], areas: cover_no_lists() }
+}
+
+// Adds a side with all areas that are in `areas` an odd number of times, if there are any.
+priv fn cover_push_side(mut borders: CoverBorders, side: CoverSide, mut areas: Vec<u64>) {
+    cover_push_odd(mut borders.areas, mut areas)
+    if cover_list(borders.areas, borders.areas.ends.len() - 1).len() == 0 {
+        borders.areas.ends.truncate(borders.areas.ends.len() - 1)
+    } else {
+        borders.sides.push(side)
+    }
+}
+
+// All borders, as sides that meet only in nodes.
+//
+// Each side counts as two arrows: `2 * side` from its low to its high end, and `2 * side + 1`
+// back.
+priv struct CoverNet {
+    // From left to right, then upward. Some may be on no side.
+    nodes: Vec<CoverSpot>
+    borders: CoverBorders
+}
+
+// The node that an arrow leaves from.
+@inline
+priv fn cover_tail(net: CoverNet, arrow: u64) -> u64 {
+    let side = net.borders.sides[arrow >> 1]
+    if arrow & 1 == 0 { side.low } else { side.high }
+}
+
+@inline
+priv fn cover_head(net: CoverNet, arrow: u64) -> u64 { cover_tail(net, arrow ^ 1) }
+
+priv fn cover_build_net(points: [fibrin.GridPoint], ring_ends: [u64], area_ends: [u64]) -> CoverNet {
+    let found = cover_collect_edges(points, ring_ends, area_ends)
+    let keys: Vec<u64> = Vec.with_capacity(points.len())
+    for p in points { keys.push(cover_spot_key(cover_spot(p))) }
+    cover_add_crossings(found.lines, mut keys)
+    keys.sort_u64()
+    keys.dedup()
+
+    let edges = cover_no_borders()
+    let owners: Vec<u64> = []
+    for i in 0..found.lines.len() {
+        owners.clear()
+        for area in cover_list(found.areas, i) { owners.push(area) }
+        let line = found.lines[i]
+        let side = CoverSide { low: cover_node_at(keys, line.a), high: cover_node_at(keys, line.b) }
+        cover_push_side(mut edges, side, mut owners)
+    }
+    let nodes: Vec<CoverSpot> = keys.map({ key => cover_spot_of(key) })
+    let borders = cover_split_edges(edges, nodes)
+    CoverNet { nodes, borders }
+}
+
+// Every corner is a node, so it is always there.
+priv fn cover_node_at(keys: Vec<u64>, spot: CoverSpot) -> u64 {
+    keys.binary_search(cover_spot_key(spot)) ?? COVER_NONE
+}
+
+// The edges that came in, each place once, and the areas that have them an odd number of times.
+// Those that no area has still make nodes.
+priv struct CoverEdges {
+    lines: Vec<CoverLine>
+    areas: CoverLists
+}
+
+// An edge of an area, by the keys of its ends.
+@derive(Copy, Eq, Ord)
+priv struct CoverFound {
+    low: u64
+    high: u64
+    area: u64
+}
+
+priv fn cover_collect_edges(points: [fibrin.GridPoint], ring_ends: [u64], area_ends: [u64]) -> CoverEdges {
+    let found: Vec<CoverFound> = Vec.with_capacity(points.len())
+    let ring = 0u64
+    let from = 0u64
+    for area in 0..area_ends.len() {
+        while ring < area_ends[area] {
+            let to = ring_ends[ring]
+            let last = cover_spot_key(cover_spot(points[to - 1]))
+            for p in points[from..to] {
+                let next = cover_spot_key(cover_spot(p))
+                if last < next {
+                    found.push(CoverFound { low: last, high: next, area })
+                } else if next < last {
+                    found.push(CoverFound { low: next, high: last, area })
+                }
+                last = next
+            }
+            from = to
+            ring += 1
+        }
+    }
+    found.sort_unstable()
+
+    let lines: Vec<CoverLine> = Vec.with_capacity(found.len())
+    let areas = cover_no_lists()
+    let owners: Vec<u64> = []
+    for i in 0..found.len() {
+        let edge = found[i]
+        owners.push(edge.area)
+        if i + 1 == found.len() || found[i + 1].low != edge.low || found[i + 1].high != edge.high {
+            lines.push(CoverLine { a: cover_spot_of(edge.low), b: cover_spot_of(edge.high) })
+            cover_push_odd(mut areas, mut owners)
+            owners.clear()
+        }
+    }
+    CoverEdges { lines, areas }
+}
+
+// A side by the pair of its ends, and the number of something that belongs to it.
+@derive(Copy, Eq, Ord)
+priv struct CoverPart {
+    ends: u64
+    number: u64
+}
+
+// Makes every edge run through the nodes whose pixels it passes. Sides in the same place become
+// one, and an area that has two of them has none.
+//
+// A part of an edge lies a little beside it, so it may pass a pixel that the edge doesn't. It stays
+// as it is: the parts meet only in nodes all the same.
+priv fn cover_split_edges(edges: CoverBorders, nodes: Vec<CoverSpot>) -> CoverBorders {
+    let parts: Vec<CoverPart> = Vec.with_capacity(2 * edges.sides.len())
+    let passes = cover_find_passes(edges.sides, nodes)
+    let start = 0u64
+    while start < passes.len() {
+        let number = passes[start] >> 32
+        let end = start + 1
+        while end < passes.len() && passes[end] >> 32 == number { end += 1 }
+        let side = edges.sides[number]
+        if nodes[side.low].y > nodes[side.high].y { cover_turn_columns(mut passes, start, end, nodes) }
+        for i in (start + 1)..end {
+            let part = cover_side(passes[i - 1] & COVER_LOW_HALF, passes[i] & COVER_LOW_HALF)
+            parts.push(CoverPart { ends: cover_pair(part.low, part.high), number })
+        }
+        start = end
+    }
+
+    parts.sort_unstable()
+    let borders = CoverBorders { sides: Vec.with_capacity(parts.len()), areas: cover_no_lists() }
+    let owners: Vec<u64> = []
+    for i in 0..parts.len() {
+        let ends = parts[i].ends
+        for area in cover_list(edges.areas, parts[i].number) { owners.push(area) }
+        if i + 1 == parts.len() || parts[i + 1].ends != ends {
+            let side = CoverSide { low: ends >> 32, high: ends & COVER_LOW_HALF }
+            cover_push_side(mut borders, side, mut owners)
+            owners.clear()
+        }
+    }
+    borders
+}
+
+// A side that goes down passes nodes above each other the other way around.
+priv fn cover_turn_columns(mut passes: Vec<u64>, start: u64, end: u64, nodes: Vec<CoverSpot>) {
+    let from = start
+    while from < end {
+        let x = nodes[passes[from] & COVER_LOW_HALF].x
+        let to = from + 1
+        while to < end && nodes[passes[to] & COVER_LOW_HALF].x == x { to += 1 }
+        let (i, j) = (from, to - 1)
+        while i < j {
+            passes.swap(i, j)
+            i += 1
+            j -= 1
+        }
+        from = to
+    }
+}
+
+// Adds the nodes of all places where two edges cross, except where that is a corner anyway.
+priv fn cover_add_crossings(edges: Vec<CoverLine>, mut keys: Vec<u64>) {
+    let finder = CoverCrossings { uprights: [], keys: [] }
+    let lines: Vec<CoverLine> = Vec.with_capacity(edges.len())
+    let stops: Vec<CoverSpot> = []
+    for edge in edges {
+        if edge.a.x == edge.b.x {
+            finder.uprights.push(edge)
+            stops.push(edge.a)
+        } else {
+            lines.push(edge)
+        }
+    }
+    cover_sweep(move lines, stops, mut finder)
+    keys.append_copy(finder.keys)
+}
+
+priv struct CoverCrossings {
+    uprights: Vec<CoverLine>
+    keys: Vec<u64>
+}
+
+impl CoverVisitor for CoverCrossings {
+    fn meets(mut finder: Self, line: CoverLine, along: CoverShare) {
+        let x = line.a.x + cover_rounded(along, line.b.x - line.a.x)
+        let y = line.a.y + cover_rounded(along, line.b.y - line.a.y)
+        finder.keys.push(cover_spot_key(CoverSpot { x, y }))
+    }
+
+    fn stop(mut finder: Self, order: CoverOrder, stop: u64) {
+        let upright = finder.uprights[stop]
+        let slot = cover_around(order, upright.a).above
+        while slot != COVER_NONE {
+            let line = order.lines[order.slots[slot].line]
+            if cover_turn(line.a, line.b, upright.b) < 0 { break }
+            let along = CoverShare { part: upright.a.x - line.a.x, whole: line.b.x - line.a.x }
+            let y = line.a.y + cover_rounded(along, line.b.y - line.a.y)
+            finder.keys.push(cover_spot_key(CoverSpot { x: upright.a.x, y }))
+            slot = order.slots[slot].above
+        }
+    }
+}
+
+// All pairs of a side and a node whose pixel it passes, with both of its ends among them: the side
+// in the high half of the number, the node in the low half. Sorted, each once.
+priv fn cover_find_passes(sides: Vec<CoverSide>, nodes: Vec<CoverSpot>) -> Vec<u64> {
+    // On a line that rises or falls by at most 1 for each step to the right, the pixels that it
+    // passes in a column lie next to each other. So the flat sides go from left to right, and the
+    // steep ones upward, with `x` and `y` changing places.
+    let passes: Vec<u64> = Vec.with_capacity(3 * sides.len())
+    let flat: Vec<u64> = []
+    let steep: Vec<u64> = []
+    let flat_lines: Vec<CoverLine> = []
+    let steep_lines: Vec<CoverLine> = []
+    for number in 0..sides.len() {
+        let side = sides[number]
+        passes.push(cover_pair(number, side.low))
+        passes.push(cover_pair(number, side.high))
+        let a = nodes[side.low]
+        let b = nodes[side.high]
+        if (b.y - a.y).abs() <= b.x - a.x {
+            flat.push(number)
+            flat_lines.push(CoverLine { a, b })
+        } else {
+            steep.push(number)
+            let (left, right) = (cover_flip(a), cover_flip(b))
+            let line = if left < right { CoverLine { a: left, b: right } } else { CoverLine { a: right, b: left } }
+            steep_lines.push(line)
+        }
+    }
+
+    let finder = CoverPasses { sides: move flat, nodes: nodes.clone(), passes: move passes }
+    cover_sweep(move flat_lines, nodes, mut finder)
+    let flipped: Vec<CoverSpot> = nodes.map({ node => cover_flip(node) })
+    finder.sides = move steep
+    finder.nodes = flipped.clone()
+    cover_sweep(move steep_lines, flipped, mut finder)
+
+    let CoverPasses { passes: found, .. } = move finder
+    found.sort_u64()
+    found.dedup()
+    found
+}
+
+priv struct CoverPasses {
+    // The number of the side that each line stands for.
+    sides: Vec<u64>
+    nodes: Vec<CoverSpot>
+    passes: Vec<u64>
+}
+
+impl CoverVisitor for CoverPasses {
+    fn meets(mut finder: Self, line: CoverLine, along: CoverShare) {}
+
+    fn stop(mut finder: Self, order: CoverOrder, stop: u64) {
+        // Where it passes the middle of the column, a flat line is at most 1 away from the node.
+        let node = finder.nodes[stop]
+        let highest = CoverSpot { x: node.x, y: node.y + 1 }
+        let slot = cover_around(order, CoverSpot { x: node.x, y: node.y - 1 }).above
+        while slot != COVER_NONE {
+            let i = order.slots[slot].line
+            let line = order.lines[i]
+            if cover_turn(line.a, line.b, highest) < 0 { break }
+            if cover_passes_pixel(line, node) { finder.passes.push(cover_pair(finder.sides[i], stop)) }
+            slot = order.slots[slot].above
+        }
+    }
+}
+
+// A line to sweep over. `a` lies to the left of `b`.
+@derive(Copy)
+priv struct CoverLine {
+    a: CoverSpot
+    b: CoverSpot
+}
+
+// Whether the line has a point in the pixel of `node`: up to half a step from it, without the
+// right and the upper side. `node.x` lies between both ends.
+priv fn cover_passes_pixel(line: CoverLine, node: CoverSpot) -> bool {
+    // Everything is doubled, so that the sides of the pixel are whole numbers too.
+    let from = std.num.max(2 * line.a.x, 2 * node.x - 1)
+    let to = std.num.min(2 * line.b.x, 2 * node.x + 1)
+    let bottom = 2 * node.y - 1
+    let top = 2 * node.y + 1
+    if line.b.y < line.a.y {
+        return cover_clear(line, from, bottom) <= 0 && cover_clear(line, to, top) > 0
+    }
+    // A rising line that gets to the bottom only at the right side stays outside.
+    let too_late: i64 = if line.b.y > line.a.y && to == 2 * node.x + 1 { 0 } else { 1 }
+    cover_clear(line, from, top) > 0 && cover_clear(line, to, bottom) < too_late
+}
+
+// Above zero where the line runs below the place (`x` / 2, `y` / 2).
+@inline
+priv fn cover_clear(line: CoverLine, x: i64, y: i64) -> i64 {
+    (line.b.x - line.a.x) * (y - 2 * line.a.y) - (line.b.y - line.a.y) * (x - 2 * line.a.x)
+}
+
+// Part of a way: `part / whole`, from 0 to 1. Both fit in 62 bits.
+@derive(Copy)
+priv struct CoverShare {
+    part: i64
+    whole: i64
+}
+
+@derive(Copy)
+priv struct CoverQuotient {
+    steps: i64
+    rest: i64
+}
+
+// This share of `length`, rounded down, and what is left over, as a part of `whole`.
+priv fn cover_times(share: CoverShare, length: i64) -> CoverQuotient {
+    // The product can have 92 bits. The quotient is no larger than `length`, so it always fits.
+    let product = length.abs().to_u64().mul_wide(share.part.to_u64())
+    let (steps, rest) = std.u64.div_rem_wide(product, share.whole.to_u64()) ?? (0, 0)
+    if length >= 0 {
+        CoverQuotient { steps: steps.to_i64(), rest: rest.to_i64() }
+    } else if rest == 0 {
+        CoverQuotient { steps: -steps.to_i64(), rest: 0 }
+    } else {
+        CoverQuotient { steps: -steps.to_i64() - 1, rest: share.whole - rest.to_i64() }
+    }
+}
+
+// To the nearest whole number. Halves go up.
+priv fn cover_rounded(share: CoverShare, length: i64) -> i64 {
+    let got = cover_times(share, length)
+    if got.rest >= share.whole - got.rest { got.steps + 1 } else { got.steps }
+}
+
+priv fn cover_rounded_up(share: CoverShare, length: i64) -> i64 {
+    let got = cover_times(share, length)
+    if got.rest > 0 { got.steps + 1 } else { got.steps }
+}
+
+// What to do on the way of a sweep.
+priv trait CoverVisitor {
+    // Two lines cross in their middles, this far along `line`. Can come twice for the same two.
+    fn meets(mut finder: Self, line: CoverLine, along: CoverShare)
+
+    // The sweep has come to a stop. The lines in `order` all cross its column or end there. Those
+    // that start there are missing.
+    fn stop(mut finder: Self, order: CoverOrder, stop: u64)
+}
+
+// Moves an upright line from left to right over `lines`, and keeps the order in which they cross
+// it.
+//
+// Whether two lines have changed places is only looked at where a line starts or ends, or at a
+// stop. In between, all lines go on, so the ones that must change places can do so in any order as
+// long as they are neighbours. That is why crossings never have to be compared with each other,
+// which would need numbers of 180 bits.
+priv fn cover_sweep<V: CoverVisitor>(move lines: Vec<CoverLine>, stops: Vec<CoverSpot>, mut visitor: V) {
+    let starts = cover_by_x(lines.len(), { i => lines[i].a.x })
+    let ends = cover_by_x(lines.len(), { i => lines[i].b.x })
+    let stops_by_x = cover_by_x(stops.len(), { i => stops[i].x })
+    let order = cover_new_order(move lines)
+    let started = 0u64
+    let ended = 0u64
+    let stopped = 0u64
+    while ended < ends.len() {
+        let x = order.lines[ends[ended]].b.x
+        if started < starts.len() { x = std.num.min(x, order.lines[starts[started]].a.x) }
+        if stopped < stops.len() { x = std.num.min(x, stops[stops_by_x[stopped]].x) }
+
+        cover_swap_until(mut order, x, mut visitor)
+        while stopped < stops.len() && stops[stops_by_x[stopped]].x == x {
+            visitor.stop(order, stops_by_x[stopped])
+            stopped += 1
+        }
+        while ended < ends.len() && order.lines[ends[ended]].b.x == x {
+            cover_remove(mut order, ends[ended], mut visitor)
+            ended += 1
+        }
+        // Two lines that cross just here may have had an end between them.
+        cover_swap_until(mut order, x, mut visitor)
+        while started < starts.len() && order.lines[starts[started]].a.x == x {
+            cover_insert(mut order, starts[started], mut visitor)
+            started += 1
+        }
+    }
+}
+
+// The numbers below `count`, sorted by the `x` that each one has.
+priv fn cover_by_x(count: u64, x_of: |u64| -> i64) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count { order.push(cover_pair((x_of(i) + COVER_SHIFT).to_u64(), i)) }
+    order.sort_u64()
+    for key in mut order { key = key & COVER_LOW_HALF }
+    order
+}
+
+// The lines that cross the sweep, from bottom to top, in a search tree.
+priv struct CoverOrder {
+    lines: Vec<CoverLine>
+    root: u64
+    slots: Vec<CoverSlot>
+    // Where each line is.
+    slot_of: Vec<u64>
+    // The next crossings, by the first whole `x` at or after them: that in the high half of the
+    // number, the lower line in the low half. All bits are turned over, because the heap gives the
+    // largest number first.
+    meetings: std.BinaryHeap<u64>
+    // For each line, its latest entry in `meetings`, and the line above that it meets there. Older
+    // entries no longer count.
+    entry: Vec<u64>
+    partner: Vec<u64>
+}
+
+// A place in the tree. When two lines cross, they change slots and the tree stays as it is.
+@derive(Copy)
+priv struct CoverSlot {
+    line: u64
+    up: u64
+    left: u64
+    right: u64
+    below: u64
+    above: u64
+}
+
+priv fn cover_new_order(move lines: Vec<CoverLine>) -> CoverOrder {
+    let count = lines.len()
+    let none = COVER_NONE
+    let empty = CoverSlot { line: none, up: none, left: none, right: none, below: none, above: none }
+    CoverOrder {
+        lines: move lines,
+        root: none,
+        slots: Vec.filled(count, empty),
+        slot_of: Vec.filled(count, none),
+        meetings: std.BinaryHeap.new<u64>(),
+        entry: Vec.filled(count, none),
+        partner: Vec.filled(count, none),
+    }
+}
+
+@derive(Copy)
+priv struct CoverPlace {
+    below: u64
+    above: u64
+}
+
+// The last slot whose line is below `p`, and the first one whose line isn't. `COVER_NONE` when
+// there is none. `p` lies in the column of the sweep.
+priv fn cover_around(order: CoverOrder, p: CoverSpot) -> CoverPlace {
+    let below = COVER_NONE
+    let above = COVER_NONE
+    let slot = order.root
+    while slot != COVER_NONE {
+        let line = order.lines[order.slots[slot].line]
+        if cover_turn(line.a, line.b, p) > 0 {
+            below = slot
+            slot = order.slots[slot].right
+        } else {
+            above = slot
+            slot = order.slots[slot].left
+        }
+    }
+    CoverPlace { below, above }
+}
+
+// Whether `line`, which starts here, belongs above `other`. Where both go through the same place,
+// the way they go on decides.
+priv fn cover_starts_above(order: CoverOrder, line: u64, other: u64) -> bool {
+    let new = order.lines[line]
+    let old = order.lines[other]
+    let side = cover_turn(old.a, old.b, new.a)
+    if side == 0 { side = cover_turn(old.a, old.b, new.b) }
+    side > 0 || side == 0 && line > other
+}
+
+priv fn cover_insert<V: CoverVisitor>(mut order: CoverOrder, line: u64, mut visitor: V) {
+    let up = COVER_NONE
+    let below = COVER_NONE
+    let above = COVER_NONE
+    let slot = order.root
+    while slot != COVER_NONE {
+        up = slot
+        if cover_starts_above(order, line, order.slots[slot].line) {
+            below = slot
+            slot = order.slots[slot].right
+        } else {
+            above = slot
+            slot = order.slots[slot].left
+        }
+    }
+
+    // Each line starts once, so the slot with its number is free.
+    let new = line
+    order.slots[new] = CoverSlot { line, up, left: COVER_NONE, right: COVER_NONE, below, above }
+    order.slot_of[line] = new
+    if up == COVER_NONE {
+        order.root = new
+    } else if up == below {
+        order.slots[up].right = new
+    } else {
+        order.slots[up].left = new
+    }
+    while order.slots[new].up != COVER_NONE && cover_weight(new) > cover_weight(order.slots[new].up) {
+        cover_lift(mut order, new)
+    }
+    cover_link(mut order, below, new, mut visitor)
+    cover_link(mut order, new, above, mut visitor)
+}
+
+priv fn cover_remove<V: CoverVisitor>(mut order: CoverOrder, line: u64, mut visitor: V) {
+    let slot = order.slot_of[line]
+    while order.slots[slot].left != COVER_NONE && order.slots[slot].right != COVER_NONE {
+        let left = order.slots[slot].left
+        let right = order.slots[slot].right
+        cover_lift(mut order, if cover_weight(left) > cover_weight(right) { left } else { right })
+    }
+    let old = order.slots[slot]
+    cover_replace_child(mut order, old.up, slot, if old.left == COVER_NONE { old.right } else { old.left })
+    cover_link(mut order, old.below, old.above, mut visitor)
+}
+
+// Turns the tree so that `slot` takes the place of the one over it.
+priv fn cover_lift(mut order: CoverOrder, slot: u64) {
+    let parent = order.slots[slot].up
+    let grandparent = order.slots[parent].up
+    let moved = COVER_NONE
+    if order.slots[parent].left == slot {
+        moved = order.slots[slot].right
+        order.slots[parent].left = moved
+        order.slots[slot].right = parent
+    } else {
+        moved = order.slots[slot].left
+        order.slots[parent].right = moved
+        order.slots[slot].left = parent
+    }
+    if moved != COVER_NONE { order.slots[moved].up = parent }
+    cover_replace_child(mut order, grandparent, parent, slot)
+    order.slots[parent].up = slot
+}
+
+// Puts `new`, which may be `COVER_NONE`, where `old` hangs under `parent`.
+priv fn cover_replace_child(mut order: CoverOrder, parent: u64, old: u64, new: u64) {
+    if parent == COVER_NONE {
+        order.root = new
+    } else if order.slots[parent].left == old {
+        order.slots[parent].left = new
+    } else {
+        order.slots[parent].right = new
+    }
+    if new != COVER_NONE { order.slots[new].up = parent }
+}
+
+// Makes two slots neighbours. Either can be `COVER_NONE`.
+priv fn cover_link<V: CoverVisitor>(mut order: CoverOrder, below: u64, above: u64, mut visitor: V) {
+    if below != COVER_NONE { order.slots[below].above = above }
+    if above != COVER_NONE { order.slots[above].below = below }
+    cover_plan_meeting(mut order, below, above, mut visitor)
+}
+
+// Looks whether the lines in two neighbouring slots cross further on.
+priv fn cover_plan_meeting<V: CoverVisitor>(mut order: CoverOrder, below: u64, above: u64, mut visitor: V) {
+    if below == COVER_NONE || above == COVER_NONE { return }
+    let low = order.slots[below].line
+    let high = order.slots[above].line
+    let a = order.lines[low]
+    let b = order.lines[high]
+    // They do if each one ends on the other side of the other. An end on the other line makes no
+    // crossing, because it's a corner.
+    if cover_turn(a.a, a.b, b.b) >= 0 || cover_turn(b.a, b.b, a.b) <= 0 { return }
+    let zero = CoverSpot { x: 0, y: 0 }
+    let way_a = CoverSpot { x: a.b.x - a.a.x, y: a.b.y - a.a.y }
+    let way_b = CoverSpot { x: b.b.x - b.a.x, y: b.b.y - b.a.y }
+    let between = CoverSpot { x: b.a.x - a.a.x, y: b.a.y - a.a.y }
+    let along = CoverShare { part: cover_turn(zero, way_b, between), whole: cover_turn(zero, way_b, way_a) }
+    visitor.meets(a, along)
+    let x = a.a.x + cover_rounded_up(along, way_a.x)
+    let entry = cover_pair((x + COVER_SHIFT).to_u64(), low)
+    order.entry[low] = entry
+    order.partner[low] = high
+    order.meetings.push(entry ^ COVER_NONE)
+}
+
+// Lets all neighbours that cross at or before `x` change places.
+priv fn cover_swap_until<V: CoverVisitor>(mut order: CoverOrder, x: i64, mut visitor: V) {
+    let last = cover_pair((x + COVER_SHIFT).to_u64(), COVER_LOW_HALF)
+    while order.meetings.peek_cloned() is .Some(turned) {
+        let entry = turned ^ COVER_NONE
+        if entry > last { return }
+        let _ = order.meetings.pop()
+        let low = entry & COVER_LOW_HALF
+        let below = order.slot_of[low]
+        let above = order.slots[below].above
+        if above == COVER_NONE || order.entry[low] != entry || order.partner[low] != order.slots[above].line {
+            continue
+        }
+        let high = order.slots[above].line
+        order.partner[low] = COVER_NONE
+        order.slots[below].line = high
+        order.slots[above].line = low
+        order.slot_of[high] = below
+        order.slot_of[low] = above
+        cover_plan_meeting(mut order, order.slots[below].below, below, mut visitor)
+        cover_plan_meeting(mut order, above, order.slots[above].above, mut visitor)
+    }
+}
+
+// A number that looks random. The heaviest slot of each part of the tree is on top, which keeps
+// the tree flat whatever comes in.
+@overflow(wrap)
+priv fn cover_weight(slot: u64) -> u64 {
+    // SplitMix64. Only the speed depends on it.
+    let z = (slot + 1) * 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}

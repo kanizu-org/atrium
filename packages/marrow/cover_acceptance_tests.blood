@@ -1,0 +1,1916 @@
+namespace marrow
+
+// Written by compare/cover/cases.py. Change that file, not this one.
+
+// The three flat lists that hold a map.
+priv struct AcceptCoverMap {
+    points: Vec<fibrin.GridPoint>
+    ring_ends: Vec<u64>
+    area_ends: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv struct AcceptCoverSide {
+    a: fibrin.GridPoint
+    b: fibrin.GridPoint
+}
+
+priv fn accept_cover_empty() -> AcceptCoverMap {
+    AcceptCoverMap { points: [], ring_ends: [], area_ends: [] }
+}
+
+priv fn accept_cover_corners(ring: [(i32, i32)]) -> Vec<fibrin.GridPoint> {
+    let points: Vec<fibrin.GridPoint> = []
+    for corner in ring {
+        points.push(fibrin.GridPoint { x: corner.0, y: corner.1 })
+    }
+    points
+}
+
+// Adds an area with one ring.
+priv fn accept_cover_add(mut map: AcceptCoverMap, ring: [(i32, i32)]) {
+    for p in accept_cover_corners(ring) {
+        map.points.push(p)
+    }
+    map.ring_ends.push(map.points.len())
+    map.area_ends.push(map.ring_ends.len())
+}
+
+priv fn accept_cover_map(areas: [Vec<Vec<(i32, i32)>>]) -> AcceptCoverMap {
+    let map = accept_cover_empty()
+    for rings in areas {
+        for ring in rings {
+            for p in accept_cover_corners(ring) {
+                map.points.push(p)
+            }
+            map.ring_ends.push(map.points.len())
+        }
+        map.area_ends.push(map.ring_ends.len())
+    }
+    map
+}
+
+priv fn accept_cover_start(ends: [u64], i: u64) -> u64 {
+    if i == 0u64 { 0u64 } else { ends[i - 1u64] }
+}
+
+priv fn accept_cover_sides(map: AcceptCoverMap, area: u64) -> Vec<AcceptCoverSide> {
+    let sides: Vec<AcceptCoverSide> = []
+    for ring in accept_cover_start(map.area_ends, area)..map.area_ends[area] {
+        let (start, end) = (accept_cover_start(map.ring_ends, ring), map.ring_ends[ring])
+        for i in start..end {
+            let next = if i + 1u64 == end { start } else { i + 1u64 }
+            sides.push(AcceptCoverSide { a: map.points[i], b: map.points[next] })
+        }
+    }
+    sides
+}
+
+priv fn accept_cover_list(numbers: [u64]) -> str {
+    let texts: Vec<str> = []
+    for number in numbers {
+        texts.push("$number")
+    }
+    std.text.join(texts, ", ")
+}
+
+priv fn accept_cover_problem(kind: str, areas: [u64], double_area: i64, x: i32, y: i32, given_to: [u64]) -> str {
+    "$kind of ${accept_cover_list(areas)}, $double_area at ($x, $y), to ${accept_cover_list(given_to)}"
+}
+
+priv fn accept_cover_problems(found: [CoverProblem]) -> Vec<str> {
+    let texts: Vec<str> = []
+    for p in found {
+        let kind = match p.kind {
+            .Overlap => "Overlap",
+            .Gap => "Gap",
+        }
+        texts.push(accept_cover_problem(kind, p.areas, p.double_area, p.at.x, p.at.y, p.given_to))
+    }
+    texts
+}
+
+priv fn accept_cover_error(error: CoverError) -> str {
+    match error {
+        .InvalidRings => "InvalidRings",
+        .CoordinateOutOfRange => "CoordinateOutOfRange",
+        .InvalidOption => "InvalidOption",
+    }
+}
+
+priv fn accept_cover_wide(p: fibrin.GridPoint) -> (i64, i64) {
+    (p.x.to_i64(), p.y.to_i64())
+}
+
+// Twice the surface of the triangle a, b, c, above zero when it turns left.
+priv fn accept_cover_turn(a: fibrin.GridPoint, b: fibrin.GridPoint, c: fibrin.GridPoint) -> i64 {
+    let (ax, ay) = accept_cover_wide(a)
+    let (bx, by) = accept_cover_wide(b)
+    let (cx, cy) = accept_cover_wide(c)
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+priv fn accept_cover_between(c: i32, a: i32, b: i32) -> bool {
+    if a < b { a <= c && c <= b } else { b <= c && c <= a }
+}
+
+// Whether c lies on a side, but not at its ends.
+priv fn accept_cover_lies_on(c: fibrin.GridPoint, side: AcceptCoverSide) -> bool {
+    let (a, b) = (side.a, side.b)
+    if (c.x == a.x && c.y == a.y) || (c.x == b.x && c.y == b.y) {
+        return false
+    }
+    accept_cover_between(c.x, a.x, b.x) && accept_cover_between(c.y, a.y, b.y) && accept_cover_turn(a, b, c) == 0i64
+}
+
+priv fn accept_cover_apart(p: i64, q: i64) -> bool {
+    (p < 0i64 && q > 0i64) || (p > 0i64 && q < 0i64)
+}
+
+priv fn accept_cover_crosses(s: AcceptCoverSide, t: AcceptCoverSide) -> bool {
+    accept_cover_apart(accept_cover_turn(s.a, s.b, t.a), accept_cover_turn(s.a, s.b, t.b))
+        && accept_cover_apart(accept_cover_turn(t.a, t.b, s.a), accept_cover_turn(t.a, t.b, s.b))
+}
+
+// Whether the place a hair to the left of the middle of `beside` is inside an odd number of rings.
+priv fn accept_cover_holds(sides: [AcceptCoverSide], beside: AcceptCoverSide) -> bool {
+    let (px, py) = accept_cover_wide(beside.a)
+    let (qx, qy) = accept_cover_wide(beside.b)
+    // Twice the middle, and which way is left.
+    let (mx, my) = (px + qx, py + qy)
+    let (nx, ny) = (py - qy, qx - px)
+    let odd = false
+    for s in sides {
+        let (ax, ay) = accept_cover_wide(s.a)
+        let (bx, by) = accept_cover_wide(s.b)
+        let a_above = 2i64 * ay > my || (2i64 * ay == my && ny < 0i64)
+        let b_above = 2i64 * by > my || (2i64 * by == my && ny < 0i64)
+        if a_above != b_above {
+            let side = (bx - ax) * (my - 2i64 * ay) - (mx - 2i64 * ax) * (by - ay)
+            if side == 0i64 {
+                side = (bx - ax) * ny - nx * (by - ay)
+            }
+            if (side > 0i64) == (by > ay) {
+                odd = !odd
+            }
+        }
+    }
+    odd
+}
+
+// Below zero when p comes before q.
+priv fn accept_cover_order(p: fibrin.GridPoint, q: fibrin.GridPoint) -> i64 {
+    if p.x != q.x { p.x.to_i64() - q.x.to_i64() } else { p.y.to_i64() - q.y.to_i64() }
+}
+
+priv fn accept_cover_rises(p: [fibrin.GridPoint], q: [fibrin.GridPoint]) -> bool {
+    for i in 0u64..std.num.min(p.len(), q.len()) {
+        let order = accept_cover_order(p[i], q[i])
+        if order != 0i64 {
+            return order < 0i64
+        }
+    }
+    p.len() < q.len()
+}
+
+priv fn accept_cover_ends_fit(ends: [u64], last: u64) -> bool {
+    let before = 0u64
+    for end in ends {
+        if end < before {
+            return false
+        }
+        before = end
+    }
+    before == last
+}
+
+// The first promise of SPEC.md that a small result breaks, or an empty text. Exact.
+priv fn accept_cover_broken(count: u64, map: AcceptCoverMap) -> str {
+    if map.area_ends.len() != count {
+        return "there are ${map.area_ends.len()} areas"
+    }
+    if !accept_cover_ends_fit(map.ring_ends, map.points.len()) || !accept_cover_ends_fit(map.area_ends, map.ring_ends.len()) {
+        return "the lists don't fit"
+    }
+    for ring in 0u64..map.ring_ends.len() {
+        let (start, end) = (accept_cover_start(map.ring_ends, ring), map.ring_ends[ring])
+        if end - start < 3u64 {
+            return "ring $ring is too short"
+        }
+        for i in start..end {
+            if i > start && accept_cover_order(map.points[start], map.points[i]) > 0i64 {
+                return "ring $ring doesn't start at its lowest corner"
+            }
+            for j in start..i {
+                if accept_cover_order(map.points[i], map.points[j]) == 0i64 {
+                    return "ring $ring meets itself"
+                }
+            }
+        }
+    }
+    let areas: Vec<Vec<AcceptCoverSide>> = []
+    for area in 0u64..count {
+        for ring in (accept_cover_start(map.area_ends, area) + 1u64)..map.area_ends[area] {
+            let middle = accept_cover_start(map.ring_ends, ring)
+            let before = map.points[accept_cover_start(map.ring_ends, ring - 1u64)..middle]
+            if !accept_cover_rises(before, map.points[middle..map.ring_ends[ring]]) {
+                return "rings in the wrong order"
+            }
+        }
+        areas.push(accept_cover_sides(map, area))
+    }
+    for area in 0u64..count {
+        for i in 0u64..areas[area].len() {
+            let side = areas[area][i]
+            let back = AcceptCoverSide { a: side.b, b: side.a }
+            // The area on the other side.
+            let beyond = count
+            for other in 0u64..count {
+                for j in 0u64..areas[other].len() {
+                    let t = areas[other][j]
+                    if t == side && (other != area || i != j) {
+                        return "two areas are on the same side of $side"
+                    }
+                    if t == back {
+                        beyond = other
+                    }
+                    if accept_cover_crosses(side, t) || accept_cover_lies_on(t.a, side) {
+                        return "$side crosses or touches $t"
+                    }
+                }
+            }
+            if beyond == area {
+                return "area $area has a border inside itself"
+            }
+            for other in 0u64..count {
+                if accept_cover_holds(areas[other], side) != (other == area) {
+                    return "area $other is wrong to the left of $side"
+                }
+                if accept_cover_holds(areas[other], back) != (other == beyond) {
+                    return "area $other is wrong to the right of $side"
+                }
+            }
+        }
+    }
+    ""
+}
+
+// Both functions, on a small map. `wanted` is the one right answer.
+priv fn accept_cover_fits(
+    areas: Vec<Vec<Vec<(i32, i32)>>>,
+    max_gap: i64,
+    overlaps: OverlapRule,
+    wanted: Vec<Vec<Vec<(i32, i32)>>>,
+    listed: Vec<str>,
+) fails { CoverError } {
+    let map = accept_cover_map(areas)
+    let without: Vec<str> = []
+    for text in listed {
+        without.push("${text.split(", to ")[0u64]}, to ")
+    }
+    assert accept_cover_problems(cover_check(map.points, map.ring_ends, map.area_ends, max_gap)?) == without
+
+    let cover = cover_clean(map.points, map.ring_ends, map.area_ends, CoverOptions { max_gap, overlaps })?
+    let found = accept_cover_problems(cover.problems)
+    let came = AcceptCoverMap { points: cover.points.clone(), ring_ends: cover.ring_ends.clone(), area_ends: cover.area_ends.clone() }
+    assert accept_cover_broken(areas.len(), came) == ""
+    let right = accept_cover_map(wanted)
+    assert came.area_ends == right.area_ends
+    for area in 0u64..areas.len() {
+        assert accept_cover_sides(came, area) == accept_cover_sides(right, area)
+    }
+    assert came.ring_ends == right.ring_ends
+    assert found == listed
+}
+
+priv fn accept_cover_refused(points: Vec<(i32, i32)>, ring_ends: Vec<u64>, area_ends: Vec<u64>, max_gap: i64, wanted: str) {
+    let corners = accept_cover_corners(points)
+    let (from_check, from_clean) = ("", "")
+    try {
+        let _ = cover_check(corners, ring_ends, area_ends, max_gap)?
+    } catch {
+        error => from_check = accept_cover_error(error),
+    }
+    try {
+        let _ = cover_clean(corners, ring_ends, area_ends, CoverOptions { max_gap, overlaps: .First })?
+    } catch {
+        error => from_clean = accept_cover_error(error),
+    }
+    assert from_check == wanted
+    assert from_clean == wanted
+}
+
+// The corners as text, or the error.
+priv fn accept_cover_grid(points: Vec<(f64, f64)>, origin: (f64, f64), cell: f64) -> str {
+    let floats: Vec<Point2> = []
+    for p in points {
+        floats.push(Point2 { x: p.0, y: p.1 })
+    }
+    let texts: Vec<str> = []
+    try {
+        for p in to_grid(floats, Point2 { x: origin.0, y: origin.1 }, cell)? {
+            texts.push("${p.x} ${p.y}")
+        }
+        std.text.join(texts, ", ")
+    } catch {
+        error => accept_cover_error(error),
+    }
+}
+
+// SplitMix64.
+@derive(Copy)
+priv struct AcceptCoverRandom {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn AcceptCoverRandom.below(mut r: AcceptCoverRandom, n: i32) -> i32 {
+    r.state += 0x9E3779B97F4A7C15u64
+    let z = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    ((z ^ (z >> 31u64)) % n.to_u64()).to_i32()
+}
+
+// Square plots of `side` units in rows, each corner of each one off by up to `error`.
+priv fn accept_cover_plots(count: i32, side: i32, error: i32) -> AcceptCoverMap {
+    let r = AcceptCoverRandom { state: 1u64 }
+    let across = 1i32
+    while across * across < count {
+        across += 1i32
+    }
+    let map = accept_cover_empty()
+    for i in 0i32..count {
+        let (x, y) = (i % across * side, i / across * side)
+        let ring: Vec<(i32, i32)> = []
+        for (dx, dy) in [(0i32, 0i32), (side, 0i32), (side, side), (0i32, side)] {
+            let px = x + dx + r.below(2i32 * error + 1i32) - error
+            ring.push((px, y + dy + r.below(2i32 * error + 1i32) - error))
+        }
+        accept_cover_add(mut map, ring)
+    }
+    map
+}
+
+// Two squares side by side. The ring of the second runs along the shared side `copies` times.
+priv fn accept_cover_copies_of_one_edge(copies: i32) -> AcceptCoverMap {
+    let map = accept_cover_empty()
+    accept_cover_add(mut map, [(0i32, 0i32), (1000i32, 0i32), (1000i32, 1000i32), (0i32, 1000i32)])
+    let ring: Vec<(i32, i32)> = [(1000i32, 0i32), (2000i32, 0i32), (2000i32, 1000i32)]
+    for i in 0i32..copies {
+        ring.push((1000i32, 1000i32 * (1i32 - i % 2i32)))
+    }
+    accept_cover_add(mut map, ring)
+    map
+}
+
+priv fn accept_cover_many_in_one_place(count: i32) -> AcceptCoverMap {
+    let map = accept_cover_empty()
+    for _ in 0i32..count {
+        accept_cover_add(mut map, [(0i32, 0i32), (10i32, 0i32), (10i32, 10i32), (0i32, 10i32)])
+    }
+    map
+}
+
+// A comb with its teeth up, and a bar across all of them.
+priv fn accept_cover_comb(teeth: i32, high: i32) -> AcceptCoverMap {
+    let ring: Vec<(i32, i32)> = [(0i32, 0i32), (30i32 * teeth - 20i32, 0i32)]
+    for k in 0i32..teeth {
+        let x = 30i32 * (teeth - 1i32 - k)
+        ring.push((x + 10i32, high))
+        ring.push((x, high))
+        if x > 0i32 {
+            ring.push((x, 10i32))
+            ring.push((x - 20i32, 10i32))
+        }
+    }
+    let map = accept_cover_empty()
+    accept_cover_add(mut map, ring)
+    let (left, low, right) = (-5i32, high / 2i32, 30i32 * teeth - 15i32)
+    accept_cover_add(mut map, [(left, low), (right, low), (right, low + 8i32), (left, low + 8i32)])
+    map
+}
+
+// Long thin triangles through nearly one place.
+priv fn accept_cover_needles(count: i32) -> AcceptCoverMap {
+    let r = AcceptCoverRandom { state: 21u64 }
+    let map = accept_cover_empty()
+    for _ in 0i32..count {
+        let x = r.below(20001i32) - 10000i32
+        let y = r.below(20001i32) - 10000i32
+        let ring: Vec<(i32, i32)> = [(x, y)]
+        for _ in 0i32..2i32 {
+            let px = r.below(9i32) - 4i32 - x
+            ring.push((px, r.below(9i32) - 4i32 - y))
+        }
+        accept_cover_add(mut map, ring)
+    }
+    map
+}
+
+@overflow(wrap)
+priv fn accept_cover_digest(mut digest: u64, number: i64) {
+    digest = (digest ^ number.to_u64()) * 0x9E3779B97F4A7C15u64
+    digest = digest ^ (digest >> 29u64)
+}
+
+priv fn accept_cover_digest_problems(mut digest: u64, problems: [CoverProblem]) {
+    for p in problems {
+        let gap = match p.kind {
+            .Overlap => 0i64,
+            .Gap => 1i64,
+        }
+        accept_cover_digest(mut digest, gap)
+        accept_cover_digest(mut digest, p.areas.len().to_i64())
+        for area in p.areas {
+            accept_cover_digest(mut digest, area.to_i64())
+        }
+        accept_cover_digest(mut digest, p.given_to.len().to_i64())
+        for area in p.given_to {
+            accept_cover_digest(mut digest, area.to_i64())
+        }
+        accept_cover_digest(mut digest, p.double_area)
+        accept_cover_digest(mut digest, p.at.x.to_i64())
+        accept_cover_digest(mut digest, p.at.y.to_i64())
+    }
+}
+
+// Both functions, on a large map: how many corners, rings and problems come out, and a digest of
+// every number in the one right answer.
+priv fn accept_cover_fits_large(
+    map: AcceptCoverMap,
+    max_gap: i64,
+    overlaps: OverlapRule,
+    corners: u64,
+    rings: u64,
+    problems: u64,
+    check_digest: u64,
+    clean_digest: u64,
+) fails { CoverError } {
+    let listed = cover_check(map.points, map.ring_ends, map.area_ends, max_gap)?
+    assert listed.len() == problems
+    let digest = 0u64
+    accept_cover_digest_problems(mut digest, listed)
+    assert digest == check_digest
+
+    let cover = cover_clean(map.points, map.ring_ends, map.area_ends, CoverOptions { max_gap, overlaps })?
+    assert cover.points.len() == corners
+    assert cover.ring_ends.len() == rings
+    assert cover.area_ends.len() == map.area_ends.len()
+    assert cover.problems.len() == problems
+    digest = 0u64
+    for p in cover.points {
+        accept_cover_digest(mut digest, p.x.to_i64())
+        accept_cover_digest(mut digest, p.y.to_i64())
+    }
+    for end in cover.ring_ends {
+        accept_cover_digest(mut digest, end.to_i64())
+    }
+    for end in cover.area_ends {
+        accept_cover_digest(mut digest, end.to_i64())
+    }
+    accept_cover_digest_problems(mut digest, cover.problems)
+    assert digest == clean_digest
+}
+
+// Nothing to do.
+test "one square stays as it is" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (10, 0), (10, 10), (0, 10)]],
+        ],
+        5i64,
+        .First,
+        [
+            [[(0, 0), (10, 0), (10, 10), (0, 10)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// An outline that turns right, a hole that turns left, rings in another order.
+test "rings are turned the right way and start at their lowest corner" {
+    accept_cover_fits(
+        [
+            [[(80, 20), (60, 20), (60, 0), (80, 0)], [(10, 10), (40, 10), (40, 40), (10, 40)], [(0, 50), (50, 50), (50, 0), (0, 0)]],
+        ],
+        5i64,
+        .First,
+        [
+            [[(0, 0), (50, 0), (50, 50), (0, 50)], [(10, 10), (10, 40), (40, 40), (40, 10)], [(60, 0), (80, 0), (80, 20), (60, 20)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// Four rooms and one in a hole, all with each other's corners.
+test "neighbours that fit already come back the same" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (50, 0), (50, 20), (50, 50), (20, 50), (0, 50)], [(10, 10), (10, 30), (30, 30), (30, 10)]],
+            [[(50, 0), (90, 0), (90, 20), (50, 20)]],
+            [[(50, 20), (90, 20), (90, 50), (50, 50)]],
+            [[(0, 50), (20, 50), (50, 50), (90, 50), (90, 60), (0, 60)]],
+            [[(10, 10), (30, 10), (30, 30), (10, 30)]],
+        ],
+        8i64,
+        .Smallest,
+        [
+            [[(0, 0), (50, 0), (50, 20), (50, 50), (20, 50), (0, 50)], [(10, 10), (10, 30), (30, 30), (30, 10)]],
+            [[(50, 0), (90, 0), (90, 20), (50, 20)]],
+            [[(50, 20), (90, 20), (90, 50), (50, 50)]],
+            [[(0, 50), (20, 50), (50, 50), (90, 50), (90, 60), (0, 60)]],
+            [[(10, 10), (30, 10), (30, 30), (10, 30)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// Each of three neighbours gets the corners of the others.
+test "a shared side with corners in different places" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (30, 0), (30, 7), (30, 20), (0, 20)]],
+            [[(30, 0), (50, 0), (50, 12), (30, 12), (30, 5)]],
+            [[(30, 12), (50, 12), (50, 20), (30, 20), (30, 17)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (30, 0), (30, 5), (30, 7), (30, 12), (30, 17), (30, 20), (0, 20)]],
+            [[(30, 0), (50, 0), (50, 12), (30, 12), (30, 7), (30, 5)]],
+            [[(30, 12), (50, 12), (50, 20), (30, 20), (30, 17)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// A flat ring on a side, one across an area, and a spike that folds back.
+test "flat rings and spikes leave only their corners" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (10, 0), (10, 10), (0, 10)]],
+            [[(10, 2), (10, 6), (10, 4)], [(-5, 5), (20, 5), (7, 5)]],
+            [[(20, 0), (30, 0), (30, 10), (20, 10), (20, 5), (15, 5), (20, 5)]],
+        ],
+        3i64,
+        .First,
+        [
+            [[(0, 0), (10, 0), (10, 2), (10, 4), (10, 5), (10, 6), (10, 10), (0, 10), (0, 5)]],
+            [],
+            [[(20, 0), (30, 0), (30, 10), (20, 10), (20, 5)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// It has no edges, but its corner is a node like any other, also half a unit beside a side.
+test "a ring that is one place" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (10, 0), (10, 10), (0, 10)]],
+            [[(10, 4), (10, 4), (10, 4)], [(4, 0), (4, 0), (4, 0)]],
+            [[(10, 0), (20, 0), (21, 10), (10, 10)], [(20, 5), (20, 5), (20, 5)], [(12, 4), (12, 4), (12, 4)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (4, 0), (10, 0), (10, 4), (10, 10), (0, 10)]],
+            [],
+            [[(10, 0), (20, 0), (20, 5), (21, 10), (10, 10), (10, 4)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// The same corner two and three times in a row, also at the end.
+test "repeated corners count once" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (0, 0), (9, 0), (9, 9), (9, 9), (9, 9), (0, 9), (0, 0)]],
+            [[(9, 0), (9, 0), (9, 9)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (9, 0), (9, 9), (0, 9)]],
+            [],
+        ],
+        [
+        ],
+    )?
+}
+
+// Two flat edges cross a steep one half a unit apart.
+test "crossings that round to the same node" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (20, 1), (20, 20), (0, 20)]],
+            [[(9, -10), (11, -10), (11, 10), (9, 10)]],
+            [[(0, 0), (20, 0), (20, -20), (0, -20)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (9, 0), (11, 1), (20, 1), (20, 20), (0, 20)]],
+            [[(9, -10), (11, -10), (11, 0), (11, 1), (9, 0)]],
+            [[(0, -20), (20, -20), (20, 0), (11, 0), (11, -10), (9, -10), (9, 0), (0, 0)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [1u64, 2u64], 40i64, 9i32, -10i32, [1u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64], 38i64, 9i32, 0i32, [0u64]),
+        ],
+    )?
+}
+
+// Edges that cross at (2.5, 2.5) and at (-2.5, -2.5).
+test "halves go up on both sides of zero" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (5, 5), (0, 5)]],
+            [[(0, 5), (5, 0), (5, 5)]],
+            [[(0, 0), (-5, -5), (0, -5)]],
+            [[(0, -5), (-5, 0), (-5, -5)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (3, 3), (5, 5), (0, 5)]],
+            [[(3, 3), (5, 0), (5, 5)]],
+            [[(-5, -5), (0, -5), (0, 0), (-2, -2)]],
+            [[(-5, -5), (-2, -2), (-5, 0)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [2u64, 3u64], 15i64, -5i32, -5i32, [2u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64], 10i64, 0i32, 5i32, [0u64]),
+        ],
+    )?
+}
+
+// An edge through (2.5, 2.5) goes to the corner at (3, 3) and not to the one at (2, 2).
+test "a pixel has its lower left corner but not its upper right one" {
+    accept_cover_fits(
+        [
+            [[(0, 5), (5, 0), (12, 12)]],
+            [[(2, 2), (-9, 1), (1, -9)]],
+            [[(3, 3), (9, 8), (8, 9)]],
+        ],
+        0i64,
+        .Smallest,
+        [
+            [[(0, 5), (3, 3), (8, 9)], [(3, 3), (5, 0), (9, 8)], [(8, 9), (9, 8), (12, 12)]],
+            [[(-9, 1), (1, -9), (2, 2)]],
+            [[(3, 3), (9, 8), (8, 9)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 2u64], 11i64, 3i32, 3i32, [2u64]),
+        ],
+    )?
+}
+
+// An edge from (0, 1) to (6, 7) touches the pixels of (2, 2) and of (2, 4) in one corner only.
+test "a pixel has neither its upper left nor its lower right corner" {
+    accept_cover_fits(
+        [
+            [[(0, 1), (6, 7), (6, 20), (-9, 20)]],
+            [[(2, 2), (9, -9), (9, 2)]],
+            [[(2, 4), (3, 15), (-3, 15)]],
+        ],
+        0i64,
+        .Smallest,
+        [
+            [[(-9, 20), (0, 1), (6, 7), (6, 20)], [(-3, 15), (3, 15), (2, 4)]],
+            [[(2, 2), (9, -9), (9, 2)]],
+            [[(-3, 15), (2, 4), (3, 15)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 2u64], 66i64, -3i32, 15i32, [2u64]),
+        ],
+    )?
+}
+
+// Three crossings, two nodes.
+test "three edges that cross in nearly one place" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (100, 61), (100, -40)]],
+            [[(0, 61), (100, 0), (100, 90)]],
+            [[(49, -50), (51, 110), (-30, 30)]],
+        ],
+        0i64,
+        .Largest,
+        [
+            [[(49, -20), (100, -40), (100, 0), (100, 61), (50, 31), (50, 30)]],
+            [[(0, 61), (1, 60), (2, 62)], [(50, 31), (100, 61), (100, 90), (51, 76)]],
+            [[(-30, 30), (0, 0), (49, -50), (49, -20), (50, 30), (50, 31), (51, 76), (51, 110), (2, 62), (1, 60)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 2u64], 2470i64, 0i32, 0i32, [2u64]),
+            accept_cover_problem("Overlap", [1u64, 2u64], 2318i64, 1i32, 60i32, [2u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64], 3100i64, 50i32, 30i32, [0u64]),
+        ],
+    )?
+}
+
+// The edge from (0, 2) to (2, 1) goes to (1, 2), and only its second part passes the corner at (2, 2).
+test "a part of an edge that passes one more pixel" {
+    accept_cover_fits(
+        [
+            [[(0, 1), (2, 2), (2, 9), (0, 9)]],
+            [[(0, 2), (2, 1), (2, -9), (0, -9)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(0, 1), (1, 2), (2, 2), (2, 9), (0, 9), (0, 2)]],
+            [[(0, -9), (2, -9), (2, 1), (1, 2), (0, 1)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 1i64, 0i32, 1i32, [0u64]),
+        ],
+    )?
+}
+
+// Rounding moves a border onto a corner that lay just beyond it, and the sliver between is gone.
+test "an edge pulled over a corner" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (100, 1), (100, 30), (0, 30)]],
+            [[(0, 0), (50, 0), (100, 0), (100, -30), (0, -30)]],
+            [[(100, 0), (120, 0), (120, 30), (100, 1)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (50, 0), (100, 1), (100, 30), (0, 30)]],
+            [[(0, -30), (100, -30), (100, 0), (50, 0), (0, 0)]],
+            [[(100, 0), (120, 0), (120, 30), (100, 1)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// It has no ground after rounding, and that is no problem to list.
+test "an area thinner than a pixel is gone" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (1000, 1), (500, 0)]],
+            [[(0, 10), (9, 10), (9, 19), (0, 19)]],
+            [[(20, 10), (29, 10), (29, 19), (20, 19)], [(0, 5), (700, 6), (350, 5)]],
+        ],
+        1i64,
+        .First,
+        [
+            [],
+            [[(0, 10), (9, 10), (9, 19), (0, 19)]],
+            [[(20, 10), (29, 10), (29, 19), (20, 19)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// The hall was drawn first and takes everything.
+test "nested areas and the first one" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (100, 0), (100, 100), (0, 100)]],
+            [[(20, 20), (80, 20), (80, 80), (20, 80)]],
+            [[(40, 40), (60, 40), (60, 60), (40, 60)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (100, 0), (100, 100), (0, 100)]],
+            [],
+            [],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 6400i64, 20i32, 20i32, [0u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64, 2u64], 800i64, 40i32, 40i32, [0u64]),
+        ],
+    )?
+}
+
+// Each room keeps its ground.
+test "nested areas and the smallest one" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (100, 0), (100, 100), (0, 100)]],
+            [[(20, 20), (80, 20), (80, 80), (20, 80)]],
+            [[(40, 40), (60, 40), (60, 60), (40, 60)]],
+        ],
+        0i64,
+        .Smallest,
+        [
+            [[(0, 0), (100, 0), (100, 100), (0, 100)], [(20, 20), (20, 80), (80, 80), (80, 20)]],
+            [[(20, 20), (80, 20), (80, 80), (20, 80)], [(40, 40), (40, 60), (60, 60), (60, 40)]],
+            [[(40, 40), (60, 40), (60, 60), (40, 60)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 6400i64, 20i32, 20i32, [1u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64, 2u64], 800i64, 40i32, 40i32, [2u64]),
+        ],
+    )?
+}
+
+// The order of the list is turned round.
+test "nested areas and the largest one" {
+    accept_cover_fits(
+        [
+            [[(40, 40), (60, 40), (60, 60), (40, 60)]],
+            [[(20, 20), (80, 20), (80, 80), (20, 80)]],
+            [[(0, 0), (100, 0), (100, 100), (0, 100)]],
+        ],
+        0i64,
+        .Largest,
+        [
+            [],
+            [],
+            [[(0, 0), (100, 0), (100, 100), (0, 100)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [1u64, 2u64], 6400i64, 20i32, 20i32, [2u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64, 2u64], 800i64, 40i32, 40i32, [2u64]),
+        ],
+    )?
+}
+
+// A hole and an area in it that share one corner with the outline.
+test "an island that touches the shore in a corner" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (40, 0), (40, 40), (0, 40)], [(0, 0), (10, 30), (30, 10)]],
+            [[(0, 0), (20, 10), (10, 20)]],
+            [[(30, 10), (20, 16), (20, 20)]],
+        ],
+        2i64,
+        .First,
+        [
+            [[(0, 0), (10, 30), (20, 20), (30, 10)], [(0, 0), (40, 0), (40, 40), (0, 40)]],
+            [[(0, 0), (20, 10), (10, 20)]],
+            [[(20, 16), (30, 10), (20, 20)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// The ground between them is an outer ring of its own.
+test "holes that touch each other in two corners" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (60, 0), (60, 60), (0, 60)], [(10, 30), (30, 10), (50, 30), (30, 20)], [(10, 30), (30, 40), (50, 30), (30, 50)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (60, 0), (60, 60), (0, 60)], [(10, 30), (30, 20), (50, 30), (30, 40)], [(10, 30), (30, 50), (50, 30), (30, 10)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// One area of four squares around a hole, which touch in corners only.
+test "rooms that touch across a corner" {
+    accept_cover_fits(
+        [
+            [[(20, 0), (40, 0), (40, 20), (20, 20)], [(0, 20), (20, 20), (20, 40), (0, 40)], [(40, 20), (60, 20), (60, 40), (40, 40)], [(20, 40), (40, 40), (40, 60), (20, 60)]],
+            [[(0, 0), (20, 0), (20, 20), (0, 20)], [(40, 40), (60, 40), (60, 60), (40, 60)]],
+        ],
+        5i64,
+        .First,
+        [
+            [[(0, 20), (20, 20), (20, 40), (0, 40)], [(20, 0), (40, 0), (40, 20), (20, 20)], [(20, 40), (40, 40), (40, 60), (20, 60)], [(40, 20), (60, 20), (60, 40), (40, 40)]],
+            [[(0, 0), (20, 0), (20, 20), (0, 20)], [(40, 40), (60, 40), (60, 60), (40, 60)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// They become one ring, and part of a side is enough.
+test "two rings of one area that share a side" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (10, 0), (10, 10), (0, 10)], [(10, 0), (20, 0), (20, 10), (10, 10)]],
+            [[(0, 30), (10, 30), (10, 40), (0, 40)], [(10, 35), (20, 35), (20, 45), (10, 45)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (10, 0), (20, 0), (20, 10), (10, 10), (0, 10)]],
+            [[(0, 30), (10, 30), (10, 35), (20, 35), (20, 45), (10, 45), (10, 40), (0, 40)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// Twice is nothing and three times is once.
+test "a ring listed twice cancels out" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (10, 0), (10, 10), (0, 10)], [(0, 0), (10, 0), (10, 10), (0, 10)]],
+            [[(20, 0), (29, 0), (29, 9), (20, 9)], [(20, 9), (29, 9), (29, 0), (20, 0)], [(20, 0), (29, 0), (29, 9), (20, 9)]],
+        ],
+        0i64,
+        .First,
+        [
+            [],
+            [[(20, 0), (29, 0), (29, 9), (20, 9)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// Each place is inside twice.
+test "a ring that goes round twice has no ground" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (10, 0), (10, 10), (0, 10), (0, 0), (10, 0), (10, 10), (0, 10)]],
+            [[(0, 0), (10, 0), (10, 5), (0, 5), (0, 0), (10, 0), (10, 10), (0, 10)]],
+        ],
+        0i64,
+        .First,
+        [
+            [],
+            [[(0, 5), (10, 5), (10, 10), (0, 10)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// Its middle is outside, and wide enough to stay.
+test "a star that crosses itself" {
+    accept_cover_fits(
+        [
+            [[(0, -100), (59, 81), (-95, -31), (95, -31), (-59, 81)]],
+        ],
+        20i64,
+        .First,
+        [
+            [[(-95, -31), (-22, -31), (-36, 12)], [(-59, 81), (-36, 12), (0, 38)], [(-22, -31), (0, -100), (22, -31)], [(0, 38), (36, 12), (59, 81)], [(22, -31), (95, -31), (36, 12)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// Its middle is outside, and narrow enough to be filled.
+test "a small star that crosses itself" {
+    accept_cover_fits(
+        [
+            [[(0, -10), (6, 8), (-9, -3), (9, -3), (-6, 8)]],
+        ],
+        12i64,
+        .First,
+        [
+            [[(-9, -3), (-2, -3), (0, -10), (2, -3), (9, -3), (4, 1), (6, 8), (0, 4), (-6, 8), (-4, 1)]],
+        ],
+        [
+            accept_cover_problem("Gap", [0u64], 72i64, -4i32, 1i32, [0u64]),
+        ],
+    )?
+}
+
+// Three areas over one another.
+test "an overlap goes to the first area" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (40, 0), (40, 30), (0, 30)]],
+            [[(30, 10), (50, 10), (50, 20), (30, 20)]],
+            [[(35, -5), (65, -5), (65, 45), (35, 45)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (35, 0), (40, 0), (40, 10), (40, 20), (40, 30), (35, 30), (0, 30)]],
+            [[(40, 10), (50, 10), (50, 20), (40, 20)]],
+            [[(35, -5), (65, -5), (65, 45), (35, 45), (35, 30), (40, 30), (40, 20), (50, 20), (50, 10), (40, 10), (40, 0), (35, 0)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 100i64, 30i32, 10i32, [0u64]),
+            accept_cover_problem("Overlap", [0u64, 2u64], 100i64, 35i32, 0i32, [0u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64, 2u64], 100i64, 35i32, 10i32, [0u64]),
+            accept_cover_problem("Overlap", [0u64, 2u64], 100i64, 35i32, 20i32, [0u64]),
+            accept_cover_problem("Overlap", [1u64, 2u64], 200i64, 40i32, 10i32, [1u64]),
+        ],
+    )?
+}
+
+// Three areas over one another.
+test "an overlap goes to the smallest area" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (40, 0), (40, 30), (0, 30)]],
+            [[(30, 10), (50, 10), (50, 20), (30, 20)]],
+            [[(35, -5), (65, -5), (65, 45), (35, 45)]],
+        ],
+        0i64,
+        .Smallest,
+        [
+            [[(0, 0), (35, 0), (40, 0), (40, 10), (35, 10), (30, 10), (30, 20), (35, 20), (40, 20), (40, 30), (35, 30), (0, 30)]],
+            [[(30, 10), (35, 10), (40, 10), (50, 10), (50, 20), (40, 20), (35, 20), (30, 20)]],
+            [[(35, -5), (65, -5), (65, 45), (35, 45), (35, 30), (40, 30), (40, 20), (50, 20), (50, 10), (40, 10), (40, 0), (35, 0)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 100i64, 30i32, 10i32, [1u64]),
+            accept_cover_problem("Overlap", [0u64, 2u64], 100i64, 35i32, 0i32, [0u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64, 2u64], 100i64, 35i32, 10i32, [1u64]),
+            accept_cover_problem("Overlap", [0u64, 2u64], 100i64, 35i32, 20i32, [0u64]),
+            accept_cover_problem("Overlap", [1u64, 2u64], 200i64, 40i32, 10i32, [1u64]),
+        ],
+    )?
+}
+
+// Three areas over one another.
+test "an overlap goes to the largest area" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (40, 0), (40, 30), (0, 30)]],
+            [[(30, 10), (50, 10), (50, 20), (30, 20)]],
+            [[(35, -5), (65, -5), (65, 45), (35, 45)]],
+        ],
+        0i64,
+        .Largest,
+        [
+            [[(0, 0), (35, 0), (35, 10), (35, 20), (35, 30), (0, 30)]],
+            [],
+            [[(35, -5), (65, -5), (65, 45), (35, 45), (35, 30), (35, 20), (35, 10), (35, 0)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 100i64, 30i32, 10i32, [0u64]),
+            accept_cover_problem("Overlap", [0u64, 2u64], 100i64, 35i32, 0i32, [2u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64, 2u64], 100i64, 35i32, 10i32, [2u64]),
+            accept_cover_problem("Overlap", [0u64, 2u64], 100i64, 35i32, 20i32, [2u64]),
+            accept_cover_problem("Overlap", [1u64, 2u64], 200i64, 40i32, 10i32, [2u64]),
+        ],
+    )?
+}
+
+// The same three areas, the last one first.
+test "the order of the areas doesn't matter" {
+    accept_cover_fits(
+        [
+            [[(35, -5), (65, -5), (65, 45), (35, 45)]],
+            [[(30, 10), (50, 10), (50, 20), (30, 20)]],
+            [[(0, 0), (40, 0), (40, 30), (0, 30)]],
+        ],
+        0i64,
+        .Smallest,
+        [
+            [[(35, -5), (65, -5), (65, 45), (35, 45), (35, 30), (40, 30), (40, 20), (50, 20), (50, 10), (40, 10), (40, 0), (35, 0)]],
+            [[(30, 10), (35, 10), (40, 10), (50, 10), (50, 20), (40, 20), (35, 20), (30, 20)]],
+            [[(0, 0), (35, 0), (40, 0), (40, 10), (35, 10), (30, 10), (30, 20), (35, 20), (40, 20), (40, 30), (35, 30), (0, 30)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [1u64, 2u64], 100i64, 30i32, 10i32, [1u64]),
+            accept_cover_problem("Overlap", [0u64, 2u64], 100i64, 35i32, 0i32, [2u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64, 2u64], 100i64, 35i32, 10i32, [1u64]),
+            accept_cover_problem("Overlap", [0u64, 2u64], 100i64, 35i32, 20i32, [2u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64], 200i64, 40i32, 10i32, [1u64]),
+        ],
+    )?
+}
+
+// The lowest number wins, though the shapes differ.
+test "areas with the same surface and the smallest one" {
+    accept_cover_fits(
+        [
+            [[(5, 0), (11, 0), (11, 10), (5, 10)]],
+            [[(0, 0), (10, 0), (10, 6), (0, 6)]],
+            [[(8, 4), (20, 4), (20, 9), (8, 9)]],
+        ],
+        0i64,
+        .Smallest,
+        [
+            [[(5, 0), (10, 0), (11, 0), (11, 4), (11, 9), (11, 10), (5, 10), (5, 6)]],
+            [[(0, 0), (5, 0), (5, 6), (0, 6)]],
+            [[(11, 4), (20, 4), (20, 9), (11, 9)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 52i64, 5i32, 0i32, [0u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64, 2u64], 8i64, 8i32, 4i32, [0u64]),
+            accept_cover_problem("Overlap", [0u64, 2u64], 22i64, 8i32, 6i32, [0u64]),
+        ],
+    )?
+}
+
+// The lowest number wins, though the shapes differ.
+test "areas with the same surface and the largest one" {
+    accept_cover_fits(
+        [
+            [[(5, 0), (11, 0), (11, 10), (5, 10)]],
+            [[(0, 0), (10, 0), (10, 6), (0, 6)]],
+            [[(8, 4), (20, 4), (20, 9), (8, 9)]],
+        ],
+        0i64,
+        .Largest,
+        [
+            [[(5, 0), (10, 0), (11, 0), (11, 4), (11, 9), (11, 10), (5, 10), (5, 6)]],
+            [[(0, 0), (5, 0), (5, 6), (0, 6)]],
+            [[(11, 4), (20, 4), (20, 9), (11, 9)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 52i64, 5i32, 0i32, [0u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64, 2u64], 8i64, 8i32, 4i32, [0u64]),
+            accept_cover_problem("Overlap", [0u64, 2u64], 22i64, 8i32, 6i32, [0u64]),
+        ],
+    )?
+}
+
+// The larger outline has the smaller surface, and part of one is drawn twice.
+test "a surface counts without holes" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (100, 0), (100, 100), (0, 100)], [(5, 5), (95, 5), (95, 95), (5, 95)]],
+            [[(97, 0), (147, 0), (147, 50), (97, 50)]],
+            [[(0, 98), (60, 98), (60, 158), (0, 158)], [(0, 100), (60, 100), (60, 157), (0, 157)]],
+        ],
+        0i64,
+        .Smallest,
+        [
+            [[(0, 0), (97, 0), (100, 0), (100, 50), (100, 100), (60, 100), (60, 98), (0, 98)], [(5, 5), (5, 95), (95, 95), (95, 5)]],
+            [[(100, 0), (147, 0), (147, 50), (100, 50)]],
+            [[(0, 98), (60, 98), (60, 100), (0, 100)], [(0, 157), (60, 157), (60, 158), (0, 158)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 2u64], 240i64, 0i32, 98i32, [2u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64], 300i64, 97i32, 0i32, [0u64]),
+        ],
+    )?
+}
+
+// It lies under two others, and keeps its place in the list.
+test "an area that loses everything" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (20, 0), (20, 20), (0, 20)]],
+            [[(20, 0), (40, 0), (40, 20), (20, 20)]],
+            [[(10, 5), (30, 5), (30, 15), (10, 15)]],
+            [[(50, 0), (55, 0), (55, 5), (50, 5)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (20, 0), (20, 5), (20, 15), (20, 20), (0, 20)]],
+            [[(20, 0), (40, 0), (40, 20), (20, 20), (20, 15), (20, 5)]],
+            [],
+            [[(50, 0), (55, 0), (55, 5), (50, 5)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 2u64], 200i64, 10i32, 5i32, [0u64]),
+            accept_cover_problem("Overlap", [1u64, 2u64], 200i64, 20i32, 5i32, [1u64]),
+        ],
+    )?
+}
+
+// 10 wide, and max_gap is 10.
+test "a gap as wide as allowed" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (100, 0), (100, 20), (0, 20)]],
+            [[(0, 30), (100, 30), (100, 50), (0, 50)]],
+            [[(-10, 0), (0, 0), (0, 50), (-10, 50)]],
+            [[(100, 0), (110, 0), (110, 50), (100, 50)]],
+        ],
+        10i64,
+        .First,
+        [
+            [[(0, 0), (100, 0), (100, 20), (100, 30), (0, 30), (0, 20)]],
+            [[(0, 30), (100, 30), (100, 50), (0, 50)]],
+            [[(-10, 0), (0, 0), (0, 20), (0, 30), (0, 50), (-10, 50)]],
+            [[(100, 0), (110, 0), (110, 50), (100, 50), (100, 30), (100, 20)]],
+        ],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64, 3u64], 2000i64, 0i32, 20i32, [0u64]),
+        ],
+    )?
+}
+
+// 11 wide, and max_gap is 10.
+test "a gap one unit too wide" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (100, 0), (100, 20), (0, 20)]],
+            [[(0, 31), (100, 31), (100, 51), (0, 51)]],
+            [[(-10, 0), (0, 0), (0, 51), (-10, 51)]],
+            [[(100, 0), (110, 0), (110, 51), (100, 51)]],
+        ],
+        10i64,
+        .First,
+        [
+            [[(0, 0), (100, 0), (100, 20), (0, 20)]],
+            [[(0, 31), (100, 31), (100, 51), (0, 51)]],
+            [[(-10, 0), (0, 0), (0, 20), (0, 31), (0, 51), (-10, 51)]],
+            [[(100, 0), (110, 0), (110, 51), (100, 51), (100, 31), (100, 20)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// The ground outside runs into it.
+test "a slot that is open at one end is no gap" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (50, 0), (50, 20), (4, 20), (4, 22), (50, 22), (50, 40), (0, 40)]],
+        ],
+        5i64,
+        .First,
+        [
+            [[(0, 0), (50, 0), (50, 20), (4, 20), (4, 22), (50, 22), (50, 40), (0, 40)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// A triangle between three areas, all to the one on its longest side.
+test "a gap goes to the side that it stays closest to" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (12, 9), (0, 40)]],
+            [[(12, 9), (30, 4), (30, 40), (0, 40)]],
+            [[(0, 0), (30, 0), (30, 4)]],
+        ],
+        10i64,
+        .First,
+        [
+            [[(0, 0), (12, 9), (0, 40)]],
+            [[(0, 40), (12, 9), (30, 4), (30, 40)]],
+            [[(0, 0), (30, 0), (30, 4), (12, 9)]],
+        ],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64], 222i64, 0i32, 0i32, [2u64]),
+        ],
+    )?
+}
+
+// Both borders have corners of their own, and both rooms get a part.
+test "a crooked gap between two rooms" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (100, 0), (100, 40), (70, 37), (30, 42), (0, 40)]],
+            [[(0, 80), (0, 40), (25, 44), (60, 40), (100, 43), (100, 80)]],
+            [[(100, 0), (120, 0), (120, 80), (100, 80)]],
+        ],
+        10i64,
+        .First,
+        [
+            [[(0, 0), (100, 0), (100, 40), (100, 43), (70, 37), (60, 40), (30, 42), (25, 44), (0, 40)]],
+            [[(0, 40), (25, 44), (30, 42), (60, 40), (70, 37), (100, 43), (100, 80), (0, 80)]],
+            [[(100, 0), (120, 0), (120, 80), (100, 80), (100, 43), (100, 40)]],
+        ],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64], 430i64, 0i32, 40i32, [0u64, 1u64]),
+        ],
+    )?
+}
+
+// Each plot gets the part in front of it.
+test "a long thin gap along many plots" {
+    accept_cover_fits(
+        [
+            [[(0, 7), (100, 8), (100, 60), (0, 60)]],
+            [[(100, 8), (200, 7), (200, 60), (100, 60)]],
+            [[(200, 7), (300, 8), (300, 60), (200, 60)]],
+            [[(300, 8), (400, 7), (400, 60), (300, 60)]],
+            [[(400, 7), (500, 8), (500, 60), (400, 60)]],
+            [[(500, 8), (600, 7), (600, 60), (500, 60)]],
+            [[(600, 7), (700, 8), (700, 60), (600, 60)]],
+            [[(700, 8), (800, 7), (800, 60), (700, 60)]],
+            [[(0, -40), (90, -40), (90, 0), (0, 2)]],
+            [[(90, -40), (180, -40), (180, 1), (90, 0)]],
+            [[(180, -40), (270, -40), (270, 2), (180, 1)]],
+            [[(270, -40), (360, -40), (360, 0), (270, 2)]],
+            [[(360, -40), (450, -40), (450, 1), (360, 0)]],
+            [[(450, -40), (540, -40), (540, 2), (450, 1)]],
+            [[(540, -40), (630, -40), (630, 0), (540, 2)]],
+            [[(630, -40), (720, -40), (720, 1), (630, 0)]],
+            [[(-20, -40), (0, -40), (0, 60), (-20, 60)]],
+            [[(720, -40), (820, -40), (820, 60), (800, 60), (800, 8), (720, 1)]],
+        ],
+        12i64,
+        .First,
+        [
+            [[(0, 7), (90, 0), (100, 8), (100, 60), (0, 60)]],
+            [[(100, 8), (180, 1), (200, 7), (200, 60), (100, 60)]],
+            [[(200, 7), (270, 2), (300, 8), (300, 60), (200, 60)]],
+            [[(300, 8), (360, 0), (400, 7), (400, 60), (300, 60)]],
+            [[(400, 7), (450, 1), (500, 8), (500, 60), (400, 60)]],
+            [[(500, 8), (540, 2), (600, 7), (600, 60), (500, 60)]],
+            [[(600, 7), (630, 0), (700, 8), (700, 60), (600, 60)]],
+            [[(700, 8), (720, 1), (790, 7), (800, 7), (800, 8), (800, 60), (700, 60)]],
+            [[(0, -40), (90, -40), (90, 0), (0, 7), (0, 2)]],
+            [[(90, -40), (180, -40), (180, 1), (100, 8), (90, 0)]],
+            [[(180, -40), (270, -40), (270, 2), (200, 7), (180, 1)]],
+            [[(270, -40), (360, -40), (360, 0), (300, 8), (270, 2)]],
+            [[(360, -40), (450, -40), (450, 1), (400, 7), (360, 0)]],
+            [[(450, -40), (540, -40), (540, 2), (500, 8), (450, 1)]],
+            [[(540, -40), (630, -40), (630, 0), (600, 7), (540, 2)]],
+            [[(630, -40), (720, -40), (720, 1), (700, 8), (630, 0)]],
+            [[(-20, -40), (0, -40), (0, 2), (0, 7), (0, 60), (-20, 60)]],
+            [[(720, -40), (820, -40), (820, 60), (800, 60), (800, 8), (800, 7), (790, 7), (720, 1)]],
+        ],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 17u64], 9940i64, 0i32, 2i32, [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64]),
+            accept_cover_problem("Overlap", [7u64, 17u64], 10i64, 790i32, 7i32, [7u64]),
+        ],
+    )?
+}
+
+// The gap runs around a room that touches neither hall.
+test "a gap with an island in it" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (30, 0), (30, 10), (20, 10), (20, 30), (30, 30), (30, 40), (0, 40)]],
+            [[(23, 13), (37, 12), (36, 27), (24, 28)]],
+            [[(30, 0), (60, 0), (60, 40), (30, 40), (30, 30), (40, 30), (40, 10), (30, 10)]],
+        ],
+        6i64,
+        .First,
+        [
+            [[(0, 0), (30, 0), (30, 10), (23, 13), (24, 28), (30, 30), (30, 40), (0, 40)]],
+            [[(23, 13), (30, 10), (37, 12), (36, 27), (30, 30), (24, 28)]],
+            [[(30, 0), (60, 0), (60, 40), (30, 40), (30, 30), (36, 27), (37, 12), (30, 10)]],
+        ],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64], 410i64, 20i32, 10i32, [0u64, 1u64, 2u64]),
+        ],
+    )?
+}
+
+// It runs around a room that shares one corner with the hall.
+test "a gap whose border touches itself" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (60, 0), (60, 40), (0, 40)], [(20, 30), (40, 30), (40, 10), (20, 10)]],
+            [[(20, 10), (37, 13), (36, 27), (23, 27)]],
+        ],
+        6i64,
+        .First,
+        [
+            [[(0, 0), (60, 0), (60, 40), (0, 40)], [(20, 10), (23, 27), (36, 27), (37, 13)]],
+            [[(20, 10), (37, 13), (36, 27), (23, 27)]],
+        ],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64], 338i64, 20i32, 10i32, [0u64]),
+        ],
+    )?
+}
+
+// A hole between two halls, with a pillar that touches both of its long ends.
+test "a gap that touches itself in two places" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (30, 0), (30, 10), (20, 11), (20, 29), (30, 30), (30, 40), (0, 40)]],
+            [[(30, 0), (60, 0), (60, 40), (30, 40), (30, 30), (40, 28), (40, 10), (30, 10)]],
+            [[(30, 10), (34, 20), (26, 20)]],
+        ],
+        14i64,
+        .First,
+        [
+            [[(0, 0), (30, 0), (30, 10), (20, 11), (26, 20), (30, 30), (30, 40), (0, 40)]],
+            [[(30, 0), (60, 0), (60, 40), (30, 40), (30, 30), (34, 20), (40, 10), (30, 10)]],
+            [[(20, 11), (30, 10), (40, 10), (34, 20), (30, 30), (26, 20)]],
+        ],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64], 680i64, 20i32, 11i32, [0u64, 1u64, 2u64]),
+        ],
+    )?
+}
+
+// Nobody else has it, so its own area gets it.
+test "a narrow hole in one area is filled" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (50, 0), (50, 50), (0, 50)], [(10, 10), (13, 10), (13, 40), (10, 40)], [(30, 10), (42, 10), (42, 22), (30, 22)]],
+        ],
+        5i64,
+        .First,
+        [
+            [[(0, 0), (50, 0), (50, 50), (0, 50)], [(30, 10), (30, 22), (42, 22), (42, 10)]],
+        ],
+        [
+            accept_cover_problem("Gap", [0u64], 180i64, 10i32, 10i32, [0u64]),
+        ],
+    )?
+}
+
+// Most of it is narrow, but a circle of more than max_gap fits at its end.
+test "a gap that is wide in one spot stays" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (100, 0), (100, 40), (0, 40)], [(10, 10), (70, 10), (70, 5), (90, 5), (90, 25), (70, 25), (70, 13), (10, 13)]],
+        ],
+        10i64,
+        .First,
+        [
+            [[(0, 0), (100, 0), (100, 40), (0, 40)], [(10, 10), (10, 13), (70, 13), (70, 25), (90, 25), (90, 5), (70, 5), (70, 10)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// Two problems with the same lowest corner, the smaller one first.
+test "two gaps that touch in a corner" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (60, 0), (60, 40), (0, 40)], [(30, 20), (50, 25), (50, 31)], [(30, 20), (50, 13), (50, 17)]],
+        ],
+        6i64,
+        .First,
+        [
+            [[(0, 0), (60, 0), (60, 40), (0, 40)]],
+        ],
+        [
+            accept_cover_problem("Gap", [0u64], 80i64, 30i32, 20i32, [0u64]),
+            accept_cover_problem("Gap", [0u64], 120i64, 30i32, 20i32, [0u64]),
+        ],
+    )?
+}
+
+// Both are listed, and the lowest corner decides which comes first.
+test "an overlap beside a gap" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (30, 0), (30, 30), (0, 30)]],
+            [[(33, 0), (60, 0), (60, 30), (33, 30)]],
+            [[(0, 28), (60, 28), (60, 48), (0, 48)]],
+            [[(0, -20), (60, -20), (60, 0), (0, 0)]],
+        ],
+        5i64,
+        .Largest,
+        [
+            [[(0, 0), (30, 0), (33, 0), (33, 28), (30, 28), (0, 28)]],
+            [[(33, 0), (60, 0), (60, 28), (33, 28)]],
+            [[(0, 28), (30, 28), (33, 28), (60, 28), (60, 30), (60, 48), (0, 48), (0, 30)]],
+            [[(0, -20), (60, -20), (60, 0), (33, 0), (30, 0), (0, 0)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 2u64], 120i64, 0i32, 28i32, [2u64]),
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64, 3u64], 168i64, 30i32, 0i32, [0u64]),
+            accept_cover_problem("Overlap", [1u64, 2u64], 108i64, 33i32, 28i32, [2u64]),
+        ],
+    )?
+}
+
+// Area 1 lies along the gap only where area 0 lies over it, so it is named and gets nothing.
+test "an area beside a gap that lost its side to another one" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (30, 0), (30, 30), (0, 30)]],
+            [[(10, 0), (30, 0), (30, 30), (10, 30)]],
+            [[(33, 0), (63, 0), (63, 30), (33, 30)]],
+            [[(0, 30), (63, 30), (63, 40), (0, 40)]],
+            [[(0, -10), (63, -10), (63, 0), (0, 0)]],
+        ],
+        5i64,
+        .First,
+        [
+            [[(0, 0), (10, 0), (30, 0), (33, 0), (33, 30), (30, 30), (10, 30), (0, 30)]],
+            [],
+            [[(33, 0), (63, 0), (63, 30), (33, 30)]],
+            [[(0, 30), (10, 30), (30, 30), (33, 30), (63, 30), (63, 40), (0, 40)]],
+            [[(0, -10), (63, -10), (63, 0), (33, 0), (30, 0), (10, 0), (0, 0)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 1200i64, 10i32, 0i32, [0u64]),
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64, 3u64, 4u64], 180i64, 30i32, 0i32, [0u64]),
+        ],
+    )?
+}
+
+// As wide as allowed, and too long to look at in small steps.
+test "a gap of 10 by 10000" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (10000, 0), (10000, 20), (0, 20)]],
+            [[(0, 30), (10000, 30), (10000, 50), (0, 50)]],
+            [[(-10, 0), (0, 0), (0, 50), (-10, 50)]],
+            [[(10000, 0), (10010, 0), (10010, 50), (10000, 50)]],
+        ],
+        10i64,
+        .First,
+        [
+            [[(0, 0), (10000, 0), (10000, 20), (10000, 30), (0, 30), (0, 20)]],
+            [[(0, 30), (10000, 30), (10000, 50), (0, 50)]],
+            [[(-10, 0), (0, 0), (0, 20), (0, 30), (0, 50), (-10, 50)]],
+            [[(10000, 0), (10010, 0), (10010, 50), (10000, 50), (10000, 30), (10000, 20)]],
+        ],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64, 3u64], 200000i64, 0i32, 20i32, [0u64]),
+        ],
+    )?
+}
+
+// The side is pulled to the corner, though the two areas fitted before.
+test "a corner within a pixel of a neighbour's side" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (10, -9), (10, 1)]],
+            [[(5, 1), (9, 9), (0, 9)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (10, -9), (10, 1), (5, 1)]],
+            [[(0, 9), (5, 1), (9, 9)]],
+        ],
+        [
+        ],
+    )?
+}
+
+// Both are 120, start in one corner and lie between the same areas, and the overlap comes first.
+test "an overlap and a gap that are equal in all else" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (20, -4), (20, 16)]],
+            [[(-20, -30), (40, -30), (40, 30), (-20, 30)], [(0, 0), (20, -10), (20, 10)]],
+        ],
+        9i64,
+        .First,
+        [
+            [[(0, 0), (20, -4), (20, 10), (20, 16)]],
+            [[(-20, -30), (40, -30), (40, 30), (-20, 30)], [(0, 0), (20, 16), (20, 10), (20, -4)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 120i64, 0i32, 0i32, [0u64]),
+            accept_cover_problem("Gap", [0u64, 1u64], 120i64, 0i32, 0i32, [1u64]),
+        ],
+    )?
+}
+
+// Both are 120, start in one corner and lie between the same areas.
+test "two gaps that are equal in all but who gets them" {
+    accept_cover_fits(
+        [
+            [[(0, 0), (20, -4), (20, 4)]],
+            [[(-20, -30), (40, -30), (40, 30), (-20, 30)], [(0, 0), (20, -10), (20, 4), (10, 8)]],
+        ],
+        9i64,
+        .First,
+        [
+            [[(0, 0), (20, -4), (20, 4), (10, 8)]],
+            [[(-20, -30), (40, -30), (40, 30), (-20, 30)], [(0, 0), (10, 8), (20, 4), (20, -4)]],
+        ],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64], 120i64, 0i32, 0i32, [0u64]),
+            accept_cover_problem("Gap", [0u64, 1u64], 120i64, 0i32, 0i32, [1u64]),
+        ],
+    )?
+}
+
+// Of six sides the two longest get a part.
+test "a gap with six corners on one circle" {
+    accept_cover_fits(
+        [
+            [[(-25, 0), (-15, -20), (-40, -40), (-60, 0)]],
+            [[(-15, -20), (15, -20), (40, -40), (-40, -40)]],
+            [[(15, -20), (25, 0), (60, 0), (40, -40)]],
+            [[(25, 0), (15, 20), (40, 40), (60, 0)]],
+            [[(15, 20), (-15, 20), (-40, 40), (40, 40)]],
+            [[(-15, 20), (-25, 0), (-60, 0), (-40, 40)]],
+        ],
+        60i64,
+        .First,
+        [
+            [[(-60, 0), (-40, -40), (-15, -20), (-25, 0)]],
+            [[(-40, -40), (40, -40), (15, -20), (25, 0), (-25, 0), (-15, -20)]],
+            [[(15, -20), (40, -40), (60, 0), (25, 0)]],
+            [[(15, 20), (25, 0), (60, 0), (40, 40)]],
+            [[(-40, 40), (-15, 20), (-25, 0), (25, 0), (15, 20), (40, 40)]],
+            [[(-60, 0), (-25, 0), (-15, 20), (-40, 40)]],
+        ],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64, 3u64, 4u64, 5u64], 3200i64, -25i32, 0i32, [1u64, 4u64]),
+        ],
+    )?
+}
+
+// Two areas as large as the grid that cross, and one in each corner.
+test "as far out as it goes" {
+    accept_cover_fits(
+        [
+            [[(-500000000, -500000000), (500000000, 499999999), (500000000, 500000000), (-500000000, 500000000)]],
+            [[(-500000000, 500000000), (500000000, -500000000), (500000000, 500000000)]],
+            [[(-500000000, -500000000), (-499999999, -500000000), (-500000000, -499999999)]],
+            [[(500000000, -500000000), (500000000, -499999998), (499999998, -500000000)]],
+        ],
+        0i64,
+        .Smallest,
+        [
+            [[(-500000000, -499999999), (-499999999, -500000000), (0, 0), (-500000000, 500000000)]],
+            [[(-500000000, 500000000), (0, 0), (499999999, -499999999), (500000000, -499999998), (500000000, 499999999), (500000000, 500000000)]],
+            [[(-500000000, -500000000), (-499999999, -500000000), (-500000000, -499999999)]],
+            [[(499999998, -500000000), (500000000, -500000000), (500000000, -499999998), (499999999, -499999999)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 2u64], 1i64, -500000000i32, -500000000i32, [2u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64], 500000000500000000i64, -500000000i32, 500000000i32, [1u64]),
+            accept_cover_problem("Overlap", [1u64, 3u64], 2i64, 499999999i32, -499999999i32, [3u64]),
+        ],
+    )?
+}
+
+// Twice the surface is 2 * 10^18, and the smaller ones are cut out of it.
+test "the whole grid three times over" {
+    accept_cover_fits(
+        [
+            [[(-500000000, -500000000), (500000000, -500000000), (500000000, 500000000), (-500000000, 500000000)]],
+            [[(-500000000, -500000000), (500000000, -500000000), (500000000, 500000000), (-500000000, 500000000)]],
+            [[(-500000000, -500000000), (500000000, -500000000), (500000000, 0), (-500000000, 0)]],
+        ],
+        1000000000i64,
+        .Smallest,
+        [
+            [[(-500000000, 0), (500000000, 0), (500000000, 500000000), (-500000000, 500000000)]],
+            [],
+            [[(-500000000, -500000000), (500000000, -500000000), (500000000, 0), (-500000000, 0)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64, 2u64], 1000000000000000000i64, -500000000i32, -500000000i32, [2u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64], 1000000000000000000i64, -500000000i32, 0i32, [0u64]),
+        ],
+    )?
+}
+
+// Two edges as long as the grid cross within a hair of a half.
+test "crossings that floats round wrong 1" {
+    accept_cover_fits(
+        [
+            [[(-499999942, -338811409), (499999049, -260781040), (499999049, 500000000), (-499999942, 500000000)]],
+            [[(-247231039, -499999968), (361546896, 499999386), (500000000, 499999386), (500000000, -499999968)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(-499999942, -338811409), (-131602882, -310065221), (499999049, -260781040), (499999049, 499999386), (499999049, 500000000), (-499999942, 500000000)]],
+            [[(-247231039, -499999968), (500000000, -499999968), (500000000, 499999386), (499999049, 499999386), (499999049, -260781040), (-131602882, -310065221)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 592665575036851477i64, -131602882i32, -310065221i32, [0u64]),
+        ],
+    )?
+}
+
+// Two edges as long as the grid cross within a hair of a half.
+test "crossings that floats round wrong 2" {
+    accept_cover_fits(
+        [
+            [[(-499999336, -253564032), (499999011, 302730449), (499999011, 500000000), (-499999336, 500000000)]],
+            [[(237940711, -499999345), (446587287, 499999001), (500000000, 499999001), (500000000, -499999345)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(-499999336, -253564032), (393009626, 243212746), (499999011, 302730449), (499999011, 499999001), (499999011, 500000000), (-499999336, 500000000)]],
+            [[(237940711, -499999345), (500000000, -499999345), (500000000, 499999001), (499999011, 499999001), (499999011, 302730449), (393009626, 243212746)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 34821037637374140i64, 393009626i32, 243212746i32, [0u64]),
+        ],
+    )?
+}
+
+// Two edges as long as the grid cross within a hair of a half.
+test "crossings that floats round wrong 3" {
+    accept_cover_fits(
+        [
+            [[(-499999059, -247903711), (499999926, 373648033), (499999926, 500000000), (-499999059, 500000000)]],
+            [[(-474465133, -499999266), (32597646, 499999654), (500000000, 499999654), (500000000, -499999266)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(-499999059, -247903711), (-276058031, -108712634), (499999926, 373648033), (499999926, 499999654), (499999926, 500000000), (-499999059, 500000000)]],
+            [[(-474465133, -499999266), (500000000, -499999266), (500000000, 499999654), (499999926, 499999654), (499999926, 373648033), (-276058031, -108712634)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 382569692132114937i64, -276058031i32, -108712634i32, [0u64]),
+        ],
+    )?
+}
+
+// Two edges as long as the grid cross within a hair of a half.
+test "crossings that floats round wrong 4" {
+    accept_cover_fits(
+        [
+            [[(-499999846, -268179495), (499999374, -498054173), (499999374, 500000000), (-499999846, 500000000)]],
+            [[(459940050, -499999945), (51049676, 499999485), (500000000, 499999485), (500000000, -499999945)]],
+        ],
+        0i64,
+        .First,
+        [
+            [[(-499999846, -268179495), (454905945, -487688328), (499999374, -498054173), (499999374, 499999485), (499999374, 500000000), (-499999846, 500000000)]],
+            [[(454905945, -487688328), (459940050, -499999945), (500000000, -499999945), (500000000, 499999485), (499999374, 499999485), (499999374, -498054173)]],
+        ],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 488427807129843756i64, 51049676i32, 499999485i32, [0u64]),
+        ],
+    )?
+}
+
+// Every corner of every plot is off by up to 20 units.
+test "2,000 plots measured one by one" {
+    let map = accept_cover_plots(2000i32, 2500i32, 20i32)
+    accept_cover_fits_large(map, 100i64, .First, 27936u64, 2033u64, 5555u64, 14949039512783577837u64, 17127642991541400083u64)?
+}
+
+// The same plots with another rule, and a max_gap of 0.
+test "2,000 plots and the largest one" {
+    let map = accept_cover_plots(2000i32, 2500i32, 20i32)
+    accept_cover_fits_large(map, 0i64, .Largest, 21428u64, 2039u64, 4382u64, 8431609467191687594u64, 581203828974316118u64)?
+}
+
+// Errors as large as half a plot, so everything crosses.
+test "400 plots on a grid of single units" {
+    let map = accept_cover_plots(400i32, 12i32, 6i32)
+    accept_cover_fits_large(map, 30i64, .Smallest, 5475u64, 481u64, 989u64, 2447430498392171538u64, 17474887210077321168u64)?
+}
+
+// A ring that runs back and forth along one side.
+test "a hundred thousand copies of one edge" {
+    let map = accept_cover_copies_of_one_edge(100001i32)
+    accept_cover_fits_large(map, 5i64, .First, 8u64, 2u64, 0u64, 0u64, 8376007274927068524u64)?
+}
+
+// All the same square, and one problem that names them all.
+test "five thousand areas in one place" {
+    let map = accept_cover_many_in_one_place(5000i32)
+    accept_cover_fits_large(map, 5i64, .Smallest, 4u64, 1u64, 1u64, 15209948366222648722u64, 12000278555721092705u64)?
+}
+
+// 2,000 teeth and 4,000 crossings with one long edge each.
+test "a long comb with a bar across" {
+    let map = accept_cover_comb(2000i32, 400i32)
+    accept_cover_fits_large(map, 20i64, .First, 20006u64, 2002u64, 3999u64, 8983457584570419358u64, 14813752821786535841u64)?
+}
+
+// About 40,000 crossings close together.
+test "200 needles through one place" {
+    let map = accept_cover_needles(200i32)
+    accept_cover_fits_large(map, 0i64, .Smallest, 11304u64, 1925u64, 3050u64, 659993399865421712u64, 13929894944173984837u64)?
+}
+
+// Lists that don't rise or end in the wrong place, short rings, and areas without rings.
+test "rings that don't fit" {
+    accept_cover_refused([(0, 0), (10, 0), (10, 10)], [], [], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10)], [3u64], [], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10)], [], [1u64], 5i64, "InvalidRings")
+    accept_cover_refused([], [], [0u64], 5i64, "InvalidRings")
+    accept_cover_refused([], [0u64], [1u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10)], [2u64], [1u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10)], [4u64], [1u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0)], [2u64], [1u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10), (0, 0), (10, 0), (10, 10)], [3u64], [1u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10), (0, 0), (10, 0), (10, 10)], [6u64, 3u64], [2u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10), (0, 0), (10, 0), (10, 10)], [3u64, 3u64, 6u64], [3u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10), (0, 0), (10, 0), (10, 10)], [0u64, 3u64, 6u64], [3u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10), (0, 0), (10, 0), (10, 10)], [4u64, 6u64], [2u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10), (0, 0), (10, 0), (10, 10)], [18446744073709551615u64, 6u64], [2u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10), (0, 0), (10, 0), (10, 10)], [3u64, 6u64], [1u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10), (0, 0), (10, 0), (10, 10)], [3u64, 6u64], [3u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10), (0, 0), (10, 0), (10, 10)], [3u64, 6u64], [0u64, 2u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10), (0, 0), (10, 0), (10, 10)], [3u64, 6u64], [1u64, 1u64, 2u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10), (0, 0), (10, 0), (10, 10)], [3u64, 6u64], [2u64, 1u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10), (0, 0), (10, 0), (10, 10)], [3u64, 6u64], [2u64, 2u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10), (0, 0), (10, 0), (10, 10)], [3u64, 6u64], [18446744073709551615u64, 2u64], 5i64, "InvalidRings")
+}
+
+// One coordinate beyond 500,000,000 is enough.
+test "corners off the grid" {
+    accept_cover_refused([(500000001, 0), (0, 5), (0, 0)], [3u64], [1u64], 5i64, "CoordinateOutOfRange")
+    accept_cover_refused([(0, 0), (-500000001, 0), (0, 5)], [3u64], [1u64], 5i64, "CoordinateOutOfRange")
+    accept_cover_refused([(0, 0), (5, 0), (0, 500000001)], [3u64], [1u64], 5i64, "CoordinateOutOfRange")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10), (0, 0), (5, 0), (0, -500000001)], [3u64, 6u64], [1u64, 2u64], 5i64, "CoordinateOutOfRange")
+    accept_cover_refused([(2147483647, 2147483647), (-2147483648, -2147483648), (0, 5)], [3u64], [1u64], 5i64, "CoordinateOutOfRange")
+}
+
+// Below 0 and above 1,000,000,000, also when there are no areas.
+test "gaps that can't be asked for" {
+    accept_cover_refused([(0, 0), (10, 0), (10, 10)], [3u64], [1u64], -1i64, "InvalidOption")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10)], [3u64], [1u64], 1000000001i64, "InvalidOption")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10)], [3u64], [1u64], 9223372036854775807i64, "InvalidOption")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10)], [3u64], [1u64], i64.MIN, "InvalidOption")
+    accept_cover_refused([], [], [], -1i64, "InvalidOption")
+}
+
+// Each of these has two or three things wrong.
+test "the first error in the table is the answer" {
+    accept_cover_refused([(500000001, 0), (0, 5)], [2u64], [1u64], -1i64, "InvalidRings")
+    accept_cover_refused([(500000001, 0), (0, 5), (0, 0)], [3u64], [2u64], 5i64, "InvalidRings")
+    accept_cover_refused([(0, 0), (10, 0), (10, 10)], [3u64], [1u64, 1u64], -1i64, "InvalidRings")
+    accept_cover_refused([(500000001, 0), (0, 5), (0, 0)], [3u64], [1u64], -1i64, "CoordinateOutOfRange")
+}
+
+// Nothing goes in, and nothing comes out.
+test "three empty lists give nothing" {
+    let rules: [OverlapRule; 3] = [.First, .Smallest, .Largest]
+    for overlaps in rules {
+        let cover = cover_clean([], [], [], CoverOptions { max_gap: 5i64, overlaps })?
+        assert cover.points.is_empty() && cover.ring_ends.is_empty() && cover.area_ends.is_empty()
+        assert cover.problems.is_empty() && cover_check([], [], [], 5i64)?.is_empty()
+    }
+}
+
+// What comes out has no problems left and comes back the same, on a map where no corner came to lie
+// within a pixel of another area's side.
+test "what came out fits already" {
+    let map = accept_cover_plots(60i32, 2500i32, 20i32)
+    let options = CoverOptions { max_gap: 100i64, overlaps: .First }
+    let first = cover_clean(map.points, map.ring_ends, map.area_ends, options)?
+    let again = cover_clean(first.points, first.ring_ends, first.area_ends, options)?
+    assert again.problems.is_empty()
+    assert again.points == first.points && again.ring_ends == first.ring_ends && again.area_ends == first.area_ends
+}
+
+priv fn accept_cover_reach(points: [fibrin.GridPoint], ring_ends: [u64], area_ends: [u64], area: u64) -> Vec<i32> {
+    let ring = accept_cover_start(area_ends, area)
+    let first = points[accept_cover_start(ring_ends, ring)]
+    let reach: Vec<i32> = [-first.x, first.x, -first.y, first.y]
+    for p in points[accept_cover_start(ring_ends, ring)..ring_ends[area_ends[area] - 1]] {
+        let sides: Vec<i32> = [-p.x, p.x, -p.y, p.y]
+        for i in 0..4u64 { reach[i] = std.num.max(reach[i], sides[i]) }
+    }
+    reach
+}
+
+// No plot runs along the gaps past its neighbours.
+test "no plot grows a spike" {
+    let map = accept_cover_plots(2000i32, 2500i32, 20i32)
+    let options = CoverOptions { max_gap: 100i64, overlaps: .First }
+    let cover = cover_clean(map.points, map.ring_ends, map.area_ends, options)?
+    for area in 0..2000u64 {
+        let before = accept_cover_reach(map.points, map.ring_ends, map.area_ends, area)
+        let after = accept_cover_reach(cover.points, cover.ring_ends, cover.area_ends, area)
+        for i in 0..4u64 { assert after[i] <= before[i] + 100i32 }
+    }
+}
+
+// To whole numbers: halves go up, whatever the sign, and only the result has to be in range.
+test "floats to the grid" {
+    assert accept_cover_grid([(0.5, -0.5), (1.5, -1.5), (2.25, -2.25), (2.75, -2.75), (-0.0, 0.0)], (0.0, 0.0), 1.0) == "1 0, 2 -1, 2 -2, 3 -3, 0 0"
+    assert accept_cover_grid([(10.25, 19.5), (9.0, 21.0)], (10.0, 20.0), 0.25) == "1 -2, -4 4"
+    assert accept_cover_grid([(6.0e8, -7.0e9)], (0.0, 0.0), 1000.0) == "600000 -7000000"
+    assert accept_cover_grid([(5.0e8, -5.0e8), (499999999.5, -500000000.5)], (0.0, 0.0), 1.0) == "500000000 -500000000, 500000000 -500000000"
+    assert accept_cover_grid([], (0.0, 0.0), 1.0) == ""
+}
+
+test "floats that the grid can't hold" {
+    let nothing: f64 = 0.0
+    let nan = nothing / nothing
+    let endless = 1.0f64 / nothing
+    for bad in [nan, endless, -endless, 500000000.5, -500000001.0, 1.0e300] {
+        assert accept_cover_grid([(0.0, 0.0), (bad, 0.0)], (0.0, 0.0), 1.0) == "CoordinateOutOfRange"
+        assert accept_cover_grid([(0.0, bad), (0.0, 0.0)], (0.0, 0.0), 1.0) == "CoordinateOutOfRange"
+    }
+    assert accept_cover_grid([(1.0, 0.0)], (0.0, 0.0), 1.0e-9) == "CoordinateOutOfRange"
+    for cell in [nothing, -1.0, nan, endless] {
+        assert accept_cover_grid([], (0.0, 0.0), cell) == "InvalidOption"
+    }
+    assert accept_cover_grid([(1.0, 2.0)], (0.0, 0.0), -1.0) == "InvalidOption"
+    // A point that isn't finite comes first, then the options, then a point out of range.
+    assert accept_cover_grid([(6.0e8, 0.0)], (0.0, 0.0), -1.0) == "InvalidOption"
+    assert accept_cover_grid([(6.0e8, 0.0), (0.0, nan)], (0.0, endless), -1.0) == "CoordinateOutOfRange"
+    for bad in [nan, endless] {
+        assert accept_cover_grid([], (bad, 0.0), 1.0) == "InvalidOption"
+        assert accept_cover_grid([], (0.0, bad), 1.0) == "InvalidOption"
+    }
+}
+
+// A quick look at whether the tests themselves can see a mistake.
+test "the promises refuse what is wrong" {
+    let square: Vec<(i32, i32)> = [(0, 0), (9, 0), (9, 9), (0, 9)]
+    let hole: Vec<(i32, i32)> = [(3, 3), (3, 6), (6, 6), (6, 3)]
+    let wedge: Vec<(i32, i32)> = [(9, 0), (12, 0), (9, 9)]
+    assert accept_cover_broken(2u64, accept_cover_map([[square.clone(), hole.clone()], [wedge.clone()]])) == ""
+    assert accept_cover_broken(2u64, accept_cover_map([[square.clone(), hole.clone()]])) != ""
+    assert accept_cover_broken(2u64, accept_cover_map([[square.clone()], [[(3, 3), (6, 3), (6, 6), (3, 6)]]])) != ""
+    assert accept_cover_broken(2u64, accept_cover_map([[square.clone()], [hole.clone()]])) != ""
+    assert accept_cover_broken(2u64, accept_cover_map([[hole.clone(), square.clone()], [wedge.clone()]])) != ""
+    let bad: Vec<Vec<(i32, i32)>> = [
+        [(12, 0), (9, 9), (9, 0)],
+        [(9, 0), (9, 9), (12, 0)],
+        [(9, 1), (12, 0), (9, 9)],
+        [(8, 0), (12, 0), (9, 9)],
+        [(9, 0), (12, 0), (12, 0), (9, 9)],
+    ]
+    for ring in bad {
+        assert accept_cover_broken(2u64, accept_cover_map([[square.clone(), hole.clone()], [ring.clone()]])) != ""
+    }
+}

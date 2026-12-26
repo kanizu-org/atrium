@@ -1,0 +1,9 @@
+Package {
+    name: "atrium_cover_show"
+    version: "0.1.0"
+    entry: "atrium_cover_show.main"
+    deps: [
+        Dep { name: "marrow", source: .Path { path: "../../../packages/marrow" } }
+        Dep { name: "fibrin", source: .Path { path: "../../../packages/fibrin" } }
+    ]
+}
