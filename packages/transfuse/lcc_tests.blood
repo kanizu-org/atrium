@@ -1,0 +1,419 @@
+namespace transfuse
+
+const US_SURVEY_FOOT_M: f64 = 1200.0 / 3937.0
+
+priv fn lcc_ground_m(a: GeoCoord, b: GeoCoord) -> f64 {
+    let dlat_m = (a.lat_deg - b.lat_deg) * 111320.0
+    let dlon_m = wrap_delta_lon_deg(a.lon_deg - b.lon_deg) * 111320.0 * (a.lat_deg * DEG_TO_RAD).cos()
+    dlat_m.hypot(dlon_m)
+}
+
+/// Checks one point of the reference table, whose eastings and northings are in `unit_m` metres.
+priv fn check_lcc_ref(
+    lcc: LambertConformalConic,
+    unit_m: f64,
+    g: GeoCoord,
+    ref_e: f64,
+    ref_n: f64,
+    ref_conv_deg: f64,
+    ref_scale: f64,
+) fails { LccError } {
+    let want = ProjectedCoord { x: ref_e * unit_m, y: ref_n * unit_m, z: g.height_m }
+    let p = lcc.forward(g)?
+    assert (p.x - want.x).hypot(p.y - want.y) < 0.0001
+    assert p.z == g.height_m
+
+    let back = lcc.inverse(want)?
+    assert lcc_ground_m(back, g) < 0.0001
+    assert back.height_m == g.height_m
+
+    // The table has 8 decimals of the convergence and 9 of the scale.
+    let f = lcc.factors(g)?
+    assert (f.convergence_deg - ref_conv_deg).abs() < 0.6e-8
+    assert (f.grid_scale - ref_scale).abs() < 0.6e-9
+    assert lcc.convergence_deg(g)? == f.convergence_deg
+    assert lcc.grid_scale(g)? == f.grid_scale
+}
+
+priv fn lcc_pennsylvania_south() -> LambertConformalConic fails { LccError } {
+    LambertConformalConic.from_two_parallels(
+        ellipsoid: Ellipsoid.grs80(),
+        false_origin_lat_deg: 39.0 + 20.0 / 60.0,
+        false_origin_lon_deg: -77.75,
+        first_parallel_deg: 40.0 + 58.0 / 60.0,
+        second_parallel_deg: 39.0 + 56.0 / 60.0,
+        false_origin_easting_m: 1968500.0 * US_SURVEY_FOOT_M,
+        false_origin_northing_m: 0.0,
+    )?
+}
+
+/// A grid without false easting and northing on GRS80, at longitude 10.
+priv fn lcc_plain(origin_lat_deg: f64, lat1_deg: f64, lat2_deg: f64) -> LambertConformalConic fails { LccError } {
+    LambertConformalConic.from_two_parallels(
+        ellipsoid: Ellipsoid.grs80(),
+        false_origin_lat_deg: origin_lat_deg,
+        false_origin_lon_deg: 10.0,
+        first_parallel_deg: lat1_deg,
+        second_parallel_deg: lat2_deg,
+        false_origin_easting_m: 0.0,
+        false_origin_northing_m: 0.0,
+    )?
+}
+
+test "lcc proj 9.8.1 reference grids" {
+    // NAD83 / Pennsylvania South (EPSG:2272), in US survey feet, with the northern parallel first.
+    let pa = lcc_pennsylvania_south()?
+    check_lcc_ref(
+        pa, US_SURVEY_FOOT_M, GeoCoord { lat_deg: 39.95, lon_deg: -75.17, height_m: 87.25 },
+        2691742.7504, 235208.8416, 1.67388633, 0.999997436,
+    )?
+    check_lcc_ref(
+        pa, US_SURVEY_FOOT_M, geo_2d(40.45, -80.0),
+        1342383.7365, 414764.2289, -1.45978459, 0.999959500,
+    )?
+
+    // RGF93 / Lambert-93 (EPSG:2154).
+    let lambert93 = LambertConformalConic.from_two_parallels(
+        ellipsoid: Ellipsoid.grs80(),
+        false_origin_lat_deg: 46.5,
+        false_origin_lon_deg: 3.0,
+        first_parallel_deg: 49.0,
+        second_parallel_deg: 44.0,
+        false_origin_easting_m: 700000.0,
+        false_origin_northing_m: 6600000.0,
+    )?
+    check_lcc_ref(lambert93, 1.0, geo_2d(48.8566, 2.3522), 652469.0227, 6862035.2594, -0.47004871, 0.999892586)?
+    check_lcc_ref(lambert93, 1.0, geo_2d(43.3, 5.37), 892394.7774, 6247424.6458, 1.71969040, 1.000595002)?
+
+    // GDA94 / Geoscience Australia Lambert (EPSG:3112): the cone's tip is over the south pole.
+    let australia = LambertConformalConic.from_two_parallels(
+        ellipsoid: Ellipsoid.grs80(),
+        false_origin_lat_deg: 0.0,
+        false_origin_lon_deg: 134.0,
+        first_parallel_deg: -18.0,
+        second_parallel_deg: -36.0,
+        false_origin_easting_m: 0.0,
+        false_origin_northing_m: 0.0,
+    )?
+    assert australia.cone_constant() < 0.0
+    check_lcc_ref(australia, 1.0, geo_2d(-33.85, 151.2), 1578430.9698, -3920757.9058, -7.84178881, 0.994700185)?
+    check_lcc_ref(australia, 1.0, geo_2d(-25.0, 120.0), -1394041.0190, -2919587.5425, 6.38285135, 0.988415322)?
+
+    // JAD69 / Jamaica National Grid (EPSG:24200): one parallel, on Clarke 1866.
+    let jamaica = LambertConformalConic.from_one_parallel(
+        ellipsoid: Ellipsoid.new(6378206.4, 294.9786982138982) ?? { assert false; return },
+        natural_origin_lat_deg: 18.0,
+        natural_origin_lon_deg: -77.0,
+        scale_factor: 1.0,
+        false_easting_m: 250000.0,
+        false_northing_m: 150000.0,
+    )?
+    check_lcc_ref(jamaica, 1.0, geo_2d(18.0, -76.8), 271181.2981, 150011.4238, 0.06180340, 1.000000000)?
+    check_lcc_ref(jamaica, 1.0, geo_2d(18.45, -77.9), 154926.2694, 200035.9538, -0.27811529, 1.000030681)?
+}
+
+test "lcc origin and scale on the standard parallels" {
+    let pa = lcc_pennsylvania_south()?
+    assert pa.ellipsoid().semi_major_m() == 6378137.0
+    assert pa.origin().lon_deg == -77.75
+    let p = pa.forward(pa.origin())?
+    assert (p.x - pa.false_easting_m()).abs() < 1.0e-8
+    assert (p.y - pa.false_northing_m()).abs() < 1.0e-8
+    // The easting is 600,000 m in US survey feet. International feet would be 1.2 m less.
+    assert (pa.false_easting_m() - 600000.0).abs() < 1.0e-8
+    assert (pa.grid_scale(geo_2d(40.0 + 58.0 / 60.0, -76.0))? - 1.0).abs() < 1.0e-14
+    assert (pa.grid_scale(geo_2d(39.0 + 56.0 / 60.0, -79.0))? - 1.0).abs() < 1.0e-14
+}
+
+test "lcc parallels in either order, the same, and close together" {
+    let g = geo_2d(48.0, 15.0)
+    let a = lcc_plain(46.0, 44.0, 49.0)?.forward(g)?
+    let b = lcc_plain(46.0, 49.0, 44.0)?.forward(g)?
+    assert (a.x - b.x).hypot(a.y - b.y) < 1.0e-8
+
+    // The same parallel twice is the grid of one parallel with scale 1.
+    let one = LambertConformalConic.from_one_parallel(
+        ellipsoid: Ellipsoid.grs80(),
+        natural_origin_lat_deg: 45.0,
+        natural_origin_lon_deg: 10.0,
+        scale_factor: 1.0,
+        false_easting_m: 0.0,
+        false_northing_m: 0.0,
+    )?
+    let want = one.forward(g)?
+    let same = lcc_plain(45.0, 45.0, 45.0)?
+    assert (same.cone_constant() - (45.0 * DEG_TO_RAD).sin()).abs() < 1.0e-15
+    let p = same.forward(g)?
+    assert (p.x - want.x).hypot(p.y - want.y) < 1.0e-8
+
+    // A parallel 0.1 mm away moves the point by less than that, though 0 / 0 is near.
+    for lat2_deg in [45.000000001f64, 44.999999999] {
+        let q = lcc_plain(45.0, 45.0, lat2_deg)?.forward(g)?
+        assert (q.x - want.x).hypot(q.y - want.y) < 0.0001
+    }
+
+    // `n` grows evenly where one way to get it takes over from the other.
+    let e = lcc_eccentricity(Ellipsoid.grs80())
+    for lat_deg in [-70.0f64, -35.0, 5.0, 45.0, 85.0] {
+        let last = lcc_cone_constant(lat_deg, lat_deg, e)
+        let step = lcc_cone_constant(lat_deg, lat_deg + 0.001, e) - last
+        assert step > 0.0
+        for i in 1u64..=100u64 {
+            let next = lcc_cone_constant(lat_deg, lat_deg + i.to_f64() * 0.001, e)
+            assert (next - last - step).abs() < 1.0e-8
+            step = next - last
+            last = next
+        }
+    }
+}
+
+test "lcc parallels on both sides of the equator" {
+    // Expected values from the EPSG formulas in 60 digits. The tip of this cone is 6e13 m away.
+    let flat = lcc_plain(0.0, -30.0, 30.00001)?
+    let g = geo_2d(12.0, 17.0)
+    let p = flat.forward(g)?
+    assert (p.x - 675403.914903).abs() < 0.0001
+    assert (p.y - 1158698.856382).abs() < 0.0001
+    assert (flat.grid_scale(g)? - 0.885986452987).abs() < 1.0e-12
+    assert lcc_ground_m(flat.inverse(p)?, g) < 0.0001
+
+    // The parallel farther from the equator decides which way the cone opens.
+    assert lcc_plain(0.0, -20.0, 40.0)?.cone_constant() > 0.0
+    assert lcc_plain(0.0, 20.0, -40.0)?.cone_constant() < 0.0
+
+    for lat_deg in [30.0f64, 0.5, 0.0] {
+        assert (try lcc_plain(0.0, lat_deg, -lat_deg)).err() == .Some(LccError.NoCone)
+        assert (try lcc_plain(0.0, -lat_deg, lat_deg)).err() == .Some(LccError.NoCone)
+    }
+}
+
+test "lcc one pole is on the map and the other isn't" {
+    for h in [1.0f64, -1.0] {
+        let lcc = lcc_plain(h * 50.0, h * 40.0, h * 60.0)?
+        let tip = GeoCoord { lat_deg: h * 90.0, lon_deg: -100.0, height_m: 3.0 }
+        let p = lcc.forward(tip)?
+        assert p.x == 0.0
+        assert (p.y - lcc.forward(geo_2d(h * 90.0, 10.0))?.y).abs() < 1.0e-8
+        // Rounding leaves the pole's own distance from the tip near 1e-9 m.
+        let back = lcc.inverse(p)?
+        assert lcc_ground_m(back, tip) < 0.0001
+        assert back.height_m == 3.0
+        assert (try lcc.factors(tip)).err() == .Some(LccError.OutOfRange)
+
+        let other = geo_2d(-h * 90.0, 10.0)
+        assert (try lcc.forward(other)).err() == .Some(LccError.OutOfRange)
+        assert (try lcc.factors(other)).err() == .Some(LccError.OutOfRange)
+        assert (try lcc_plain(-h * 90.0, h * 40.0, h * 60.0)).err() == .Some(LccError.OutOfRange)
+
+        // Points close to either pole come back.
+        for lat_deg in [89.0f64, 89.9999, 89.9999999, -89.0, -89.9999] {
+            for dlon_deg in [-179.9f64, -90.0, 0.0, 45.0, 180.0] {
+                let g = geo_2d(h * lat_deg, wrap_delta_lon_deg(10.0 + dlon_deg))
+                assert lcc_ground_m(lcc.inverse(lcc.forward(g)?)?, g) < 0.0001
+            }
+        }
+
+        // The tip can be the false origin. Expected values from PROJ 9.8.1.
+        let polar = lcc_plain(h * 90.0, h * 70.0, h * 60.0)?
+        let q = polar.forward(geo_2d(h * 65.0, 40.0))?
+        assert (q.x - 1357415.2390).abs() < 0.0001
+        assert (q.y + h * 2638486.8692).abs() < 0.0001
+        assert lcc_ground_m(polar.inverse(q)?, geo_2d(h * 65.0, 40.0)) < 0.0001
+        let origin = polar.inverse(projected_2d(0.0, 0.0))?
+        assert origin.lat_deg == h * 90.0
+        assert origin.lon_deg == 10.0
+    }
+}
+
+test "lcc the flat cone leaves a gap" {
+    // With parallels at 40 and 60 the map covers 277 of the 360 degrees around the tip.
+    let lcc = lcc_plain(50.0, 40.0, 60.0)?
+    let tip = lcc.forward(geo_2d(90.0, 10.0))?
+    let half_gap = (180.0 - 180.0 * lcc.cone_constant()) * DEG_TO_RAD
+    for side in [-1.0f64, 1.0] {
+        let inside = side * (half_gap - 0.001)
+        let outside = side * (half_gap + 0.001)
+        let gap = projected_2d(tip.x + 5000000.0 * inside.sin(), tip.y + 5000000.0 * inside.cos())
+        assert (try lcc.inverse(gap)).err() == .Some(LccError.OutOfRange)
+        let map = projected_2d(tip.x + 5000000.0 * outside.sin(), tip.y + 5000000.0 * outside.cos())
+        let g = lcc.inverse(map)?
+        let p = lcc.forward(g)?
+        assert (p.x - map.x).hypot(p.y - map.y) < 0.0001
+    }
+    // Too far away to be anywhere.
+    assert (try lcc.inverse(projected_2d(0.0, -1.0e300))).err() == .Some(LccError.OutOfRange)
+
+    // Longitudes wrap at 180 degrees.
+    let fiji = LambertConformalConic.from_one_parallel(
+        ellipsoid: Ellipsoid.wgs84(),
+        natural_origin_lat_deg: -17.0,
+        natural_origin_lon_deg: 178.0,
+        scale_factor: 0.9999,
+        false_easting_m: 0.0,
+        false_northing_m: 0.0,
+    )?
+    let g = geo_2d(-16.0, -179.0)
+    let p = fiji.forward(g)?
+    assert p.x > 300000.0 && p.x < 330000.0
+    assert lcc_ground_m(fiji.inverse(p)?, g) < 0.0001
+}
+
+test "lcc invalid ellipsoids, parallels, scales, origins and points" {
+    // The ellipsoid is checked before a projection can take it.
+    assert (try Ellipsoid.new(6378137.0, 2.0)).err() == .Some(TmercError.InvalidEllipsoid)
+
+    for bad_deg in [90.0f64, -90.0, 90.5, -1000.0] {
+        assert (try lcc_plain(50.0, bad_deg, 40.0)).err() == .Some(LccError.InvalidParallel)
+        assert (try lcc_plain(50.0, 40.0, bad_deg)).err() == .Some(LccError.InvalidParallel)
+    }
+    assert (try lcc_plain(50.0, std.f64.NAN, 40.0)).err() == .Some(LccError.NonFiniteInput)
+    assert (try lcc_plain(50.0, 40.0, std.f64.INFINITY)).err() == .Some(LccError.NonFiniteInput)
+    assert (try lcc_plain(std.f64.NAN, 40.0, 60.0)).err() == .Some(LccError.NonFiniteInput)
+    assert (try lcc_plain(90.5, 40.0, 60.0)).err() == .Some(LccError.InvalidGeographicCoord)
+
+    let good = LccOneParallelParams {
+        ellipsoid: Ellipsoid.wgs84(),
+        natural_origin_lat_deg: 18.0,
+        natural_origin_lon_deg: -77.0,
+        scale_factor: 1.0,
+        false_easting_m: 0.0,
+        false_northing_m: 0.0,
+    }
+    for bad in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] {
+        let params = LccOneParallelParams { scale_factor: bad, ..good }
+        assert (try LambertConformalConic.from_one_parallel(params)).err() == .Some(LccError.InvalidScale)
+    }
+    let cases: [(LccOneParallelParams, LccError); 6] = [
+        (LccOneParallelParams { natural_origin_lat_deg: 0.0, ..good }, LccError.NoCone),
+        (LccOneParallelParams { natural_origin_lat_deg: 90.0, ..good }, LccError.InvalidParallel),
+        (LccOneParallelParams { natural_origin_lat_deg: std.f64.NAN, ..good }, LccError.NonFiniteInput),
+        (LccOneParallelParams { natural_origin_lon_deg: 180.5, ..good }, LccError.InvalidGeographicCoord),
+        (LccOneParallelParams { false_easting_m: std.f64.INFINITY, ..good }, LccError.NonFiniteInput),
+        (LccOneParallelParams { false_northing_m: std.f64.NAN, ..good }, LccError.NonFiniteInput),
+    ]
+    for c in cases {
+        assert (try LambertConformalConic.from_one_parallel(c.0)).err() == .Some(c.1)
+    }
+
+    let lcc = LambertConformalConic.from_one_parallel(good)?
+    assert (try lcc.forward(geo_2d(90.5, 0.0))).err() == .Some(LccError.InvalidGeographicCoord)
+    assert (try lcc.forward(geo_2d(0.0, -180.5))).err() == .Some(LccError.InvalidGeographicCoord)
+    assert (try lcc.forward(geo_2d(std.f64.NAN, 0.0))).err() == .Some(LccError.NonFiniteInput)
+    assert (try lcc.inverse(projected_2d(0.0, std.f64.INFINITY))).err() == .Some(LccError.NonFiniteInput)
+}
+
+test "lcc inverse stops when the latitude doesn't settle" {
+    // Saturn is the flattest planet. The other ellipsoid is nearly twice as wide as it is high.
+    let saturn = LambertConformalConic.from_one_parallel(
+        ellipsoid: Ellipsoid.new(60268000.0, 10.208) ?? { assert false; return },
+        natural_origin_lat_deg: 20.0,
+        natural_origin_lon_deg: 0.0,
+        scale_factor: 1.0,
+        false_easting_m: 0.0,
+        false_northing_m: 0.0,
+    )?
+    let g = geo_2d(5.0, 8.0)
+    assert lcc_ground_m(saturn.inverse(saturn.forward(g)?)?, g) < 0.0001
+
+    let disc = LambertConformalConic.from_one_parallel(
+        ellipsoid: Ellipsoid.new(6378137.0, 2.1) ?? { assert false; return },
+        natural_origin_lat_deg: 20.0,
+        natural_origin_lon_deg: 0.0,
+        scale_factor: 1.0,
+        false_easting_m: 0.0,
+        false_northing_m: 0.0,
+    )?
+    assert (try disc.inverse(disc.forward(g)?)).err() == .Some(LccError.LatitudeNotSettled)
+}
+
+test "lcc batch conversions match scalar and do not allocate" {
+    let lcc = lcc_pennsylvania_south()?
+    let geos: Vec<GeoCoord> = [
+        GeoCoord { lat_deg: 39.95, lon_deg: -75.17, height_m: 12.0 },
+        GeoCoord { lat_deg: 40.45, lon_deg: -80.0, height_m: 230.5 },
+        GeoCoord { lat_deg: 40.0, lon_deg: -77.75, height_m: -4.25 },
+    ]
+    let n = geos.len()
+    let projs: Vec<ProjectedCoord> = Vec.filled<ProjectedCoord>(n, projected_2d(0.0, 0.0))
+    let back: Vec<GeoCoord> = Vec.filled<GeoCoord>(n, geo_2d(0.0, 0.0))
+
+    let allocs_before = std.perf.heap_allocs()
+    lcc.forward_batch(geos.view_of(), mut projs.slice_mut(0u64, n))?
+    lcc.inverse_batch(projs.view_of(), mut back.slice_mut(0u64, n))?
+    assert std.perf.heap_allocs() == allocs_before
+
+    for i in 0u64..n {
+        let p = lcc.forward(geos[i])?
+        assert projs[i].x == p.x && projs[i].y == p.y && projs[i].z == p.z
+        assert lcc_ground_m(back[i], geos[i]) < 0.0001
+        assert back[i].height_m == geos[i].height_m
+    }
+
+    let short_err = LccError.BufferLengthMismatch { input_len: 3u64, output_len: 2u64 }
+    assert (try lcc.forward_batch(geos.view_of(), mut projs.slice_mut(0u64, 2u64))).err() == .Some(short_err)
+    assert (try lcc.inverse_batch(projs.view_of(), mut back.slice_mut(0u64, 2u64))).err() == .Some(short_err)
+}
+
+test "lcc property roundtrip across named ellipsoids and both hemispheres within 10 deg" (seed: u64) {
+    let rng = std.rand.seeded(seed ^ 0xA31_2026_1226u64)
+    let ellipsoids: [Ellipsoid; 4] = [
+        Ellipsoid.grs80(),
+        Ellipsoid.wgs84(),
+        Ellipsoid.airy_1830(),
+        Ellipsoid.bessel_1841(),
+    ]
+    for ell in ellipsoids {
+        for grid_idx in 0u64..24u64 {
+            let hemi_sign = if grid_idx % 2u64 == 0u64 { 1.0 } else { -1.0 }
+            let lat1_deg = hemi_sign * (1.0 + rng.unit() * 74.0)
+            let lat2_deg = hemi_sign * (1.0 + rng.unit() * 74.0)
+            let lon0_deg = (rng.unit() * 2.0 - 1.0) * 180.0
+            let false_easting_m = (rng.unit() * 2.0 - 1.0) * 5000000.0
+            let false_northing_m = (rng.unit() * 2.0 - 1.0) * 10000000.0
+            let lcc = if grid_idx % 3u64 == 0u64 {
+                LambertConformalConic.from_one_parallel(
+                    ellipsoid: ell,
+                    natural_origin_lat_deg: lat1_deg,
+                    natural_origin_lon_deg: lon0_deg,
+                    scale_factor: 0.999 + rng.unit() * 0.002,
+                    false_easting_m: false_easting_m,
+                    false_northing_m: false_northing_m,
+                )?
+            } else {
+                LambertConformalConic.from_two_parallels(
+                    ellipsoid: ell,
+                    false_origin_lat_deg: 0.5 * (lat1_deg + lat2_deg),
+                    false_origin_lon_deg: lon0_deg,
+                    first_parallel_deg: lat1_deg,
+                    second_parallel_deg: lat2_deg,
+                    false_origin_easting_m: false_easting_m,
+                    false_origin_northing_m: false_northing_m,
+                )?
+            }
+            assert lcc.cone_constant() * hemi_sign > 0.0
+
+            for _ in 0u64..25u64 {
+                let dlon_deg = (rng.unit() * 2.0 - 1.0) * 10.0
+                let g = GeoCoord {
+                    lat_deg: lcc.origin().lat_deg + (rng.unit() * 2.0 - 1.0) * 10.0,
+                    lon_deg: wrap_delta_lon_deg(lon0_deg + dlon_deg),
+                    height_m: (rng.unit() * 2.0 - 1.0) * 4000.0,
+                }
+                let p = lcc.forward(g)?
+                let back = lcc.inverse(p)?
+                assert lcc_ground_m(back, g) < 0.0001
+                assert back.height_m == g.height_m
+                let p_back = lcc.forward(back)?
+                assert (p_back.x - p.x).hypot(p_back.y - p.y) < 0.0001
+
+                // The factors say how a metre to the north lands on the grid.
+                let f = lcc.factors(g)?
+                let step_deg = 0.0001
+                let a = lcc.forward(geo_2d(g.lat_deg - step_deg, g.lon_deg))?
+                let b = lcc.forward(geo_2d(g.lat_deg + step_deg, g.lon_deg))?
+                assert (-(b.x - a.x).atan2(b.y - a.y) * RAD_TO_DEG - f.convergence_deg).abs() < 0.0001
+                assert (f.convergence_deg - lcc.cone_constant() * dlon_deg).abs() < 1.0e-9
+            }
+        }
+    }
+}
