@@ -1,0 +1,482 @@
+namespace marrow
+
+// Tests for `union.blood`: hand-calculated polygon unions, touching/hole/corner cases,
+// order independence, metres/millimetres/degrees far from zero, error cases,
+// 100,000 sharing squares becoming one square, and randomized fuzz property.
+
+priv fn union_test_close(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn union_test_ring_area(pts: [Point2]) -> f64 {
+    let n = pts.len()
+    if n < 3u64 {
+        return 0.0
+    }
+    let ox = pts[0u64].x
+    let oy = pts[0u64].y
+    let sum = 0.0
+    for i in 0u64..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        sum += (a.x - ox) * (b.y - oy) - (b.x - ox) * (a.y - oy)
+    }
+    sum * 0.5
+}
+
+priv fn union_test_total_area(j: JoinedAreas) -> f64 {
+    let total = 0.0
+    let r = 0u64
+    let p_start = 0u64
+    for a_end in j.area_ends {
+        let first_ring = true
+        while r < a_end {
+            let p_end = j.ring_ends[r]
+            let a = union_test_ring_area(j.points[p_start..p_end])
+            if first_ring {
+                assert a > 0.0
+            } else {
+                assert a < 0.0
+            }
+            total += a
+            first_ring = false
+            p_start = p_end
+            r += 1u64
+        }
+    }
+    total
+}
+
+priv fn union_test_push_rect(
+    mut pts: Vec<Point2>,
+    mut ring_ends: Vec<u64>,
+    mut area_ends: Vec<u64>,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+) {
+    pts.push(Point2 { x: x0, y: y0 })
+    pts.push(Point2 { x: x1, y: y0 })
+    pts.push(Point2 { x: x1, y: y1 })
+    pts.push(Point2 { x: x0, y: y1 })
+    ring_ends.push(pts.len())
+    area_ends.push(ring_ends.len())
+}
+
+test "union hand-calculated squares side by side overlapping apart and nested" {
+    // 1. Two squares side by side: [0,1]x[0,1] and [1,2]x[0,1] -> one 4-corner rectangle [0,2]x[0,1].
+    let p1: Vec<Point2> = []
+    let r1: Vec<u64> = []
+    let a1: Vec<u64> = []
+    union_test_push_rect(mut p1, mut r1, mut a1, 0.0, 0.0, 1.0, 1.0)
+    union_test_push_rect(mut p1, mut r1, mut a1, 1.0, 0.0, 2.0, 1.0)
+    let j1 = union_areas(p1.view_of(), r1.view_of(), a1.view_of(), 0.001)?
+    assert j1.area_ends.len() == 1u64
+    assert j1.ring_ends.len() == 1u64
+    assert j1.points.len() == 4u64
+    assert union_test_close(union_test_total_area(j1), 2.0, 1.0e-9)
+
+    // 2. Two overlapping squares: [0,2]x[0,2] and [1,3]x[1,3] -> one 8-corner polygon, area 7.
+    let p2: Vec<Point2> = []
+    let r2: Vec<u64> = []
+    let a2: Vec<u64> = []
+    union_test_push_rect(mut p2, mut r2, mut a2, 0.0, 0.0, 2.0, 2.0)
+    union_test_push_rect(mut p2, mut r2, mut a2, 1.0, 1.0, 3.0, 3.0)
+    let j2 = union_areas(p2.view_of(), r2.view_of(), a2.view_of(), 0.01)?
+    assert j2.area_ends.len() == 1u64
+    assert j2.ring_ends.len() == 1u64
+    assert j2.points.len() == 8u64
+    assert union_test_close(union_test_total_area(j2), 7.0, 1.0e-9)
+
+    // 3. Two squares apart -> 2 separate areas, same result regardless of input order.
+    let p3a: Vec<Point2> = []
+    let r3a: Vec<u64> = []
+    let a3a: Vec<u64> = []
+    union_test_push_rect(mut p3a, mut r3a, mut a3a, 0.0, 0.0, 1.0, 1.0)
+    union_test_push_rect(mut p3a, mut r3a, mut a3a, 5.0, 0.0, 6.0, 1.0)
+    let j3a = union_areas(p3a.view_of(), r3a.view_of(), a3a.view_of(), 0.01)?
+
+    let p3b: Vec<Point2> = []
+    let r3b: Vec<u64> = []
+    let a3b: Vec<u64> = []
+    union_test_push_rect(mut p3b, mut r3b, mut a3b, 5.0, 0.0, 6.0, 1.0)
+    union_test_push_rect(mut p3b, mut r3b, mut a3b, 0.0, 0.0, 1.0, 1.0)
+    let j3b = union_areas(p3b.view_of(), r3b.view_of(), a3b.view_of(), 0.01)?
+    assert j3a.area_ends.len() == 2u64
+    assert j3a == j3b
+    assert union_test_close(union_test_total_area(j3a), 2.0, 1.0e-9)
+
+    // 4. One square inside another -> outer square only, area 16.
+    let p4: Vec<Point2> = []
+    let r4: Vec<u64> = []
+    let a4: Vec<u64> = []
+    union_test_push_rect(mut p4, mut r4, mut a4, 0.0, 0.0, 4.0, 4.0)
+    union_test_push_rect(mut p4, mut r4, mut a4, 1.0, 1.0, 3.0, 3.0)
+    let j4 = union_areas(p4.view_of(), r4.view_of(), a4.view_of(), 0.01)?
+    assert j4.area_ends.len() == 1u64
+    assert j4.ring_ends.len() == 1u64
+    assert j4.points.len() == 4u64
+    assert union_test_close(union_test_total_area(j4), 16.0, 1.0e-9)
+}
+
+test "union ring of squares leaving hole partly shared sides corner touch and filled hole" {
+    // 1. Ring of 4 rectangles framing [1,2]x[1,2] hole inside [0,3]x[0,3]: area = 9 - 1 = 8.
+    let p1: Vec<Point2> = []
+    let r1: Vec<u64> = []
+    let a1: Vec<u64> = []
+    union_test_push_rect(mut p1, mut r1, mut a1, 0.0, 0.0, 3.0, 1.0)
+    union_test_push_rect(mut p1, mut r1, mut a1, 0.0, 2.0, 3.0, 3.0)
+    union_test_push_rect(mut p1, mut r1, mut a1, 0.0, 1.0, 1.0, 2.0)
+    union_test_push_rect(mut p1, mut r1, mut a1, 2.0, 1.0, 3.0, 2.0)
+    let j1 = union_areas(p1.view_of(), r1.view_of(), a1.view_of(), 0.01)?
+    assert j1.area_ends.len() == 1u64
+    assert j1.ring_ends.len() == 2u64
+    assert j1.area_ends[0u64] == 2u64
+    assert union_test_close(union_test_total_area(j1), 8.0, 1.0e-9)
+
+    // 2. Hole filled by a 5th square [1,2]x[1,2] -> single 4-corner solid [0,3]x[0,3], area = 9.
+    union_test_push_rect(mut p1, mut r1, mut a1, 1.0, 1.0, 2.0, 2.0)
+    let j1_filled = union_areas(p1.view_of(), r1.view_of(), a1.view_of(), 0.01)?
+    assert j1_filled.area_ends.len() == 1u64
+    assert j1_filled.ring_ends.len() == 1u64
+    assert j1_filled.points.len() == 4u64
+    assert union_test_close(union_test_total_area(j1_filled), 9.0, 1.0e-9)
+
+    // 3. Sides that only partly meet: [0,2]x[0,2] and [2,4]x[1,3] share x=2 on y in [1,2].
+    let p2: Vec<Point2> = []
+    let r2: Vec<u64> = []
+    let a2: Vec<u64> = []
+    union_test_push_rect(mut p2, mut r2, mut a2, 0.0, 0.0, 2.0, 2.0)
+    union_test_push_rect(mut p2, mut r2, mut a2, 2.0, 1.0, 4.0, 3.0)
+    let j2 = union_areas(p2.view_of(), r2.view_of(), a2.view_of(), 0.01)?
+    assert j2.area_ends.len() == 1u64
+    assert j2.ring_ends.len() == 1u64
+    assert j2.points.len() == 8u64
+    assert union_test_close(union_test_total_area(j2), 8.0, 1.0e-9)
+
+    // 4. Two squares touching only in one corner (1,1) stay 2 separate areas.
+    let p3: Vec<Point2> = []
+    let r3: Vec<u64> = []
+    let a3: Vec<u64> = []
+    union_test_push_rect(mut p3, mut r3, mut a3, 0.0, 0.0, 1.0, 1.0)
+    union_test_push_rect(mut p3, mut r3, mut a3, 1.0, 1.0, 2.0, 2.0)
+    let j3 = union_areas(p3.view_of(), r3.view_of(), a3.view_of(), 0.01)?
+    assert j3.area_ends.len() == 2u64
+    assert j3.ring_ends.len() == 2u64
+    assert union_test_close(union_test_total_area(j3), 2.0, 1.0e-9)
+
+    // 5. Hole touching its outer ring in one corner (2, 0): 1 area with 1 CCW outer + 1 CW hole.
+    let p4: Vec<Point2> = [
+        Point2 { x: 0.0, y: 0.0 }, Point2 { x: 4.0, y: 0.0 },
+        Point2 { x: 4.0, y: 4.0 }, Point2 { x: 0.0, y: 4.0 },
+        Point2 { x: 2.0, y: 0.0 }, Point2 { x: 1.0, y: 1.0 },
+        Point2 { x: 2.0, y: 2.0 }, Point2 { x: 3.0, y: 1.0 },
+    ]
+    let j4 = union_areas(p4.view_of(), [4u64, 8u64], [2u64], 0.01)?
+    assert j4.area_ends.len() == 1u64
+    assert j4.ring_ends.len() == 2u64
+    assert union_test_close(union_test_total_area(j4), 14.0, 1.0e-9)
+}
+
+test "union metres degrees and millimetres far from zero plus self-crossing and quirks" {
+    // 1. Metres far from zero (UTM Berlin: 391000, 5817000) with grid_size = 0.001 (1 mm).
+    let pm: Vec<Point2> = []
+    let rm: Vec<u64> = []
+    let am: Vec<u64> = []
+    union_test_push_rect(mut pm, mut rm, mut am, 391000.0, 5817000.0, 391010.0, 5817010.0)
+    union_test_push_rect(mut pm, mut rm, mut am, 391010.0, 5817000.0, 391020.0, 5817010.0)
+    let jm = union_areas(pm.view_of(), rm.view_of(), am.view_of(), 0.001)?
+    assert jm.area_ends.len() == 1u64
+    assert jm.points.len() == 4u64
+    assert union_test_close(union_test_total_area(jm), 200.0, 1.0e-6)
+
+    // 2. Millimetres far from zero (391,000,000 mm, 5,817,000,000 mm) with grid_size = 1.0 mm.
+    let pmm: Vec<Point2> = []
+    let rmm: Vec<u64> = []
+    let amm: Vec<u64> = []
+    union_test_push_rect(mut pmm, mut rmm, mut amm, 391000000.0, 5817000000.0, 391005000.0, 5817004000.0)
+    union_test_push_rect(mut pmm, mut rmm, mut amm, 391002500.0, 5817000000.0, 391007500.0, 5817004000.0)
+    let jmm = union_areas(pmm.view_of(), rmm.view_of(), amm.view_of(), 1.0)?
+    assert jmm.area_ends.len() == 1u64
+    assert jmm.points.len() == 4u64
+    assert union_test_close(union_test_total_area(jmm), 30000000.0, 1.0)
+
+    // 3. Degrees in both hemispheres (Tokyo NE and Santiago SW) with grid_size = 1e-6 (~10 cm).
+    let pd: Vec<Point2> = []
+    let rd: Vec<u64> = []
+    let ad: Vec<u64> = []
+    union_test_push_rect(mut pd, mut rd, mut ad, 139.767, 35.681, 139.768, 35.682)
+    union_test_push_rect(mut pd, mut rd, mut ad, 139.7675, 35.681, 139.7685, 35.682)
+    union_test_push_rect(mut pd, mut rd, mut ad, -70.670, -33.450, -70.669, -33.449)
+    let jd = union_areas(pd.view_of(), rd.view_of(), ad.view_of(), 1.0e-6)?
+    assert jd.area_ends.len() == 2u64
+    assert union_test_close(union_test_total_area(jd), 2.5e-6, 1.0e-11)
+
+    // 4. Self-crossing bowtie (odd-even -> 2 triangles of area 1 each), repeated corners, collapsed ring.
+    let bow: Vec<Point2> = [
+        Point2 { x: 0.0, y: 0.0 },
+        Point2 { x: 2.0, y: 2.0 },
+        Point2 { x: 2.0, y: 0.0 },
+        Point2 { x: 0.0, y: 2.0 },
+        // Degenerate tiny ring collapsing to one grid cell:
+        Point2 { x: 5.0001, y: 5.0001 },
+        Point2 { x: 5.0002, y: 5.0001 },
+        Point2 { x: 5.0001, y: 5.0002 },
+    ]
+    let jbow = union_areas(bow.view_of(), [4u64, 7u64], [1u64, 2u64], 0.01)?
+    assert jbow.area_ends.len() == 2u64
+    assert union_test_close(union_test_total_area(jbow), 2.0, 1.0e-6)
+}
+
+test "union errors on invalid grid size coordinates and ring lists" {
+    let empty = union_areas([], [], [], 0.001)?
+    assert empty.points.len() == 0u64 && empty.ring_ends.len() == 0u64 && empty.area_ends.len() == 0u64
+
+    let sq: [Point2; 4] = [
+        Point2 { x: 0.0, y: 0.0 }, Point2 { x: 1.0, y: 0.0 },
+        Point2 { x: 1.0, y: 1.0 }, Point2 { x: 0.0, y: 1.0 },
+    ]
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+
+    assert (try union_areas(sq, [4u64], [1u64], 0.0)).err() == .Some(UnionError.InvalidGridSize)
+    assert (try union_areas(sq, [4u64], [1u64], -1.0)).err() == .Some(UnionError.InvalidGridSize)
+    assert (try union_areas(sq, [4u64], [1u64], nan)).err() == .Some(UnionError.InvalidGridSize)
+    assert (try union_areas(sq, [4u64], [1u64], inf)).err() == .Some(UnionError.InvalidGridSize)
+
+    assert (try union_areas(sq, [3u64], [1u64], 0.1)).err() == .Some(UnionError.InvalidRings)
+    assert (try union_areas(sq, [2u64, 4u64], [2u64], 0.1)).err() == .Some(UnionError.InvalidRings)
+    assert (try union_areas(sq, [4u64], [2u64], 0.1)).err() == .Some(UnionError.InvalidRings)
+    assert (try union_areas(sq, [4u64], [], 0.1)).err() == .Some(UnionError.InvalidRings)
+
+    let bad_nan: [Point2; 3] = [Point2 { x: nan, y: 0.0 }, Point2 { x: 1.0, y: 0.0 }, Point2 { x: 0.0, y: 1.0 }]
+    let bad_inf: [Point2; 3] = [Point2 { x: inf, y: 0.0 }, Point2 { x: 1.0, y: 0.0 }, Point2 { x: 0.0, y: 1.0 }]
+    let bad_huge: [Point2; 3] = [Point2 { x: 1.0e20, y: 0.0 }, Point2 { x: 1.0, y: 0.0 }, Point2 { x: 0.0, y: 1.0 }]
+    assert (try union_areas(bad_nan, [3u64], [1u64], 1.0)).err() == .Some(UnionError.InvalidCoordinate)
+    assert (try union_areas(bad_inf, [3u64], [1u64], 1.0)).err() == .Some(UnionError.InvalidCoordinate)
+    assert (try union_areas(bad_huge, [3u64], [1u64], 1.0)).err() == .Some(UnionError.InvalidCoordinate)
+}
+
+test "union 100000 sharing squares become one square" {
+    let cols = 400u64
+    let rows = 250u64
+    let count = cols * rows
+    let pts = Vec.with_capacity<Point2>(count * 4u64)
+    let ring_ends = Vec.with_capacity<u64>(count)
+    let area_ends = Vec.with_capacity<u64>(count)
+
+    for r in 0u64..rows {
+        let y0 = r.to_f64()
+        let y1 = (r + 1u64).to_f64()
+        for c in 0u64..cols {
+            let x0 = c.to_f64()
+            let x1 = (c + 1u64).to_f64()
+            pts.push(Point2 { x: x0, y: y0 })
+            pts.push(Point2 { x: x1, y: y0 })
+            pts.push(Point2 { x: x1, y: y1 })
+            pts.push(Point2 { x: x0, y: y1 })
+            ring_ends.push(pts.len())
+            area_ends.push(ring_ends.len())
+        }
+    }
+
+    let joined = union_areas(pts.view_of(), ring_ends.view_of(), area_ends.view_of(), 0.01)?
+    assert joined.area_ends.len() == 1u64
+    assert joined.ring_ends.len() == 1u64
+    assert joined.points.len() == 4u64
+    assert union_test_close(union_test_total_area(joined), 100000.0, 1.0e-6)
+}
+
+priv fn union_test_cross(a: Point2, b: Point2, c: Point2) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn union_test_pt_on_seg_interior(a: Point2, b: Point2, p: Point2, eps: f64) -> bool {
+    if union_test_cross(a, b, p).abs() > eps {
+        return false
+    }
+    let min_x = if a.x < b.x { a.x } else { b.x }
+    let max_x = if a.x > b.x { a.x } else { b.x }
+    let min_y = if a.y < b.y { a.y } else { b.y }
+    let max_y = if a.y > b.y { a.y } else { b.y }
+    let not_end = ((p.x - a.x).abs() > eps || (p.y - a.y).abs() > eps)
+        && ((p.x - b.x).abs() > eps || (p.y - b.y).abs() > eps)
+    not_end && p.x >= min_x - eps && p.x <= max_x + eps && p.y >= min_y - eps && p.y <= max_y + eps
+}
+
+priv fn union_test_assert_ogc_valid(j: JoinedAreas, grid: f64) {
+    let eps = grid * 1.0e-6
+    let edges_a: Vec<Point2> = []
+    let edges_b: Vec<Point2> = []
+    let edges_ring: Vec<u64> = []
+    let r = 0u64
+    let p_start = 0u64
+    for a_end in j.area_ends {
+        assert a_end > r
+        let first_ring = true
+        while r < a_end {
+            let p_end = j.ring_ends[r]
+            let ring = j.points[p_start..p_end]
+            let n = ring.len()
+            assert n >= 3u64
+            let a = union_test_ring_area(ring)
+            if first_ring {
+                assert a > 0.0
+            } else {
+                assert a < 0.0
+            }
+            // No duplicate vertices within a ring and no collinear midpoints.
+            for i in 0u64..n {
+                for k in (i + 1u64)..n {
+                    assert (ring[i].x - ring[k].x).abs() > eps || (ring[i].y - ring[k].y).abs() > eps
+                }
+                let prev = ring[(i + n - 1u64) % n]
+                let cur = ring[i]
+                let next = ring[(i + 1u64) % n]
+                assert union_test_cross(prev, cur, next).abs() > eps * grid
+                edges_a.push(cur)
+                edges_b.push(next)
+                edges_ring.push(r)
+            }
+            first_ring = false
+            p_start = p_end
+            r += 1u64
+        }
+    }
+    assert r == j.ring_ends.len()
+    assert p_start == j.points.len()
+
+    // No crossing edges, no 1D overlapping/duplicate edges, and no same-ring self-touching edges.
+    let m = edges_a.len()
+    for i in 0u64..m {
+        let a = edges_a[i]
+        let b = edges_b[i]
+        let ri = edges_ring[i]
+        for k in (i + 1u64)..m {
+            let c = edges_a[k]
+            let d = edges_b[k]
+            let rk = edges_ring[k]
+            let ac = (a.x - c.x).abs() <= eps && (a.y - c.y).abs() <= eps
+            let ad = (a.x - d.x).abs() <= eps && (a.y - d.y).abs() <= eps
+            let bc = (b.x - c.x).abs() <= eps && (b.y - c.y).abs() <= eps
+            let bd = (b.x - d.x).abs() <= eps && (b.y - d.y).abs() <= eps
+            // Identical or reversed duplicate edge is never valid.
+            assert !((ac && bd) || (ad && bc))
+            let shared = ac || ad || bc || bd
+            let o1 = union_test_cross(a, b, c)
+            let o2 = union_test_cross(a, b, d)
+            if !shared {
+                let o3 = union_test_cross(c, d, a)
+                let o4 = union_test_cross(c, d, b)
+                let proper_cross = ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps))
+                    && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))
+                assert !proper_cross
+            }
+            let collinear = o1.abs() <= eps && o2.abs() <= eps
+            if collinear || ri == rk {
+                assert !union_test_pt_on_seg_interior(a, b, c, eps)
+                assert !union_test_pt_on_seg_interior(a, b, d, eps)
+                assert !union_test_pt_on_seg_interior(c, d, a, eps)
+                assert !union_test_pt_on_seg_interior(c, d, b, eps)
+            }
+        }
+    }
+}
+
+test "union fuzz random and damaged input never traps" (seed: u64) {
+    let rng = std.rand.seeded(seed ^ 0xA20_2026_1226u64)
+
+    for _ in 0u64..25u64 {
+        // Part A: Random valid polygon sets (triangles, quads, pentagons, holes, self-crossing)
+        // must never trap, always produce OGC-valid AreaIndex-compatible output, and be order-independent.
+        let num_areas = 1u64 + rng.below(5u64)
+        let pts: Vec<Point2> = []
+        let ring_ends: Vec<u64> = []
+        let area_ends: Vec<u64> = []
+        let rev_pts: Vec<Point2> = []
+        let rev_ring_ends: Vec<u64> = []
+        let rev_area_ends: Vec<u64> = []
+
+        let area_starts: Vec<u64> = []
+        let area_r_starts: Vec<u64> = []
+        for _ in 0u64..num_areas {
+            area_starts.push(pts.len())
+            area_r_starts.push(ring_ends.len())
+            let rings_in_area = 1u64 + rng.below(2u64)
+            for _ in 0u64..rings_in_area {
+                let verts = 3u64 + rng.below(4u64)
+                let cx = rng.below(10u64).to_f64()
+                let cy = rng.below(10u64).to_f64()
+                for _ in 0u64..verts {
+                    let x = cx + (rng.below(9u64).to_i64() - 4i64).to_f64()
+                    let y = cy + (rng.below(9u64).to_i64() - 4i64).to_f64()
+                    pts.push(Point2 { x, y })
+                }
+                ring_ends.push(pts.len())
+            }
+            area_ends.push(ring_ends.len())
+        }
+
+        // Build reversed area order.
+        let a = num_areas
+        while a > 0u64 {
+            a -= 1u64
+            let r0 = area_r_starts[a]
+            let r1 = area_ends[a]
+            let p0 = area_starts[a]
+            for r in r0..r1 {
+                let p1 = ring_ends[r]
+                for k in p0..p1 {
+                    rev_pts.push(pts[k])
+                }
+                rev_ring_ends.push(rev_pts.len())
+                p0 = p1
+            }
+            rev_area_ends.push(rev_ring_ends.len())
+        }
+
+        let gs_choice = rng.below(3u64)
+        let grid = if gs_choice == 0u64 { 0.25 } else if gs_choice == 1u64 { 0.5 } else { 1.0 }
+        let j1 = union_areas(pts.view_of(), ring_ends.view_of(), area_ends.view_of(), grid)?
+        let j2 = union_areas(rev_pts.view_of(), rev_ring_ends.view_of(), rev_area_ends.view_of(), grid)?
+        assert j1 == j2
+        union_test_assert_ogc_valid(j1, grid)
+        if j1.area_ends.len() > 0u64 {
+            let _ = AreaIndex.build(j1.points.view_of(), j1.ring_ends.view_of(), j1.area_ends.view_of())?
+        }
+
+        // Part B: Damaged inputs (random ends, bad grid sizes, NaN/Inf/huge) must return error cleanly, never trap.
+        let bad_pts: Vec<Point2> = []
+        let bad_n = rng.below(12u64)
+        for _ in 0u64..bad_n {
+            let pick = rng.below(8u64)
+            let x = if pick == 0u64 { 0.0 / 0.0 } else if pick == 1u64 { 1.0 / 0.0 } else if pick == 2u64 { 1.0e30 } else { (rng.below(100u64).to_i64() - 50i64).to_f64() }
+            let y = (rng.below(100u64).to_i64() - 50i64).to_f64()
+            bad_pts.push(Point2 { x, y })
+        }
+        let bad_re: Vec<u64> = []
+        for _ in 0u64..rng.below(5u64) {
+            bad_re.push(rng.below(20u64))
+        }
+        let bad_ae: Vec<u64> = []
+        for _ in 0u64..rng.below(5u64) {
+            bad_ae.push(rng.below(10u64))
+        }
+        let gs_pick = rng.below(6u64)
+        let gs = if gs_pick == 0u64 {
+            0.0
+        } else if gs_pick == 1u64 {
+            -0.5
+        } else if gs_pick == 2u64 {
+            0.0 / 0.0
+        } else if gs_pick == 3u64 {
+            1.0 / 0.0
+        } else if gs_pick == 4u64 {
+            1.0e-300
+        } else {
+            0.1
+        }
+        let _ = (try union_areas(bad_pts.view_of(), bad_re.view_of(), bad_ae.view_of(), gs)).ok()
+    }
+}
