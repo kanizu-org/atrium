@@ -1,0 +1,579 @@
+namespace plasma
+
+// Tests for `ifc_place.blood`: 3D transforms, axis placements (2D/3D), local placement chains,
+// caching, transformation operators (mirrored & scaled), mapped items, 1,000 random chains,
+// and damaged/unsupported record errors.
+
+priv fn ifc_place_close(a: f64, b: f64, tol: f64) -> bool {
+    let diff = a - b
+    let abs = if diff < 0.0 { -diff } else { diff }
+    abs <= tol
+}
+
+priv fn ifc_place_vec_close(a: IfcVec3, b: IfcVec3, tol: f64) -> bool {
+    ifc_place_close(a.x, b.x, tol)
+        && ifc_place_close(a.y, b.y, tol)
+        && ifc_place_close(a.z, b.z, tol)
+}
+
+priv fn ifc_place_mat_close(a: IfcTransform, b: IfcTransform, tol: f64) -> bool {
+    let ma = a.to_matrix4()
+    let mb = b.to_matrix4()
+    for i in 0u64..16u64 {
+        if !ifc_place_close(ma[i], mb[i], tol) {
+            return false
+        }
+    }
+    true
+}
+
+test "ifc_place hand-calculated chain of site building floor and room" {
+    // Site:     origin (100, 200, 5),   rotated +90 deg around Z:  x=(0,1,0), y=(-1,0,0), z=(0,0,1)
+    // Building: origin (10, 20, 1),     rotated +90 deg around Z:  x=(0,1,0), y=(-1,0,0), z=(0,0,1)
+    // Floor:    origin (0, 0, 3),       rotated by (0.6, 0.8, 0):  x=(0.6,0.8,0), y=(-0.8,0.6,0), z=(0,0,1)
+    // Room:     origin (5, -2, 0.5),    rotated -90 deg around Z:  x=(0,-1,0), y=(1,0,0), z=(0,0,1)
+    //
+    // Hand calculation for room-local point p = (2, 4, 1):
+    // 1. In Floor:    (5, -2, 0.5) + 2*(0,-1,0) + 4*(1,0,0) + 1*(0,0,1) = (9, -4, 1.5)
+    // 2. In Building: (0, 0, 3) + 9*(0.6,0.8,0) - 4*(-0.8,0.6,0) + (0,0,1.5)
+    //                 = (5.4 + 3.2, 7.2 - 2.4, 4.5) = (8.6, 4.8, 4.5)
+    // 3. In Site:     (10, 20, 1) + (-4.8, 8.6, 4.5) = (5.2, 28.6, 5.5)
+    // 4. In Context:  (100, 200, 5) + (-28.6, 5.2, 5.5) = (71.4, 205.2, 10.5)
+    //
+    // Hand calculation for room-local direction d = (1, 0, 0):
+    // 1. Floor:    (0, -1, 0)
+    // 2. Building: (0.8, -0.6, 0)
+    // 3. Site:     (0.6, 0.8, 0)
+    // 4. Context:  (-0.8, 0.6, 0)
+    let text = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCDIRECTION((0.,0.,1.));
+#2=IFCDIRECTION((0.,1.,0.));
+#3=IFCDIRECTION((3.,4.,0.));
+#4=IFCDIRECTION((0.,-1.,0.));
+#10=IFCCARTESIANPOINT((100.,200.,5.));
+#11=IFCAXIS2PLACEMENT3D(#10,#1,#2);
+#12=IFCLOCALPLACEMENT($,#11);
+#20=IFCCARTESIANPOINT((10.,20.,1.));
+#21=IFCAXIS2PLACEMENT3D(#20,#1,#2);
+#22=IFCLOCALPLACEMENT(#12,#21);
+#30=IFCCARTESIANPOINT((0.,0.,3.));
+#31=IFCAXIS2PLACEMENT3D(#30,#1,#3);
+#32=IFCLOCALPLACEMENT(#22,#31);
+#40=IFCCARTESIANPOINT((5.,-2.,0.5));
+#41=IFCAXIS2PLACEMENT3D(#40,#1,#4);
+#42=IFCLOCALPLACEMENT(#32,#41);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let file = read_step(text)?
+    let room_t = read_ifc_local_placement(file, 42u64)?
+    assert !room_t.is_mirrored()
+    assert ifc_place_close(room_t.determinant(), 1.0, 1.0e-12)
+
+    let pt = room_t.apply_point(IfcVec3 { x: 2.0, y: 4.0, z: 1.0 })
+    assert ifc_place_vec_close(pt, IfcVec3 { x: 71.4, y: 205.2, z: 10.5 }, 1.0e-12)
+
+    let dir = room_t.apply_direction(IfcVec3 { x: 1.0, y: 0.0, z: 0.0 })
+    assert ifc_place_vec_close(dir, IfcVec3 { x: -0.8, y: 0.6, z: 0.0 }, 1.0e-12)
+
+    // Verify composition identity: identity.then(t) == t == t.then(identity).
+    let id = IfcTransform.identity()
+    assert ifc_place_mat_close(id.then(room_t), room_t, 1.0e-15)
+    assert ifc_place_mat_close(room_t.then(id), room_t, 1.0e-15)
+}
+
+test "ifc_place tilted unnormalised and half-given 3d axes follow IfcBuildAxes" {
+    let text = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((10,20,30));
+#2=IFCDIRECTION((0.,3.,4.));
+#3=IFCDIRECTION((2.,6.,8.));
+#4=IFCDIRECTION((5.,0.,0.));
+#5=IFCDIRECTION((0.,4.,0.));
+#6=IFCDIRECTION((-4.,0.,0.));
+#7=IFCDIRECTION((3.,4.,5.));
+#10=IFCAXIS2PLACEMENT3D(#1,#2,#3);
+#11=IFCAXIS2PLACEMENT3D(#1,$,$);
+#12=IFCAXIS2PLACEMENT3D(#1,#4,$);
+#13=IFCAXIS2PLACEMENT3D(#1,#5,$);
+#14=IFCAXIS2PLACEMENT3D(#1,$,#7);
+#15=IFCAXIS2PLACEMENT3D(#1,#6,$);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let file = read_step(text)?
+
+    // #10: Axis = (0, 3, 4) -> z = (0, 0.6, 0.8); RefDirection = (2, 6, 8) = (2, 0, 0) + 10*z -> x = (1, 0, 0).
+    let tilted = read_ifc_axis_placement(file, 10u64)?
+    assert ifc_place_vec_close(tilted.origin, IfcVec3 { x: 10.0, y: 20.0, z: 30.0 }, 1.0e-15)
+    assert ifc_place_vec_close(tilted.z_axis, IfcVec3 { x: 0.0, y: 0.6, z: 0.8 }, 1.0e-12)
+    assert ifc_place_vec_close(tilted.x_axis, IfcVec3 { x: 1.0, y: 0.0, z: 0.0 }, 1.0e-12)
+    assert ifc_place_vec_close(tilted.y_axis, IfcVec3 { x: 0.0, y: 0.8, z: -0.6 }, 1.0e-12)
+    assert ifc_place_close(tilted.determinant(), 1.0, 1.0e-12)
+
+    // #11: both omitted -> identity axes with move.
+    let plain = read_ifc_axis_placement(file, 11u64)?
+    assert ifc_place_vec_close(plain.x_axis, IfcVec3 { x: 1.0, y: 0.0, z: 0.0 }, 1.0e-15)
+    assert ifc_place_vec_close(plain.y_axis, IfcVec3 { x: 0.0, y: 1.0, z: 0.0 }, 1.0e-15)
+    assert ifc_place_vec_close(plain.z_axis, IfcVec3 { x: 0.0, y: 0.0, z: 1.0 }, 1.0e-15)
+
+    // #12: Axis = (5,0,0) -> z = (1,0,0), RefDirection = $ -> x starts from (0,1,0), y = z x x = (0,0,1).
+    let z_pos_x = read_ifc_axis_placement(file, 12u64)?
+    assert ifc_place_vec_close(z_pos_x.z_axis, IfcVec3 { x: 1.0, y: 0.0, z: 0.0 }, 1.0e-15)
+    assert ifc_place_vec_close(z_pos_x.x_axis, IfcVec3 { x: 0.0, y: 1.0, z: 0.0 }, 1.0e-15)
+    assert ifc_place_vec_close(z_pos_x.y_axis, IfcVec3 { x: 0.0, y: 0.0, z: 1.0 }, 1.0e-15)
+
+    // #13: Axis = (0,4,0) -> z = (0,1,0), RefDirection = $ -> x = (1,0,0), y = (0,0,-1).
+    let z_pos_y = read_ifc_axis_placement(file, 13u64)?
+    assert ifc_place_vec_close(z_pos_y.z_axis, IfcVec3 { x: 0.0, y: 1.0, z: 0.0 }, 1.0e-15)
+    assert ifc_place_vec_close(z_pos_y.x_axis, IfcVec3 { x: 1.0, y: 0.0, z: 0.0 }, 1.0e-15)
+    assert ifc_place_vec_close(z_pos_y.y_axis, IfcVec3 { x: 0.0, y: 0.0, z: -1.0 }, 1.0e-15)
+
+    // #14: Axis = $, RefDirection = (3,4,5) -> z = (0,0,1), x = (0.6, 0.8, 0), y = (-0.8, 0.6, 0).
+    let only_ref = read_ifc_axis_placement(file, 14u64)?
+    assert ifc_place_vec_close(only_ref.z_axis, IfcVec3 { x: 0.0, y: 0.0, z: 1.0 }, 1.0e-15)
+    assert ifc_place_vec_close(only_ref.x_axis, IfcVec3 { x: 0.6, y: 0.8, z: 0.0 }, 1.0e-12)
+    assert ifc_place_vec_close(only_ref.y_axis, IfcVec3 { x: -0.8, y: 0.6, z: 0.0 }, 1.0e-12)
+
+    // #15: Axis = (-4,0,0) -> z = (-1,0,0) with no RefDirection -> CollinearAxes per IfcFirstProjAxis.
+    let err = (try read_ifc_axis_placement(file, 15u64)).err()
+    assert err is .Some(e) && e.kind == .CollinearAxes && e.record_id == 15u64
+}
+
+test "ifc_place 2d placements and local placement mixing 2d and 3d" {
+    let text = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((10.,20.));
+#2=IFCDIRECTION((3.,4.));
+#3=IFCAXIS2PLACEMENT2D(#1,#2);
+#4=IFCAXIS2PLACEMENT2D(#1,$);
+#5=IFCLOCALPLACEMENT($,#3);
+#6=IFCCARTESIANPOINT((5.,0.,2.));
+#7=IFCAXIS2PLACEMENT3D(#6,$,$);
+#8=IFCLOCALPLACEMENT(#5,#7);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let file = read_step(text)?
+    let p2d = read_ifc_axis_placement(file, 3u64)?
+    assert ifc_place_vec_close(p2d.origin, IfcVec3 { x: 10.0, y: 20.0, z: 0.0 }, 1.0e-15)
+    assert ifc_place_vec_close(p2d.x_axis, IfcVec3 { x: 0.6, y: 0.8, z: 0.0 }, 1.0e-12)
+    assert ifc_place_vec_close(p2d.y_axis, IfcVec3 { x: -0.8, y: 0.6, z: 0.0 }, 1.0e-12)
+    assert ifc_place_vec_close(p2d.z_axis, IfcVec3 { x: 0.0, y: 0.0, z: 1.0 }, 1.0e-15)
+
+    let p2d_def = read_ifc_axis_placement(file, 4u64)?
+    assert ifc_place_vec_close(p2d_def.x_axis, IfcVec3 { x: 1.0, y: 0.0, z: 0.0 }, 1.0e-15)
+
+    // #8 sits at (5,0,2) inside #5 (origin (10,20,0), x=(0.6,0.8,0)) -> (13, 24, 2).
+    let mixed = read_ifc_local_placement(file, 8u64)?
+    assert ifc_place_vec_close(mixed.origin, IfcVec3 { x: 13.0, y: 24.0, z: 2.0 }, 1.0e-12)
+}
+
+test "ifc_place transformation operators mirrored scaled and mapped item order" {
+    let text = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((100.,200.,300.));
+#2=IFCDIRECTION((1.,0.,0.));
+#3=IFCDIRECTION((0.,-1.,0.));
+#4=IFCDIRECTION((0.,0.,1.));
+#5=IFCDIRECTION((-1.,0.,0.));
+#6=IFCDIRECTION((3.,4.));
+#7=IFCDIRECTION((4.,-3.));
+#8=IFCDIRECTION((0.,1.));
+#9=IFCCARTESIANPOINT((10.,20.));
+#10=IFCCARTESIANTRANSFORMATIONOPERATOR3D(#2,#3,#1,2.5,#4);
+#11=IFCCARTESIANTRANSFORMATIONOPERATOR3D(#5,$,#1,$,$);
+#12=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,3,$);
+#13=IFCCARTESIANTRANSFORMATIONOPERATOR2D(#6,#7,#9,0.5);
+#14=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,#8,#9,$);
+#20=IFCCARTESIANPOINT((1.,2.,3.));
+#21=IFCDIRECTION((0.,1.,0.));
+#22=IFCAXIS2PLACEMENT3D(#20,#4,#21);
+#23=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',());
+#24=IFCREPRESENTATIONMAP(#22,#23);
+#25=IFCMAPPEDITEM(#24,#10);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let file = read_step(text)?
+
+    // #10: 3D mirrored in Y, scale 2.5 -> det = -2.5^3 = -15.625.
+    let op_mirror_scale = read_ifc_operator(file, 10u64)?
+    assert op_mirror_scale.is_mirrored()
+    assert ifc_place_close(op_mirror_scale.determinant(), -15.625, 1.0e-12)
+    assert ifc_place_vec_close(
+        op_mirror_scale.apply_point(IfcVec3 { x: 2.0, y: 4.0, z: 1.0 }),
+        IfcVec3 { x: 105.0, y: 190.0, z: 302.5 },
+        1.0e-12,
+    )
+
+    // #11: 3D mirrored in X (Axis1 = (-1,0,0), Axis2 = $, Axis3 = $) -> y stays (0,1,0), det = -1.
+    let op_x_mirror = read_ifc_operator(file, 11u64)?
+    assert op_x_mirror.is_mirrored()
+    assert ifc_place_vec_close(op_x_mirror.x_axis, IfcVec3 { x: -1.0, y: 0.0, z: 0.0 }, 1.0e-12)
+    assert ifc_place_vec_close(op_x_mirror.y_axis, IfcVec3 { x: 0.0, y: 1.0, z: 0.0 }, 1.0e-12)
+    assert ifc_place_close(op_x_mirror.determinant(), -1.0, 1.0e-12)
+
+    // #12: 3D uniform integer scale 3 -> det = 27, not mirrored.
+    let op_scale = read_ifc_operator(file, 12u64)?
+    assert !op_scale.is_mirrored()
+    assert ifc_place_close(op_scale.determinant(), 27.0, 1.0e-12)
+
+    // #13: 2D mirrored + scale 0.5 -> Z stays (0,0,1), det = -0.25.
+    let op2d = read_ifc_operator(file, 13u64)?
+    assert op2d.is_mirrored()
+    assert ifc_place_close(op2d.determinant(), -0.25, 1.0e-12)
+    assert ifc_place_vec_close(op2d.x_axis, IfcVec3 { x: 0.3, y: 0.4, z: 0.0 }, 1.0e-12)
+    assert ifc_place_vec_close(op2d.y_axis, IfcVec3 { x: 0.4, y: -0.3, z: 0.0 }, 1.0e-12)
+    assert ifc_place_vec_close(op2d.z_axis, IfcVec3 { x: 0.0, y: 0.0, z: 1.0 }, 1.0e-15)
+
+    // #14: 2D with only Axis2 = (0,1) -> right-handed X = (1,0), Y = (0,1).
+    let op2d_a2 = read_ifc_operator(file, 14u64)?
+    assert !op2d_a2.is_mirrored()
+    assert ifc_place_vec_close(op2d_a2.x_axis, IfcVec3 { x: 1.0, y: 0.0, z: 0.0 }, 1.0e-15)
+    assert ifc_place_vec_close(op2d_a2.y_axis, IfcVec3 { x: 0.0, y: 1.0, z: 0.0 }, 1.0e-15)
+
+    // #25: IFCMAPPEDITEM -> first #22 (origin (1,2,3), +90 deg Z), then #10 (Y-mirror, scale 2.5, +(100,200,300)).
+    // For local p = (1, 0, 0):
+    //   after #22: (1, 2, 3) + (0, 1, 0) = (1, 3, 3)
+    //   after #10: (100 + 2.5, 200 - 7.5, 300 + 7.5) = (102.5, 192.5, 307.5)
+    let mapped = read_ifc_mapped_item(file, 25u64)?
+    assert mapped.mapped_representation_id == 23u64
+    assert mapped.transform.is_mirrored()
+    assert ifc_place_vec_close(
+        mapped.transform.apply_point(IfcVec3 { x: 1.0, y: 0.0, z: 0.0 }),
+        IfcVec3 { x: 102.5, y: 192.5, z: 307.5 },
+        1.0e-12,
+    )
+}
+
+test "ifc_place cache avoids re-walking shared floor chain across 10000 rooms" {
+    let depth: u64 = 50u64
+    let rooms: u64 = 10000u64
+    let out = std.bytes.Bytes.with_capacity((depth + rooms) * 96u64)
+    out.push_str("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n")
+    out.push_str("#1=IFCCARTESIANPOINT((1.,2.,3.));\n")
+    out.push_str("#2=IFCAXIS2PLACEMENT3D(#1,$,$);\n")
+
+    // Build a 50-deep chain #10..#59, each adding (1,2,3) -> total (50, 100, 150).
+    for d in 0u64..depth {
+        let pid = 10u64 + d
+        out.push_str("#")
+        out.push_u64(pid)
+        out.push_str("=IFCLOCALPLACEMENT(")
+        if d == 0u64 {
+            out.push_str("$")
+        } else {
+            out.push_str("#")
+            out.push_u64(pid - 1u64)
+        }
+        out.push_str(",#2);\n")
+    }
+    let floor_pid = 10u64 + depth - 1u64
+
+    let room_pids: Vec<u64> = Vec.with_capacity<u64>(rooms)
+    for r in 0u64..rooms {
+        let pt_id = 1000u64 + r * 3u64
+        let ax_id = pt_id + 1u64
+        let pl_id = pt_id + 2u64
+        room_pids.push(pl_id)
+        out.push_str("#"); out.push_u64(pt_id); out.push_str("=IFCCARTESIANPOINT((")
+        out.push_u64(r); out.push_str(".,0.,0.));\n#")
+        out.push_u64(ax_id); out.push_str("=IFCAXIS2PLACEMENT3D(#"); out.push_u64(pt_id); out.push_str(",$,$);\n#")
+        out.push_u64(pl_id); out.push_str("=IFCLOCALPLACEMENT(#"); out.push_u64(floor_pid); out.push_str(",#"); out.push_u64(ax_id); out.push_str(");\n")
+    }
+    out.push_str("ENDSEC;\nEND-ISO-10303-21;\n")
+    let file = read_step(out.to_str() ?? "")?
+
+    let transforms = read_ifc_placements(file, room_pids.view_of())?
+    assert transforms.len() == rooms
+    assert ifc_place_vec_close(transforms[0u64].origin, IfcVec3 { x: 50.0, y: 100.0, z: 150.0 }, 1.0e-12)
+    assert ifc_place_vec_close(
+        transforms[rooms - 1u64].origin,
+        IfcVec3 { x: 50.0 + (rooms - 1u64).to_f64(), y: 100.0, z: 150.0 },
+        1.0e-12,
+    )
+
+    // Verify cache directly tracks every unique placement once.
+    let cache = IfcPlacementCache.new()
+    let t_first = cache.resolve(file, room_pids[0u64])?
+    assert cache.len() == depth + 1u64
+    let t_second = cache.resolve(file, room_pids[1u64])?
+    assert cache.len() == depth + 2u64
+    assert cache.get(floor_pid) is .Some(ft) && ifc_place_vec_close(ft.origin, IfcVec3 { x: 50.0, y: 100.0, z: 150.0 }, 1.0e-12)
+    assert t_first == transforms[0u64]
+    assert t_second == transforms[1u64]
+}
+
+priv fn ifc_place_rand_f64(mut rng: std.rand.Rng, scale: f64) -> f64 {
+    let raw = rng.below(20001u64).to_i64() - 10000i64
+    raw.to_f64() * (scale / 1000.0)
+}
+
+priv fn ifc_place_push_f64(mut out: std.bytes.Bytes, v: f64) {
+    // Format fixed 3 decimal places cleanly as valid STEP real.
+    let scaled = (v * 1000.0).round().to_i64()
+    if scaled < 0i64 {
+        out.push_str("-")
+        let pos = (-scaled).to_u64()
+        out.push_u64(pos / 1000u64)
+        out.push_str(".")
+        let frac = pos % 1000u64
+        if frac < 100u64 { out.push_str("0") }
+        if frac < 10u64 { out.push_str("0") }
+        out.push_u64(frac)
+    } else {
+        let pos = scaled.to_u64()
+        out.push_u64(pos / 1000u64)
+        out.push_str(".")
+        let frac = pos % 1000u64
+        if frac < 100u64 { out.push_str("0") }
+        if frac < 10u64 { out.push_str("0") }
+        out.push_u64(frac)
+    }
+}
+
+test "ifc_place 1000 random chains in millimetres and feet match step-by-step composition" {
+    let rng = std.rand.seeded(20261226u64)
+    let out = std.bytes.Bytes.with_capacity(512u64 * 1024u64)
+    out.push_str("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n")
+
+    let next_id: u64 = 1u64
+    let leaf_pids: Vec<u64> = Vec.with_capacity<u64>(1000u64)
+    let chain_starts: Vec<u64> = Vec.with_capacity<u64>(1000u64)
+    let chain_lens: Vec<u64> = Vec.with_capacity<u64>(1000u64)
+    let link_axis_ids: Vec<u64> = Vec.with_capacity<u64>(4000u64)
+
+    for c in 0u64..1000u64 {
+        // First 500 chains in millimetre-scale coordinates (~10,000), next 500 in foot-scale (~50).
+        let coord_scale = if c < 500u64 { 1000.0 } else { 5.0 }
+        let depth = 1u64 + rng.below(5u64)
+        chain_starts.push(link_axis_ids.len())
+        chain_lens.push(depth)
+
+        let parent_pid: u64 = 0u64
+        for _ in 0u64..depth {
+            let is_2d = rng.below(5u64) == 0u64
+            let pt_id = next_id
+            next_id += 1u64
+            let ox = ifc_place_rand_f64(mut rng, coord_scale)
+            let oy = ifc_place_rand_f64(mut rng, coord_scale)
+            let oz = ifc_place_rand_f64(mut rng, coord_scale)
+            out.push_str("#"); out.push_u64(pt_id); out.push_str("=IFCCARTESIANPOINT((")
+            ifc_place_push_f64(mut out, ox); out.push_str(",")
+            ifc_place_push_f64(mut out, oy)
+            if !is_2d {
+                out.push_str(","); ifc_place_push_f64(mut out, oz)
+            }
+            out.push_str("));\n")
+
+            let ax_id: u64 = 0u64
+            if is_2d {
+                let d_id = next_id
+                next_id += 1u64
+                let rx = ifc_place_rand_f64(mut rng, 2.0)
+                let ry = ifc_place_rand_f64(mut rng, 2.0)
+                let rx2 = if rx * rx + ry * ry < 0.01 { 1.0 } else { rx }
+                out.push_str("#"); out.push_u64(d_id); out.push_str("=IFCDIRECTION((")
+                ifc_place_push_f64(mut out, rx2); out.push_str(",")
+                ifc_place_push_f64(mut out, ry); out.push_str("));\n")
+                ax_id = next_id
+                next_id += 1u64
+                out.push_str("#"); out.push_u64(ax_id); out.push_str("=IFCAXIS2PLACEMENT2D(#")
+                out.push_u64(pt_id); out.push_str(",#"); out.push_u64(d_id); out.push_str(");\n")
+            } else {
+                // Non-collinear tilted Z and unnormalised RefDirection.
+                let zx = ifc_place_rand_f64(mut rng, 2.0)
+                let zy = ifc_place_rand_f64(mut rng, 2.0)
+                let zz = 1.5 + (rng.below(3000u64).to_f64() / 1000.0)
+                let z_id = next_id
+                next_id += 1u64
+                out.push_str("#"); out.push_u64(z_id); out.push_str("=IFCDIRECTION((")
+                ifc_place_push_f64(mut out, zx); out.push_str(",")
+                ifc_place_push_f64(mut out, zy); out.push_str(",")
+                ifc_place_push_f64(mut out, zz); out.push_str("));\n")
+
+                let r_id = next_id
+                next_id += 1u64
+                // Guaranteed non-collinear with (zx, zy, zz) since z-component is bounded away.
+                let rx = 2.0 + (rng.below(2000u64).to_f64() / 1000.0)
+                let ry = ifc_place_rand_f64(mut rng, 2.0)
+                let rz = -zx * rx / zz
+                out.push_str("#"); out.push_u64(r_id); out.push_str("=IFCDIRECTION((")
+                ifc_place_push_f64(mut out, rx); out.push_str(",")
+                ifc_place_push_f64(mut out, ry); out.push_str(",")
+                ifc_place_push_f64(mut out, rz); out.push_str("));\n")
+
+                ax_id = next_id
+                next_id += 1u64
+                out.push_str("#"); out.push_u64(ax_id); out.push_str("=IFCAXIS2PLACEMENT3D(#")
+                out.push_u64(pt_id); out.push_str(",#"); out.push_u64(z_id); out.push_str(",#")
+                out.push_u64(r_id); out.push_str(");\n")
+            }
+
+            let pl_id = next_id
+            next_id += 1u64
+            out.push_str("#"); out.push_u64(pl_id); out.push_str("=IFCLOCALPLACEMENT(")
+            if parent_pid == 0u64 {
+                out.push_str("$")
+            } else {
+                out.push_str("#"); out.push_u64(parent_pid)
+            }
+            out.push_str(",#"); out.push_u64(ax_id); out.push_str(");\n")
+
+            link_axis_ids.push(ax_id)
+            parent_pid = pl_id
+        }
+        leaf_pids.push(parent_pid)
+    }
+
+    out.push_str("ENDSEC;\nEND-ISO-10303-21;\n")
+    let file = read_step(out.to_str() ?? "")?
+    let batch = read_ifc_placements(file, leaf_pids.view_of())?
+    assert batch.len() == 1000u64
+
+    let probe = IfcVec3 { x: 3.25, y: -1.75, z: 2.5 }
+    for c in 0u64..1000u64 {
+        let start = chain_starts[c]
+        let len = chain_lens[c]
+        // Apply each link's axis placement one by one from leaf up to root.
+        let expected_pt = probe
+        let i = len
+        while i > 0u64 {
+            i -= 1u64
+            let step_t = read_ifc_axis_placement(file, link_axis_ids[start + i])?
+            expected_pt = step_t.apply_point(expected_pt)
+        }
+        let got_pt = batch[c].apply_point(probe)
+        let tol = if c < 500u64 { 1.0e-7 } else { 1.0e-9 }
+        assert ifc_place_vec_close(got_pt, expected_pt, tol)
+        assert ifc_place_close(batch[c].determinant(), 1.0, 1.0e-11)
+        assert !batch[c].is_mirrored()
+    }
+}
+
+test "ifc_place loops missing refs unsupported placements and operators fail cleanly" {
+    // Self-loop and 2-node loop in PlacementRelTo.
+    let loop_file = read_step(r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+#10=IFCLOCALPLACEMENT(#10,#2);
+#11=IFCLOCALPLACEMENT(#12,#2);
+#12=IFCLOCALPLACEMENT(#11,#2);
+ENDSEC;
+END-ISO-10303-21;
+"#)?
+    let e_self = (try read_ifc_local_placement(loop_file, 10u64)).err()
+    assert e_self is .Some(e) && e.kind == .Cycle && e.target_id == .Some(10u64)
+    let e_two = (try read_ifc_local_placement(loop_file, 11u64)).err()
+    assert e_two is .Some(e) && e.kind == .Cycle && e.target_id == .Some(11u64)
+
+    // Unsupported placements: IFCGRIDPLACEMENT and IFCLINEARPLACEMENT (direct and as parent).
+    let unsup_place = read_step(r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4X3_ADD2'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+#10=IFCGRIDPLACEMENT($,$);
+#11=IFCLINEARPLACEMENT($,$,$);
+#12=IFCLOCALPLACEMENT(#10,#2);
+#13=IFCLOCALPLACEMENT(#11,#2);
+ENDSEC;
+END-ISO-10303-21;
+"#)?
+    let e_grid = (try read_ifc_local_placement(unsup_place, 10u64)).err()
+    assert e_grid is .Some(e) && e.kind == .UnsupportedPlacement && e.record_id == 10u64 && e.detail == "IFCGRIDPLACEMENT"
+    let e_lin = (try read_ifc_local_placement(unsup_place, 11u64)).err()
+    assert e_lin is .Some(e) && e.kind == .UnsupportedPlacement && e.record_id == 11u64 && e.detail == "IFCLINEARPLACEMENT"
+    let e_grid_p = (try read_ifc_local_placement(unsup_place, 12u64)).err()
+    assert e_grid_p is .Some(e) && e.kind == .UnsupportedPlacement && e.record_id == 10u64
+    let e_lin_p = (try read_ifc_local_placement(unsup_place, 13u64)).err()
+    assert e_lin_p is .Some(e) && e.kind == .UnsupportedPlacement && e.record_id == 11u64
+
+    // Unsupported non-uniform operators (2D and 3D, direct and via IFCMAPPEDITEM).
+    let unsup_op = read_step(r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCAXIS2PLACEMENT3D(#1,$,$);
+#3=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',());
+#4=IFCREPRESENTATIONMAP(#2,#3);
+#10=IFCCARTESIANTRANSFORMATIONOPERATOR2DNONUNIFORM($,$,#1,1.,2.);
+#11=IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM($,$,#1,1.,$,2.,3.);
+#12=IFCMAPPEDITEM(#4,#11);
+ENDSEC;
+END-ISO-10303-21;
+"#)?
+    let e_nu2 = (try read_ifc_operator(unsup_op, 10u64)).err()
+    assert e_nu2 is .Some(e) && e.kind == .UnsupportedOperator && e.record_id == 10u64 && e.detail == "IFCCARTESIANTRANSFORMATIONOPERATOR2DNONUNIFORM"
+    let e_nu3 = (try read_ifc_operator(unsup_op, 11u64)).err()
+    assert e_nu3 is .Some(e) && e.kind == .UnsupportedOperator && e.record_id == 11u64 && e.detail == "IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM"
+    let e_map_nu = (try read_ifc_mapped_item(unsup_op, 12u64)).err()
+    assert e_map_nu is .Some(e) && e.kind == .UnsupportedOperator && e.record_id == 11u64
+
+    // Missing refs, wrong entities, zero directions, collinear axes, invalid scale, short records.
+    let damaged = read_step(r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCDIRECTION((0.,0.,0.));
+#3=IFCDIRECTION((1.,2.,3.));
+#4=IFCDIRECTION((-2.,-4.,-6.));
+#5=IFCDIRECTION((0.,0.));
+#6=IFCWALL('w',$,$,$,$,$,$,$);
+#10=IFCAXIS2PLACEMENT3D(#1,#2,$);
+#11=IFCAXIS2PLACEMENT3D(#1,#3,#4);
+#12=IFCAXIS2PLACEMENT2D(#1,#5);
+#13=IFCLOCALPLACEMENT(#999,#10);
+#14=IFCLOCALPLACEMENT($,#6);
+#15=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,0.,$);
+#16=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,-1.,$);
+#17=IFCCARTESIANTRANSFORMATIONOPERATOR2D(#3,#4,#1,1.);
+#18=IFCCARTESIANTRANSFORMATIONOPERATOR3D(#3,#4,#1,1.,$);
+#19=IFCLOCALPLACEMENT($);
+#20=IFCAXIS2PLACEMENT3D(#1,$);
+#21=IFCCARTESIANPOINT((1.));
+#22=IFCAXIS2PLACEMENT3D(#21,$,$);
+#23=IFCAXIS2PLACEMENT3D(#1,$,$);
+#24=IFCLOCALPLACEMENT(#999,#23);
+ENDSEC;
+END-ISO-10303-21;
+"#)?
+    assert (try read_ifc_axis_placement(damaged, 10u64)).err() is .Some(e) && e.kind == .ZeroDirection && e.record_id == 2u64
+    assert (try read_ifc_axis_placement(damaged, 11u64)).err() is .Some(e) && e.kind == .CollinearAxes && e.record_id == 11u64
+    assert (try read_ifc_axis_placement(damaged, 12u64)).err() is .Some(e) && e.kind == .ZeroDirection && e.record_id == 5u64
+    assert (try read_ifc_local_placement(damaged, 13u64)).err() is .Some(e) && e.kind == .ZeroDirection
+    assert (try read_ifc_local_placement(damaged, 999u64)).err() is .Some(e) && e.kind == .MissingRef && e.target_id == .Some(999u64)
+    assert (try read_ifc_local_placement(damaged, 24u64)).err() is .Some(e) && e.kind == .MissingRef && e.record_id == 24u64 && e.target_id == .Some(999u64)
+    assert (try read_ifc_local_placement(damaged, 14u64)).err() is .Some(e) && e.kind == .WrongEntity && e.target_id == .Some(6u64)
+    assert (try read_ifc_operator(damaged, 15u64)).err() is .Some(e) && e.kind == .InvalidScale && e.record_id == 15u64
+    assert (try read_ifc_operator(damaged, 16u64)).err() is .Some(e) && e.kind == .InvalidScale && e.record_id == 16u64
+    assert (try read_ifc_operator(damaged, 17u64)).err() is .Some(e) && e.kind == .CollinearAxes && e.record_id == 17u64
+    assert (try read_ifc_operator(damaged, 18u64)).err() is .Some(e) && e.kind == .CollinearAxes && e.record_id == 18u64
+    assert (try read_ifc_local_placement(damaged, 19u64)).err() is .Some(e) && e.kind == .RecordTooShort && e.record_id == 19u64
+    assert (try read_ifc_axis_placement(damaged, 20u64)).err() is .Some(e) && e.kind == .RecordTooShort && e.record_id == 20u64
+    assert (try read_ifc_axis_placement(damaged, 22u64)).err() is .Some(e) && e.kind == .UnexpectedValue && e.record_id == 21u64
+}
