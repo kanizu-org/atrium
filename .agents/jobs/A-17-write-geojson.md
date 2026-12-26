@@ -8,7 +8,7 @@ agent:
 
 # A-17: Write GeoJSON
 
-Good for Antigravity. A-14, A-15, A-16 and A-17 can all run at once, and this one is of use without the others.
+Good for Antigravity. A-14 to A-17 and A-20 can all run at once, and this one is of use without the others.
 
 ## Why
 

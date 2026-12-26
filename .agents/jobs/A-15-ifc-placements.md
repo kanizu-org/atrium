@@ -8,7 +8,7 @@ agent:
 
 # A-15: Work out IFC placements
 
-Good for Antigravity. A-14, A-15, A-16 and A-17 can all run at once.
+Good for Antigravity. A-14 to A-17 and A-20 can all run at once.
 
 ## Why
 

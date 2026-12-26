@@ -8,13 +8,13 @@ agent:
 
 # A-14: Find the floors, rooms and units in an IFC file
 
-Good for Antigravity. A-14, A-15, A-16 and A-17 can all run at once.
+Good for Antigravity. A-14 to A-17 and A-20 can all run at once.
 
 ## Why
 
 Checked at `1bbca96`: `plasma.read_step` reads the text of an IFC file into numbered records, and nothing in Atrium knows what they mean. "Which floors and rooms does this building have, and is it drawn in millimetres or feet?" is the first question of almost everyone who opens an IFC file, for room lists, area checks, facility management or maps.
 
-This is the first of six jobs, A-14 to A-19, that together turn an IFC file into GeoJSON.
+This is the first of nine jobs, A-14 to A-22, that together turn an IFC file into GeoJSON.
 
 ## Do
 

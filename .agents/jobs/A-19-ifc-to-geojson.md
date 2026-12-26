@@ -8,7 +8,7 @@ agent:
 
 # A-19: From IFC to GeoJSON
 
-Good for Antigravity. It joins the five jobs before it and should add little of its own.
+Good for Antigravity. It joins A-14 to A-18 and should add little of its own.
 
 ## Why
 
@@ -46,7 +46,7 @@ Things to get right:
 - **Datums.** `transfuse` never shifts between datums, and GeoJSON wants WGS84. For a grid on another datum, the result is off by the difference between the two: well under a metre for some, around 100 metres for others, such as the British National Grid. Say this in the doc comment and in the program's help, and have the program print the grid's name and datum text.
 - **World coordinate system.** If it isn't the plain origin and the position comes from a map conversion, stop with an error of its own. The standard can be read in two ways there.
 - **Rooms in rooms, and rooms on a site.** A room's floor is the nearest storey above it in the tree. A room without one is still written, with `floor_id` null.
-- **Overlapping polygons.** Several outlines of one room that overlap can't be one valid MultiPolygon. Say so in the doc comment, and don't join them here.
+- **Overlapping polygons.** Several outlines of one room that overlap can't be one valid MultiPolygon. Say so in the doc comment. A-22 joins them.
 - The order of features and every digit must be the same on each run.
 
 ## Reference values
@@ -82,8 +82,8 @@ A room of 30 by 20 feet in a file in feet with a rough position only: latitude (
 
 ## Leave alone
 
-- **Outlines for floors.** They need many rooms joined into one shape, which Atrium can't do yet.
-- Rooms whose shape is a mesh. They are listed with the reason.
+- **Outlines for floors.** That is A-22, once A-20 can join shapes.
+- Rooms whose shape is a mesh. They are listed with the reason until A-22 adds them.
 - Walls, doors, stairs, networks, IMDF, and floor names in any language's own system.
 - The public names of A-14 to A-18, unless something is wrong. Then say so in the PR.
 - `compare/`. This job isn't scored.

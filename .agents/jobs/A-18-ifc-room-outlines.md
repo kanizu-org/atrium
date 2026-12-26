@@ -64,8 +64,8 @@ Things to get right:
 
 ## Leave alone
 
-- Meshes and surfaces (`IFCFACETEDBREP`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET` and others), other profiles, ellipses and splines. Each is an "unsupported" error that names the record and its type, so that a user can see what a file needs.
-- Joining outlines, floor outlines from many rooms, and areas.
+- Meshes and surfaces (`IFCFACETEDBREP`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET` and others), other profiles, ellipses and splines. Each is an "unsupported" error that names the record and its type, so that a user can see what a file needs. A-21 reads the meshes, and A-22 looks at this error to know when to use it.
+- Joining outlines (A-20), outlines of floors (A-22), and areas.
 - `step.blood`, `lib.blood`, `README.md` and the files of A-14 to A-17, apart from using A-15's public functions.
 - A comparison against Rust. This job isn't scored.
 
@@ -87,4 +87,4 @@ blood lint
 
 ## Ask Daniel first if
 
-- Leaving meshes out would make the result useless for a common program, and you can show it with a made-up file of the same form.
+- The transform of A-15 would have to change.
