@@ -1,0 +1,62 @@
+namespace marrow
+
+/// Invalid shared grid, or the union input error for the indicated set.
+@derive(Copy, Eq, Show)
+pub enum OverlayError {
+    InvalidGridSize
+    A(UnionError)
+    B(UnionError)
+}
+
+/// Cuts B out of A. Each set uses the flat points, ring ends and area ends of
+/// `union_areas`, with odd-even rings per area and overlaps counted once per set.
+/// Both sets use planar (x, y) in the same datum and unit. The positive grid step
+/// and returned coordinates use that unit. Winding is immaterial. Empty B joins A.
+pub fn difference_areas(
+    a_points: [Point2], a_ring_ends: [u64], a_area_ends: [u64],
+    b_points: [Point2], b_ring_ends: [u64], b_area_ends: [u64],
+    grid_size: f64,
+) -> JoinedAreas fails { OverlayError } {
+    overlay_areas(a_points, a_ring_ends, a_area_ends, b_points, b_ring_ends, b_area_ends, grid_size, UnionRule.Difference)?
+}
+
+/// Returns the area shared by A and B, excluding line and point contacts.
+/// Each set uses the flat `union_areas` layout, with odd-even rings per area
+/// and overlaps counted once per set. Both use planar (x, y) in the same datum
+/// and unit. The positive grid step and output use that unit. Either winding works.
+pub fn intersect_areas(
+    a_points: [Point2], a_ring_ends: [u64], a_area_ends: [u64],
+    b_points: [Point2], b_ring_ends: [u64], b_area_ends: [u64],
+    grid_size: f64,
+) -> JoinedAreas fails { OverlayError } {
+    overlay_areas(a_points, a_ring_ends, a_area_ends, b_points, b_ring_ends, b_area_ends, grid_size, UnionRule.Intersection)?
+}
+
+priv fn overlay_areas(
+    a_points: [Point2], a_ring_ends: [u64], a_area_ends: [u64],
+    b_points: [Point2], b_ring_ends: [u64], b_area_ends: [u64],
+    grid_size: f64, rule: UnionRule,
+) -> JoinedAreas fails { OverlayError } {
+    if !grid_size.is_finite() || grid_size <= 0.0 {
+        fail OverlayError.InvalidGridSize
+    }
+    let edges = Vec.with_capacity<UnionSeg>(a_points.len() + b_points.len())
+    try {
+        union_append_areas(a_points, a_ring_ends, a_area_ends, grid_size, mut edges)?
+    } catch {
+        error => fail OverlayError.A(error),
+    }
+    let split = edges.len()
+    try {
+        union_append_areas(b_points, b_ring_ends, b_area_ends, grid_size, mut edges)?
+    } catch {
+        error => fail OverlayError.B(error),
+    }
+    // Move B's per-area contributions to the second winding before any
+    // cross-area cancellation or snap rounding.
+    for i in split..edges.len() {
+        let weight = edges[i].delta.a
+        edges[i].delta = UnionWinding { a: 0i64, b: weight }
+    }
+    union_finish(move edges, grid_size, rule)
+}
