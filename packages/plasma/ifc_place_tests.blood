@@ -260,6 +260,32 @@ END-ISO-10303-21;
     )
 }
 
+test "ifc_place operator turned 270 degrees without axis2 is not mirrored by a rounding error" {
+    // Exporters write cos(270 deg) as -1.8E-16, not 0.
+    let text = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCDIRECTION((-1.8369701987210297E-16,-1.,0.));
+#3=IFCDIRECTION((-1.,0.,0.));
+#10=IFCCARTESIANTRANSFORMATIONOPERATOR3D(#2,$,#1,$,$);
+#11=IFCCARTESIANTRANSFORMATIONOPERATOR3D(#3,$,#1,$,$);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    let file = read_step(text)?
+    let turned = read_ifc_operator(file, 10u64)?
+    assert !turned.is_mirrored()
+    assert ifc_place_vec_close(turned.y_axis, IfcVec3 { x: 1.0, y: 0.0, z: 0.0 }, 1.0e-12)
+
+    // Half a turn does oppose the default Axis2, so IfcBaseAxis mirrors it.
+    let half = read_ifc_operator(file, 11u64)?
+    assert half.is_mirrored()
+    assert ifc_place_vec_close(half.y_axis, IfcVec3 { x: 0.0, y: 1.0, z: 0.0 }, 1.0e-12)
+}
+
 test "ifc_place cache avoids re-walking shared floor chain across 10000 rooms" {
     let depth: u64 = 50u64
     let rooms: u64 = 10000u64

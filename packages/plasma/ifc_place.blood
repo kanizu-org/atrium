@@ -594,8 +594,9 @@ priv fn ifc_place_read_operator_with_referrer(
                 if proj < 0.0 { ifc_place_scale_vec(y_rh, -1.0) } else { y_rh }
             }
             .None => {
-                // Default Axis2 is (0, 1, 0): flip only when right-handed Y opposes +Y.
-                if y_rh.y < 0.0 { ifc_place_scale_vec(y_rh, -1.0) } else { y_rh }
+                // Default Axis2 is (0, 1, 0): flip only when right-handed Y opposes +Y. After a quarter
+                // turn the two are square to each other, and a rounding error must not mirror the shape.
+                if y_rh.y < -IFC_PLACE_COLLINEAR_EPS { ifc_place_scale_vec(y_rh, -1.0) } else { y_rh }
             }
         }
 
