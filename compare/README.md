@@ -29,7 +29,6 @@ Kanizu is compared on results, speed and size only. Its code is older, does more
 | `platelet` safe saving | Replace a group of files, such as a Shapefile, so that a crash can't leave half of it | [`save/`](save/README.md) |
 
 [`blind/`](blind/README.md) is a test of its own: agents write the first six parts again without ever running their code.
-| `platelet` saved sets | Replace a group of files, such as a Shapefile, so that a power cut can't leave half of it | [`save/`](save/README.md), no agent tries yet |
 
 ## All parts side by side
 
