@@ -45,6 +45,7 @@ priv struct CliArgs {
     output_path: Option<str>
     decimals: u8
     sagitta_m: f64
+    grid_m: f64
     rough: bool
     site_id: Option<u64>
     ifc2x3_lon: Option<atrium.Ifc2x3LongitudeSign>
@@ -56,7 +57,7 @@ priv struct CliArgs {
 }
 
 priv fn cli_help_text() -> str {
-    "Usage: ifc-to-geojson [OPTIONS] <INPUT.ifc>\n\nConvert IFC floors and rooms into RFC 7946 GeoJSON (WGS84 longitude, latitude).\nWrites GeoJSON to stdout (or -o FILE) and writes CRS/datum info, counts, and any\nrooms left without an outline to stderr.\n\nOptions:\n  -h, --help                 Show this help text\n  -o, --output <FILE>        Write GeoJSON to FILE instead of stdout\n  --decimals <0..15>         Coordinate decimal places (default: 9; 6 is ~10 cm)\n  --sagitta <METRES>         Max circular-arc deviation in metres (default: 0.01)\n  --epsg <CODE>              WGS84 UTM EPSG code (32601..32660 or 32701..32760)\n  --tmerc <A,INV_F,LAT0,LON0,K0,FE,FN>\n                             Transverse Mercator parameters (metres & decimal degrees):\n                             semi_major_m,inv_flattening,origin_lat,origin_lon,scale,false_e,false_n\n  --lcc2 <A,INV_F,LATF,LONF,LAT1,LAT2,EF,NF>\n                             Lambert conformal conic with two standard parallels (metres & degrees):\n                             semi_major_m,inv_flattening,false_origin_lat,false_origin_lon,\n                             parallel_1,parallel_2,easting_at_origin,northing_at_origin\n  --lcc1 <A,INV_F,LAT0,LON0,K0,FE,FN>\n                             Lambert conformal conic with one standard parallel (metres & degrees):\n                             semi_major_m,inv_flattening,origin_lat,origin_lon,scale,false_e,false_n\n  --similarity <TX,TY,ROT_RAD,SCALE>\n                             Caller 2D similarity transform (project metres -> map metres);\n                             must be paired with --epsg, --tmerc, --lcc2 or --lcc1\n  --rough                    Use rough IFCSITE RefLatitude/RefLongitude + TrueNorth placement\n  --site-id <ID>             STEP record #id of IFCSITE when multiple sites carry lat/lon\n  --ifc2x3-lon <east|west>   Longitude positive direction for rough placement on IFC2X3 files\n  --encoding <auto|standard|utf-8|shift-jis>\n                             How names with letters beyond ASCII were written (default: auto)\n\nPositioning:\n  Without --rough or --similarity, uses the file's IFCMAPCONVERSION. WGS84 UTM codes\n  EPSG:32601-32660 and EPSG:32701-32760 are picked automatically via UtmZone.from_wgs84_epsg;\n  for another transverse Mercator grid pass --tmerc, and for a Lambert conformal conic one\n  --lcc2 or --lcc1. A file without a map conversion fails and lists what position records\n  it does contain unless you pass --rough or --similarity.\n\nGrids in feet:\n  These options take metres, also for a grid in feet, so convert its false easting and\n  northing. Check which foot the grid uses: 1,968,500 US survey feet (1200/3937 m) are\n  600,000 m, and as many international feet (0.3048 m) are 1.2 m less. The file's own\n  eastings and northings stay as they are, in the unit that the file states.\n\nNames:\n  Some programs write names in the wrong encoding, so that they come out garbled. With auto,\n  names are read as UTF-8 or Shift-JIS only where the whole file shows that it was written\n  that way, and stderr says so. standard turns this off. utf-8 and shift-jis read every name\n  in that encoding if it can be read in it.\n\nDatum note:\n  transfuse never shifts between datums, whereas RFC 7946 GeoJSON expects WGS84. For a grid\n  on another datum, output coordinates differ from WGS84 by the datum shift (well under a\n  metre for many modern datums, around 100 m for others such as the British National Grid).\n"
+    "Usage: ifc-to-geojson [OPTIONS] <INPUT.ifc>\n\nConvert IFC floors and rooms into RFC 7946 GeoJSON (WGS84 longitude, latitude).\nWrites GeoJSON to stdout (or -o FILE) and writes CRS/datum info, counts, and any\nrooms left without an outline to stderr.\n\nOptions:\n  -h, --help                 Show this help text\n  -o, --output <FILE>        Write GeoJSON to FILE instead of stdout\n  --decimals <0..15>         Coordinate decimal places (default: 9; 6 is ~10 cm, which\n                             can make narrow shapes cross themselves)\n  --sagitta <METRES>         Max circular-arc deviation in metres (default: 0.01)\n  --grid <METRES>            Step of the grid on which overlapping and touching parts of a\n                             room or floor are joined; corners move to it (default: 0.001)\n  --epsg <CODE>              WGS84 UTM EPSG code (32601..32660 or 32701..32760)\n  --tmerc <A,INV_F,LAT0,LON0,K0,FE,FN>\n                             Transverse Mercator parameters (metres & decimal degrees):\n                             semi_major_m,inv_flattening,origin_lat,origin_lon,scale,false_e,false_n\n  --lcc2 <A,INV_F,LATF,LONF,LAT1,LAT2,EF,NF>\n                             Lambert conformal conic with two standard parallels (metres & degrees):\n                             semi_major_m,inv_flattening,false_origin_lat,false_origin_lon,\n                             parallel_1,parallel_2,easting_at_origin,northing_at_origin\n  --lcc1 <A,INV_F,LAT0,LON0,K0,FE,FN>\n                             Lambert conformal conic with one standard parallel (metres & degrees):\n                             semi_major_m,inv_flattening,origin_lat,origin_lon,scale,false_e,false_n\n  --similarity <TX,TY,ROT_RAD,SCALE>\n                             Caller 2D similarity transform (project metres -> map metres);\n                             must be paired with --epsg, --tmerc, --lcc2 or --lcc1\n  --rough                    Use rough IFCSITE RefLatitude/RefLongitude + TrueNorth placement\n  --site-id <ID>             STEP record #id of IFCSITE when multiple sites carry lat/lon\n  --ifc2x3-lon <east|west>   Longitude positive direction for rough placement on IFC2X3 files\n  --encoding <auto|standard|utf-8|shift-jis>\n                             How names with letters beyond ASCII were written (default: auto)\n\nPositioning:\n  Without --rough or --similarity, uses the file's IFCMAPCONVERSION. WGS84 UTM codes\n  EPSG:32601-32660 and EPSG:32701-32760 are picked automatically via UtmZone.from_wgs84_epsg;\n  for another transverse Mercator grid pass --tmerc, and for a Lambert conformal conic one\n  --lcc2 or --lcc1. A file without a map conversion fails and lists what position records\n  it does contain unless you pass --rough or --similarity.\n\nGrids in feet:\n  These options take metres, also for a grid in feet, so convert its false easting and\n  northing. Check which foot the grid uses: 1,968,500 US survey feet (1200/3937 m) are\n  600,000 m, and as many international feet (0.3048 m) are 1.2 m less. The file's own\n  eastings and northings stay as they are, in the unit that the file states.\n\nFloors:\n  A floor's outline is the storey's own shape, or else its floor slabs joined, or else its\n  rooms joined; the property outline says which (footprint, slabs or rooms). Openings such\n  as stairwells and shafts stay covered in slabs. Rooms joined are not the whole floor: the\n  walls between them stay open as gaps. Slabs that can't be read are listed on stderr.\n\nNames:\n  Some programs write names in the wrong encoding, so that they come out garbled. With auto,\n  names are read as UTF-8 or Shift-JIS only where the whole file shows that it was written\n  that way, and stderr says so. standard turns this off. utf-8 and shift-jis read every name\n  in that encoding if it can be read in it.\n\nDatum note:\n  transfuse never shifts between datums, whereas RFC 7946 GeoJSON expects WGS84. For a grid\n  on another datum, output coordinates differ from WGS84 by the datum shift (well under a\n  metre for many modern datums, around 100 m for others such as the British National Grid).\n"
 }
 
 priv fn cli_parse_csv_f64s(raw: str, expected: u64, flag: str) -> Vec<f64> fails { CliError } {
@@ -121,6 +122,7 @@ priv fn cli_parse_args(argv: [str]) -> CliArgs fails { CliError } {
     let output_path: Option<str> = .None
     let decimals = 9u8
     let sagitta_m = 0.01
+    let grid_m = 0.001
     let rough = false
     let site_id: Option<u64> = .None
     let ifc2x3_lon: Option<atrium.Ifc2x3LongitudeSign> = .None
@@ -170,6 +172,20 @@ priv fn cli_parse_args(argv: [str]) -> CliArgs fails { CliError } {
                 fail CliError.Usage("--sagitta must be finite and > 0")
             }
             sagitta_m = s
+            i += 2u64
+        } else if arg == "--grid" {
+            if i + 1u64 >= n {
+                fail CliError.Usage("--grid requires a positive distance in metres")
+            }
+            let g = try {
+                std.num.parse_f64(argv[i + 1u64])?
+            } catch {
+                _ => fail CliError.Usage("--grid must be a finite positive number")
+            }
+            if !g.is_finite() || g <= 0.0 {
+                fail CliError.Usage("--grid must be finite and > 0")
+            }
+            grid_m = g
             i += 2u64
         } else if arg == "--rough" {
             rough = true
@@ -305,6 +321,7 @@ priv fn cli_parse_args(argv: [str]) -> CliArgs fails { CliError } {
         output_path,
         decimals,
         sagitta_m,
+        grid_m,
         rough,
         site_id,
         ifc2x3_lon,
@@ -541,7 +558,7 @@ priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { C
     let pos_source = cli_resolve_position(args, map_pos)?
 
     let result = try {
-        atrium.ifc_to_geojson(step, args.sagitta_m, pos_source, args.decimals)?
+        atrium.ifc_to_geojson(step, args.sagitta_m, args.grid_m, pos_source, args.decimals)?
     } catch {
         e => fail CliError.Export(e)
     }
@@ -576,8 +593,11 @@ priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { C
         std.sys.Stdio.eprintln("position: ${result.position_label}")
     }
     std.sys.Stdio.eprintln(
-        "floors: ${result.floor_count}, rooms: ${result.room_count}, outlined: ${result.outlined_room_count}, without_outline: ${result.missing_rooms.len()}"
+        "floors: ${result.floor_count} (outlined: ${result.outlined_floor_count}), rooms: ${result.room_count}, outlined: ${result.outlined_room_count}, without_outline: ${result.missing_rooms.len()}"
     )
+    for note in cli_floor_notes(result.floors_from_slabs, result.floors_from_rooms) {
+        std.sys.Stdio.eprintln(note)
+    }
     let all_rooms = step.ids_of_type("IFCSPACE").len()
     if all_rooms > result.room_count {
         std.sys.Stdio.eprintln(
@@ -588,6 +608,22 @@ priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { C
         let rname = m.name ?? "<unnamed>"
         std.sys.Stdio.eprintln("  no outline: #${m.id} ${m.global_id} (${rname}): ${m.reason}")
     }
+    for u in result.unused_shapes {
+        let uname = u.name ?? "<unnamed>"
+        std.sys.Stdio.eprintln("  not used for its floor: ${u.entity_name} #${u.id} ${u.global_id} (${uname}): ${u.reason}")
+    }
+}
+
+/// What the outlines of the floors leave out, for the user who only looks at the result.
+priv fn cli_floor_notes(from_slabs: u64, from_rooms: u64) -> Vec<str> {
+    let notes: Vec<str> = []
+    if from_slabs > 0u64 {
+        notes.push("note: ${from_slabs} floor(s) are made of slabs (outline: slabs); openings cut into them, such as stairwells and shafts, stay covered")
+    }
+    if from_rooms > 0u64 {
+        notes.push("note: ${from_rooms} floor(s) are made of rooms (outline: rooms); walls are left out as gaps")
+    }
+    notes
 }
 
 /// The text shown when the program stops: what is wrong, and what the user can do about it.

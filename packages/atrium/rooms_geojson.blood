@@ -11,9 +11,10 @@ namespace atrium
 // differ from WGS84 by the datum shift (well under a metre for many modern datums, around 100 m
 // for older national datums such as OSGB36 / British National Grid).
 //
-// **Overlapping polygons note:** If one IFC room has several shape items whose outlines overlap,
-// they are written as one GeoJSON `MultiPolygon` without unioning them here; overlapping members
-// are not OGC-valid until joined (deferred to A-22).
+// **Rounding note:** Outlines are joined on a grid in the project's plane and are valid there. They
+// stay valid in the file if `decimals` is finer than that grid, such as 9 decimals (0.1 mm) for a
+// grid of 1 mm. With coarser rounding, narrow parts can fold over; holes and separate parts that
+// shrink to a line are left out.
 
 /// Longitude sign convention for `IFCSITE.RefLongitude` in an IFC2X3 file.
 ///
@@ -118,6 +119,15 @@ pub struct GeoJsonExport {
     pub outlined_room_count: u64
     /// Every room left without an outline, in feature order, with its reason.
     pub missing_rooms: Vec<MissingRoomReport>
+    /// Number of floor features written with a non-null geometry.
+    pub outlined_floor_count: u64
+    /// How many of those were made from slabs. Their stairwells and shafts stay covered.
+    pub floors_from_slabs: u64
+    /// How many of those were made from rooms. The walls between the rooms stay open as gaps.
+    pub floors_from_rooms: u64
+    /// Every slab, part of a slab or shape of a storey that a floor's outline does without because
+    /// it couldn't be read, in feature order, with its reason.
+    pub unused_shapes: Vec<UnusedShape>
     /// Position mode label written in every feature's `"position"` property
     /// (`"map_conversion"`, `"caller"`, or `"rough"`).
     pub position_label: str
@@ -232,22 +242,25 @@ pub fn describe_available_positions(avail: AvailablePositions) -> str {
 /// - `file`: parsed STEP file (IFC2X3, IFC4, or IFC4X3).
 /// - `max_arc_sagitta_m`: maximum allowed arc approximation deviation in **metres** (no default;
 ///   e.g. `0.01` for 1 cm).
+/// - `join_grid_m`: step of the grid on which overlapping and touching parts are joined, in **metres**
+///   (no default; e.g. `0.001` for 1 mm). Corners move to it. Use a step above the rounding that
+///   `decimals` gives.
 /// - `position`: caller-selected positioning strategy (`MapConversion`, `Caller`, or `RoughSite`;
 ///   no default).
 /// - `decimals`: GeoJSON coordinate decimal places (`0..=15`; no default; `6` ≈ 10 cm, `9` ≈ 0.1 mm).
 ///
 /// **Datum caveat:** `transfuse` never applies a datum shift; output coordinates on non-WGS84
 /// grids differ from WGS84 by the datum shift.
-/// **Overlapping polygons caveat:** Multiple shape items on a single room are written as a
-/// `MultiPolygon` without unioning; overlapping parts are not OGC-valid until joined (A-22).
+/// **Floors:** see `Floor.shape` for where a floor's outline comes from and what it leaves out.
 pub fn ifc_to_geojson(
     file: plasma.StepFile,
     max_arc_sagitta_m: f64,
+    join_grid_m: f64,
     position: PositionSource,
     decimals: u8,
 ) -> GeoJsonExport fails { GeoJsonExportError } {
     let rooms = try {
-        read_building_rooms(file, max_arc_sagitta_m)?
+        read_building_rooms(file, max_arc_sagitta_m, join_grid_m)?
     } catch {
         e => fail GeoJsonExportError.Rooms(e)
     }
@@ -273,8 +286,6 @@ pub fn ifc_to_geojson(
 ///
 /// **Datum caveat:** `transfuse` never shifts datums; grids on non-WGS84 datums differ from WGS84
 /// by the datum shift.
-/// **Overlapping polygons caveat:** Multiple outlines on one room are emitted as a `MultiPolygon`
-/// without joining overlapping parts (deferred to A-22).
 pub fn write_rooms_geojson(
     file: plasma.StepFile,
     rooms: BuildingRooms,
@@ -295,9 +306,26 @@ pub fn write_rooms_geojson(
     let room_count = 0u64
     let outlined_room_count = 0u64
     let missing_rooms: Vec<MissingRoomReport> = []
+    let outlined_floor_count = 0u64
+    let floors_from_slabs = 0u64
+    let floors_from_rooms = 0u64
+    let unused_shapes: Vec<UnusedShape> = []
 
     for floor in rooms.floors {
-        let floor_feat = geojson_make_floor_feature(floor, resolved.position_label)
+        let floor_feat = geojson_make_floor_feature(floor, resolved, decimals)?
+        if floor_feat.geometry is .Some(_) {
+            outlined_floor_count += 1u64
+            if floor.shape is RoomShape.Outline(o) {
+                if o.source == OutlineSource.Slabs {
+                    floors_from_slabs += 1u64
+                } else if o.source == OutlineSource.Rooms {
+                    floors_from_rooms += 1u64
+                }
+            }
+        }
+        for shape in floor.unused_shapes {
+            unused_shapes.push(shape.clone())
+        }
         try {
             writer.push(floor_feat)?
         } catch {
@@ -310,6 +338,7 @@ pub fn write_rooms_geojson(
                 mut writer,
                 room,
                 resolved,
+                decimals,
                 mut room_count,
                 mut outlined_room_count,
                 mut missing_rooms,
@@ -322,6 +351,7 @@ pub fn write_rooms_geojson(
             mut writer,
             room,
             resolved,
+            decimals,
             mut room_count,
             mut outlined_room_count,
             mut missing_rooms,
@@ -340,6 +370,10 @@ pub fn write_rooms_geojson(
         room_count,
         outlined_room_count,
         missing_rooms,
+        outlined_floor_count,
+        floors_from_slabs,
+        floors_from_rooms,
+        unused_shapes,
         position_label: resolved.position_label,
         map_crs_name: resolved.map_crs_name,
         map_crs_datum: resolved.map_crs_datum,
@@ -709,26 +743,99 @@ priv fn geojson_opt_num_value(v: Option<f64>) -> plasma.GeoJsonValue {
     }
 }
 
-priv fn geojson_make_floor_feature(floor: Floor, position_label: str) -> plasma.GeoJsonFeature {
+// The outline as a Polygon or MultiPolygon in longitude and latitude, or `.None` if it is empty.
+priv fn geojson_outline_geometry(
+    proj: ResolvedProjector,
+    outline: RoomOutline,
+    decimals: u8,
+) -> Option<plasma.WkbGeometry> fails { GeoJsonExportError } {
+    let polys = Vec.with_capacity<Vec<Vec<plasma.Coord>>>(outline.polygons.len())
+    for poly in outline.polygons {
+        let rings = geojson_project_polygon(proj, poly)?
+        let kept = Vec.with_capacity<Vec<plasma.Coord>>(rings.len())
+        for i in 0u64..rings.len() {
+            // An outer ring that shrinks to a line goes too, unless the shape would be gone with it.
+            // Then the writer says so.
+            let needed = i == 0u64 && outline.polygons.len() == 1u64
+            if needed || geojson_ring_survives(rings[i], decimals) {
+                kept.push(rings[i].clone())
+            } else if i == 0u64 {
+                break
+            }
+        }
+        if !kept.is_empty() {
+            polys.push(kept)
+        }
+    }
+    if polys.is_empty() && !outline.polygons.is_empty() {
+        polys.push(geojson_project_polygon(proj, outline.polygons[0u64])?)
+    }
+    let shape = match polys.len() {
+        0u64 => return .None,
+        1u64 => plasma.WkbShape.Polygon(polys[0u64].clone()),
+        _ => plasma.WkbShape.MultiPolygon(polys),
+    }
+    .Some(plasma.WkbGeometry { dims: plasma.Dimensions.Xy, srid: .None, shape })
+}
+
+// Whether a ring still has three different corners at this rounding.
+priv fn geojson_ring_survives(ring: [plasma.Coord], decimals: u8) -> bool {
+    let scale: f64 = 1.0
+    for _ in 0u8..decimals {
+        scale = scale * 10.0
+    }
+    let seen: Vec<(f64, f64)> = []
+    for c in ring {
+        let p = ((c.x * scale).round(), (c.y * scale).round())
+        if !seen.contains(p) {
+            seen.push(p)
+            if seen.len() == 3u64 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn geojson_make_floor_feature(
+    floor: Floor,
+    proj: ResolvedProjector,
+    decimals: u8,
+) -> plasma.GeoJsonFeature fails { GeoJsonExportError } {
+    let geometry: Option<plasma.WkbGeometry> = .None
+    let outline_label = ""
+    match floor.shape {
+        RoomShape.Outline(o) => {
+            geometry = geojson_outline_geometry(proj, o, decimals)?
+            outline_label = geojson_outline_label(o.source)
+        }
+        RoomShape.Missing { reason } => {
+            outline_label = reason.clone()
+        }
+    }
     let props: Vec<plasma.GeoJsonProperty> = [
         plasma.GeoJsonProperty { name: "kind", value: plasma.GeoJsonValue.Text("floor") },
         plasma.GeoJsonProperty { name: "name", value: geojson_opt_str_value(floor.name) },
         plasma.GeoJsonProperty { name: "long_name", value: geojson_opt_str_value(floor.long_name) },
         plasma.GeoJsonProperty { name: "elevation_m", value: geojson_opt_num_value(floor.elevation_m) },
-        plasma.GeoJsonProperty { name: "position", value: plasma.GeoJsonValue.Text(position_label.clone()) },
+        plasma.GeoJsonProperty { name: "outline", value: plasma.GeoJsonValue.Text(outline_label) },
+        plasma.GeoJsonProperty { name: "position", value: plasma.GeoJsonValue.Text(proj.position_label.clone()) },
     ]
     plasma.GeoJsonFeature {
         id: .Some(plasma.GeoJsonId.Text(floor.global_id.clone())),
-        geometry: .None,
+        geometry,
         properties: props,
     }
 }
 
-priv fn geojson_outline_kind_label(kind: plasma.IfcOutlineKind) -> str {
-    match kind {
-        plasma.IfcOutlineKind.Footprint => "footprint",
-        plasma.IfcOutlineKind.Body => "body",
-        plasma.IfcOutlineKind.Uncut => "uncut",
+priv fn geojson_outline_label(source: OutlineSource) -> str {
+    match source {
+        OutlineSource.Footprint => "footprint",
+        OutlineSource.Body => "body",
+        OutlineSource.Uncut => "uncut",
+        OutlineSource.Mesh => "mesh",
+        OutlineSource.Slabs => "slabs",
+        OutlineSource.Rooms => "rooms",
     }
 }
 
@@ -736,6 +843,7 @@ priv fn geojson_push_room(
     mut writer: plasma.GeoJsonCollectionWriter,
     room: Room,
     proj: ResolvedProjector,
+    decimals: u8,
     mut room_count: u64,
     mut outlined_room_count: u64,
     mut missing_rooms: Vec<MissingRoomReport>,
@@ -747,25 +855,9 @@ priv fn geojson_push_room(
     match room.shape {
         RoomShape.Outline(o) => {
             elev_val = plasma.GeoJsonValue.Number(o.lowest_height_m)
-            outline_label = geojson_outline_kind_label(o.kind)
-            if o.polygons.len() == 1u64 {
-                let rings = geojson_project_polygon(proj, o.polygons[0u64])?
-                geom = .Some(plasma.WkbGeometry {
-                    dims: plasma.Dimensions.Xy,
-                    srid: .None,
-                    shape: plasma.WkbShape.Polygon(rings),
-                })
-                outlined_room_count += 1u64
-            } else if o.polygons.len() > 1u64 {
-                let polys = Vec.with_capacity<Vec<Vec<plasma.Coord>>>(o.polygons.len())
-                for poly in o.polygons {
-                    polys.push(geojson_project_polygon(proj, poly)?)
-                }
-                geom = .Some(plasma.WkbGeometry {
-                    dims: plasma.Dimensions.Xy,
-                    srid: .None,
-                    shape: plasma.WkbShape.MultiPolygon(polys),
-                })
+            outline_label = geojson_outline_label(o.source)
+            geom = geojson_outline_geometry(proj, o, decimals)?
+            if geom is .Some(_) {
                 outlined_room_count += 1u64
             } else {
                 outline_label = "empty_outline"
