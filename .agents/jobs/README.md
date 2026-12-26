@@ -49,23 +49,23 @@ If you can't push or open a PR, commit on your local branch and tell Daniel. The
 
 ## In Codex cloud
 
-Codex works without the internet, so it can't look for a claim or push one. Jobs with `status: codex` are therefore kept for it: the status is the claim, and steps 2 and 3 above don't apply. Daniel starts one Codex task for each job, from `main`. Several can run at once if their files don't overlap, and each job says which it shares.
+Jobs with `status: codex` are kept for Codex. Depending on its settings, it can't reach GitHub while it works, so it might not see a claim or be able to push one. The status keeps everyone else away, and Daniel starts one Codex task for each job. Several can run at once if their files don't overlap. Each job says which it shares.
 
 If you are Codex, and Daniel named a job:
 
-1. **Read** the job file. Go on only if it says `status: codex` and every job in `waits_on` says `done` in your checkout. If not, change nothing and say so.
-2. **Your tools** are already installed by [`.agents/codex/setup.sh`](../codex/setup.sh). If `blood` isn't found, run `export PATH="$HOME/.blood/bin:$PATH"`.
+1. **Start from the newest `main`.** Fetch it if you can.
+2. **Read** the job file. Go on only if it says `status: codex` and every job in `waits_on` says `done`. If not, change nothing and say so.
+3. **Claim it if GitHub answers:** check that the job's branch is free and push the claim, as in steps 2 and 3 above. If you can't reach GitHub, work on the branch that you were given.
+4. **Your tools** were installed by [`.agents/codex/setup.sh`](../codex/setup.sh). If `blood` isn't found, run `. ~/.atrium-env`. If that file is missing, run the script. If it can't get what it needs, tell Daniel.
    - `~/atrium-checks/bin/python` has Shapely, pyproj, IfcOpenShell and pyogrio (GDAL), to check results with. Nothing in the repository may need them.
-   - `~/atrium-models` has five real buildings, with licences that allow this: `DigitalHub.ifc` and `LargeBuilding.ifc` (Revit), `Institute.ifc` and `SmileyWest.ifc` (ArchiCAD), and `Duplex.ifc` (Revit, IFC2X3). Their sources are in [`REAL-FILES.md`](../../tools/ifc-to-geojson/REAL-FILES.md). Neither they nor files made from them go into the repository.
-   - If something is missing, don't work around it. Say what, and go on with what can be done without it.
-3. **Do the whole job**, inside its scope, on the branch that you were given.
-4. **Run the job's checks**, and fix what fails. Run them one after the other, because a few tests measure time and can fail on a busy machine. If one of those fails, run it again alone.
-5. **Finish** with `status: done` in the job file and `agent: Codex` with the UTC time, and commit everything.
-6. **Describe the pull request**, titled `A-32: <title>`: what changed, every check that you ran with its result, and what you couldn't check. Put the same into your last message. Daniel opens the pull request from there.
+   - `~/atrium-models` has five real buildings, with licences that allow this: `DigitalHub.ifc` and `LargeBuilding.ifc` (Revit), `Institute.ifc` and `SmileyWest.ifc` (ArchiCAD), and `Duplex.ifc` (Revit, IFC2X3). Their sources are in [`REAL-FILES.md`](../../tools/ifc-to-geojson/REAL-FILES.md).
+   - Neither they nor files made from them go into the repository. Any other files in the home folder are Daniel's own and no part of a job: don't use them, and don't name them in a commit or pull request.
+5. **Do the whole job**, inside its scope, and run its checks. Fix what fails. Run the checks one after the other, because a few tests measure time and can fail on a busy machine. If one of those fails, run it again alone.
+6. **Finish** with `status: done` in the job file and `agent: Codex` with the UTC time. Commit everything, and open one pull request as in step 6 above. If you can't open it, end with its title and text, and Daniel opens it from your result.
 
-Another agent reviews it. If Daniel passes findings on to you, fix them in the same task.
+Another agent reviews it. If Daniel passes findings on to you, fix them in the same task and on the same branch.
 
-Anyone who frees such a job for other agents changes its status to `open`.
+To free such a job for other agents, change its status to `open`.
 
 ## Rules for these jobs
 
