@@ -1,0 +1,525 @@
+namespace marrow
+
+// Most shapes here have sides along the axes, so every area can be worked out by hand.
+
+const BUFFER_TEST_GRID: f64 = 0.001
+const BUFFER_TEST_SAGITTA: f64 = 0.01
+
+// Six chords replace a quarter circle of radius 1 if the sagitta is 0.01.
+const BUFFER_TEST_QUARTER: f64 = 0.7764571353075622
+
+priv fn buffer_test_points(xy: [f64]) -> Vec<Point2> {
+    let points: Vec<Point2> = []
+    for i in 0u64..(xy.len() / 2u64) {
+        points.push(Point2 { x: xy[2u64 * i], y: xy[2u64 * i + 1u64] })
+    }
+    points
+}
+
+priv fn buffer_test_round() -> CornerStyle {
+    .Round { max_arc_sagitta: BUFFER_TEST_SAGITTA }
+}
+
+priv fn buffer_test_round_ends() -> EndStyle {
+    .Round { max_arc_sagitta: BUFFER_TEST_SAGITTA }
+}
+
+/// One area, whose first ring is its outline.
+priv fn buffer_test_area(
+    points: [Point2],
+    ring_ends: [u64],
+    distance: f64,
+    corners: CornerStyle,
+) -> JoinedAreas fails { BufferError } {
+    let areas = buffer_areas(points, ring_ends, [ring_ends.len()], distance, corners, BUFFER_TEST_GRID)?
+    union_test_assert_ogc_valid(areas, BUFFER_TEST_GRID)
+    areas
+}
+
+priv fn buffer_test_has(areas: JoinedAreas, parts: u64, rings: u64, corners: u64, area: f64) -> bool {
+    areas.area_ends.len() == parts
+        && areas.ring_ends.len() == rings
+        && areas.points.len() == corners
+        && union_test_close(union_test_total_area(areas), area, 1.0e-6)
+}
+
+/// Rounded corners lie up to half a cell off along both axes, so their area is only near the exact one.
+priv fn buffer_test_near(areas: JoinedAreas, parts: u64, rings: u64, area: f64) -> bool {
+    areas.area_ends.len() == parts
+        && areas.ring_ends.len() == rings
+        && union_test_close(union_test_total_area(areas), area, 0.005)
+}
+
+test "buffer square in every corner style" {
+    // Far from zero, as projected metres are.
+    let x = 462000.0
+    let y = 5470000.0
+    let square = buffer_test_points([x, y, x + 10.0, y, x + 10.0, y + 10.0, x, y + 10.0])
+    let mitred = buffer_test_area(square, [4], 1.0, .Mitre { limit: 5.0 })?
+    let around = [x - 1.0, y - 1.0, x + 11.0, y - 1.0, x + 11.0, y + 11.0, x - 1.0, y + 11.0]
+    assert mitred.points == buffer_test_points(around)
+    // A mitre of a right angle reaches 1.414 times the distance. With a lower limit it is cut there.
+    let cut = buffer_test_area(square, [4], 1.0, .Mitre { limit: 1.2 })?
+    assert cut.points.len() == 8u64
+    assert union_test_close(union_test_total_area(cut), 144.0 - 4.0 * (2.0f64.sqrt() - 1.2) * (2.0f64.sqrt() - 1.2), 0.01)
+    assert buffer_test_has(buffer_test_area(square, [4], 1.0, .Bevel)?, 1u64, 1u64, 8u64, 142.0)
+    let rounded = buffer_test_area(square, [4], 1.0, buffer_test_round())?
+    assert rounded.points.len() == 28u64
+    assert buffer_test_near(rounded, 1u64, 1u64, 140.0 + 4.0 * BUFFER_TEST_QUARTER)
+    for style in [buffer_test_round(), .Mitre { limit: 5.0 }, .Bevel] {
+        assert buffer_test_has(buffer_test_area(square, [4], -1.0, style)?, 1u64, 1u64, 4u64, 64.0)
+    }
+    square.reverse()
+    assert buffer_test_area(square, [4], 1.0, .Mitre { limit: 5.0 })? == mitred
+    // So far out that a finer grid doesn't fit.
+    let far = buffer_test_points([9.0e8, 0.0, 9.0e8, 10.0, 9.0e8 - 10.0, 10.0, 9.0e8 - 10.0, 0.0])
+    assert buffer_test_has(buffer_test_area(far, [4], 1.0, .Bevel)?, 1u64, 1u64, 8u64, 142.0)
+}
+
+test "buffer L in every corner style, grown and shrunk" {
+    let l = buffer_test_points([0.0, 0.0, 10.0, 0.0, 10.0, 4.0, 4.0, 4.0, 4.0, 10.0, 0.0, 10.0])
+    // Five corners point outward and one inward. The strips overlap by 1 at the inner one.
+    assert buffer_test_has(buffer_test_area(l, [6], 1.0, .Mitre { limit: 2.0 })?, 1u64, 1u64, 6u64, 108.0)
+    assert buffer_test_has(buffer_test_area(l, [6], 1.0, .Bevel)?, 1u64, 1u64, 11u64, 105.5)
+    assert buffer_test_near(buffer_test_area(l, [6], 1.0, buffer_test_round())?, 1u64, 1u64, 103.0 + 5.0 * BUFFER_TEST_QUARTER)
+    // Only the inner corner has a style when the shape shrinks.
+    assert buffer_test_has(buffer_test_area(l, [6], -1.0, .Mitre { limit: 2.0 })?, 1u64, 1u64, 6u64, 28.0)
+    assert buffer_test_has(buffer_test_area(l, [6], -1.0, .Bevel)?, 1u64, 1u64, 7u64, 28.5)
+    assert buffer_test_near(buffer_test_area(l, [6], -1.0, buffer_test_round())?, 1u64, 1u64, 29.0 - BUFFER_TEST_QUARTER)
+}
+
+test "buffer square with a hole in every corner style, grown and shrunk" {
+    let frame = buffer_test_points([
+        0.0, 0.0, 20.0, 0.0, 20.0, 20.0, 0.0, 20.0,
+        8.0, 8.0, 12.0, 8.0, 12.0, 12.0, 8.0, 12.0,
+    ])
+    let four = 4.0 * BUFFER_TEST_QUARTER
+    assert buffer_test_has(buffer_test_area(frame, [4, 8], 1.0, .Mitre { limit: 2.0 })?, 1u64, 2u64, 8u64, 484.0 - 4.0)
+    assert buffer_test_has(buffer_test_area(frame, [4, 8], 1.0, .Bevel)?, 1u64, 2u64, 12u64, 482.0 - 4.0)
+    assert buffer_test_near(buffer_test_area(frame, [4, 8], 1.0, buffer_test_round())?, 1u64, 2u64, 480.0 + four - 4.0)
+    assert buffer_test_has(buffer_test_area(frame, [4, 8], -1.0, .Mitre { limit: 2.0 })?, 1u64, 2u64, 8u64, 324.0 - 36.0)
+    assert buffer_test_has(buffer_test_area(frame, [4, 8], -1.0, .Bevel)?, 1u64, 2u64, 12u64, 324.0 - 34.0)
+    assert buffer_test_near(buffer_test_area(frame, [4, 8], -1.0, buffer_test_round())?, 1u64, 2u64, 324.0 - 32.0 - four)
+}
+
+test "buffer line with one bend in every style of corner and end" {
+    let line = buffer_test_points([0.0, 0.0, 10.0, 0.0, 10.0, 10.0])
+    let corners: [(CornerStyle, f64); 3] = [
+        (.Mitre { limit: 2.0 }, 1.0),
+        (.Bevel, 0.5),
+        (buffer_test_round(), BUFFER_TEST_QUARTER),
+    ]
+    let ends: [(EndStyle, f64); 3] = [
+        (.Flat, 0.0),
+        (.Square, 4.0),
+        (buffer_test_round_ends(), 4.0 * BUFFER_TEST_QUARTER),
+    ]
+    for corner in corners {
+        for end in ends {
+            // Two strips of 20 that overlap by 1.
+            let band = buffer_lines(line, [3], 1.0, corner.0, end.0, BUFFER_TEST_GRID)?
+            union_test_assert_ogc_valid(band, BUFFER_TEST_GRID)
+            assert buffer_test_near(band, 1u64, 1u64, 39.0 + corner.1 + end.1)
+            for distance in [0.0f64, -1.0] {
+                assert buffer_lines(line, [3], distance, corner.0, end.0, BUFFER_TEST_GRID)?.points.len() == 0u64
+            }
+        }
+    }
+}
+
+test "buffer shapes that vanish or fall apart" {
+    let styles: [CornerStyle; 3] = [buffer_test_round(), .Mitre { limit: 5.0 }, .Bevel]
+    let frame = buffer_test_points([
+        0.0, 0.0, 20.0, 0.0, 20.0, 20.0, 0.0, 20.0,
+        8.0, 8.0, 12.0, 8.0, 12.0, 12.0, 8.0, 12.0,
+    ])
+    // Two rooms of 10 by 10 with a passage, 2 wide, between them.
+    let rooms = buffer_test_points([
+        0.0, 0.0, 10.0, 0.0, 10.0, 4.0, 20.0, 4.0, 20.0, 0.0, 30.0, 0.0,
+        30.0, 10.0, 20.0, 10.0, 20.0, 6.0, 10.0, 6.0, 10.0, 10.0, 0.0, 10.0,
+    ])
+    let around = buffer_test_points([-5.0, -5.0, 35.0, -5.0, 35.0, 15.0, -5.0, 15.0])
+    for p in rooms {
+        around.push(p)
+    }
+    for style in styles {
+        // A hole closes, both when it is just gone and well after.
+        assert buffer_test_area(frame, [4, 8], 2.0, style)?.ring_ends.len() == 1u64
+        assert buffer_test_area(frame, [4, 8], 7.0, style)?.ring_ends.len() == 1u64
+        // A hole falls apart into two.
+        assert buffer_test_area(around, [4, 16], 1.5, style)?.ring_ends.len() == 3u64
+        // A shape falls apart into two.
+        assert buffer_test_area(rooms, [12], -1.5, style)?.area_ends == [1, 2]
+        // A shape vanishes, both when it is just gone and well after.
+        assert buffer_test_area(rooms, [12], -5.0, style)?.points.len() == 0u64
+        assert buffer_test_area(rooms, [12], -80.0, style)?.points.len() == 0u64
+    }
+    assert buffer_test_has(buffer_test_area(rooms, [12], -1.5, .Mitre { limit: 5.0 })?, 2u64, 2u64, 8u64, 98.0)
+    // The cuts at the four corners of the passage leave a point of 2 by 1 on each room.
+    assert buffer_test_has(buffer_test_area(rooms, [12], -1.5, .Bevel)?, 2u64, 2u64, 14u64, 100.0)
+}
+
+test "buffer joins neighbours first, and distance zero does only that" {
+    // Two rooms with a side in common, on which only one of them has a corner, and one that overlaps.
+    let points = buffer_test_points([
+        0.0, 0.0, 10.0, 0.0, 10.0, 5.0, 10.0, 10.0, 0.0, 10.0,
+        20.0, 0.0, 10.0, 0.0, 10.0, 10.0, 20.0, 10.0,
+        15.0, 0.0, 30.0, 0.0, 30.0, 10.0, 15.0, 10.0,
+    ])
+    for style in [buffer_test_round(), .Mitre { limit: 5.0 }, .Bevel] {
+        let shrunk = buffer_areas(points, [5, 9, 13], [1, 2, 3], -1.0, style, BUFFER_TEST_GRID)?
+        assert buffer_test_has(shrunk, 1u64, 1u64, 4u64, 28.0 * 8.0)
+        let same = buffer_areas(points, [5, 9, 13], [1, 2, 3], 0.0, style, BUFFER_TEST_GRID)?
+        assert same == union_areas(points, [5, 9, 13], [1, 2, 3], BUFFER_TEST_GRID)?
+    }
+    // Corners shallower than the sagitta stay when nothing grows.
+    let uneven = buffer_test_points([0.0, 0.0, 5.0, -0.005, 10.0, 0.0, 10.0, 10.0, 5.0, 9.995, 0.0, 10.0])
+    let kept = buffer_test_area(uneven, [6], 0.0, buffer_test_round())?
+    assert kept == union_areas(uneven, [6], [1], BUFFER_TEST_GRID)? && kept.points.len() == 6u64
+    let grown = buffer_areas(points, [5, 9, 13], [1, 2, 3], 1.0, .Mitre { limit: 5.0 }, BUFFER_TEST_GRID)?
+    assert buffer_test_has(grown, 1u64, 1u64, 4u64, 32.0 * 12.0)
+}
+
+test "buffer grown and shrunk by the same distance gives a rectangle back" {
+    let x = 462000.0
+    let y = -5470000.0
+    let straight = buffer_test_points([x, y, x + 12.3, y, x + 12.3, y + 4.5, x, y + 4.5])
+    // Along (0.8, 0.6), so that every corner of the rectangle itself is on the grid.
+    let turned = buffer_test_points([x, y, x + 16.0, y + 12.0, x + 13.0, y + 16.0, x - 3.0, y + 4.0])
+    let shapes = [straight, turned]
+    for distance in [0.25f64, 1.5, 40.0] {
+        for shape in shapes {
+            let whole = union_areas(shape, [4], [1], BUFFER_TEST_GRID)?
+            let grown = buffer_test_area(shape, [4], distance, .Mitre { limit: 2.0 })?
+            assert grown.points.len() == 4u64
+            assert buffer_test_area(grown.points, [4], -distance, .Mitre { limit: 2.0 })? == whole
+        }
+    }
+}
+
+test "buffer circles keep to the sagitta however coarse it is" {
+    // A quarter turn needs a sagitta of 0.293 times the distance. Below that, more corners are needed.
+    for (sagitta, corners) in [(1.0f64, 24u64), (10.0, 8), (25.0, 8), (29.0, 8), (30.0, 4), (500.0, 4)] {
+        let circle = buffer_lines([Point2 { x: 0.0, y: 0.0 }], [1], 100.0, .Bevel, .Round { max_arc_sagitta: sagitta }, 0.001)?
+        assert circle.points.len() == corners
+        for i in 0u64..corners {
+            let a = circle.points[i]
+            let b = circle.points[(i + 1u64) % corners]
+            assert 100.0 - ((a.x + b.x) / 2.0).hypot((a.y + b.y) / 2.0) <= sagitta + 0.002
+        }
+    }
+}
+
+test "buffer mitre at a corner that nearly turns back reaches its tip" {
+    for half in 1u64..=40u64 {
+        let y = half.to_f64()
+        let needle = [Point2 { x: 0.0, y: 0.0 }, Point2 { x: 1.0e9, y: -y }, Point2 { x: 1.0e9, y }]
+        // Both sides part by so little that the tip lies 1e9 / y away, to far less than a cell.
+        let tip = -1.0e9 / y
+        for (limit, west) in [(2.0e9f64, tip), (1.0e6, -1.0e6)] {
+            let grown = buffer_areas(needle, [3], [1], 1.0, .Mitre { limit }, 1.0)?
+            let least = 0.0f64
+            for p in grown.points {
+                least = least.min(p.x)
+            }
+            assert union_test_close(least, west, 1.0)
+        }
+    }
+}
+
+test "buffer mitre at a sharp corner stops at the limit" {
+    let needle = buffer_test_points([0.0, 0.0, 10.0, -1.0, 10.0, 1.0])
+    // The tip would be at -1 / sin(atan(0.1)) = -10.04988.
+    let whole = buffer_test_area(needle, [3], 1.0, .Mitre { limit: 11.0 })?
+    assert union_test_close(whole.points[0u64].x, -10.05, 1.0e-9) && whole.points[0u64].y == 0.0
+    // Cut at 5, where the outline is 0.1 * (10.04988 - 5) away from the axis.
+    let cut = buffer_test_area(needle, [3], 1.0, .Mitre { limit: 5.0 })?
+    assert cut.points.len() == whole.points.len() + 1u64
+    assert union_test_close(cut.points[0u64].x, -5.0, 1.0e-9) && union_test_close(cut.points[0u64].y, -0.505, 1.0e-9)
+}
+
+test "buffer lines that repeat points, turn back, close or stand still" {
+    let ends: [EndStyle; 3] = [.Flat, .Square, buffer_test_round_ends()]
+    // Out to 10 and back to 4, with repeated points and a side much shorter than a cell.
+    let there_and_back = buffer_test_points([0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 10.0, 0.0001, 10.0, 0.0, 4.0, 0.0, 4.0, 0.0])
+    let circle = 4.0 * BUFFER_TEST_QUARTER
+    let bent = buffer_lines(there_and_back, [7], 1.0, buffer_test_round(), .Flat, BUFFER_TEST_GRID)?
+    assert buffer_test_near(bent, 1u64, 1u64, 20.0 + circle / 2.0)
+    for corners in [CornerStyle.Bevel, .Mitre { limit: 5.0 }] {
+        let cut = buffer_lines(there_and_back, [7], 1.0, corners, .Flat, BUFFER_TEST_GRID)?
+        assert buffer_test_has(cut, 1u64, 1u64, 4u64, 20.0)
+    }
+    // A line that closes has no ends, so their style makes no difference.
+    let closed = buffer_test_points([0.0, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0, 10.0, 0.0, 0.0])
+    for style in ends {
+        let band = buffer_lines(closed, [5], 1.0, .Mitre { limit: 5.0 }, style, BUFFER_TEST_GRID)?
+        assert buffer_test_has(band, 1u64, 2u64, 8u64, 144.0 - 64.0)
+    }
+    // One point, given once or more often.
+    let still = buffer_test_points([5.0, 5.0, 5.0, 5.0, 5.0, 5.0])
+    for count in [1u64, 3u64] {
+        let points = still[0u64..count]
+        assert buffer_lines(points, [count], 1.0, .Bevel, .Flat, BUFFER_TEST_GRID)?.points.len() == 0u64
+        let square = buffer_lines(points, [count], 1.0, .Bevel, .Square, BUFFER_TEST_GRID)?
+        assert square.points == buffer_test_points([4.0, 4.0, 6.0, 4.0, 6.0, 6.0, 4.0, 6.0])
+        let round = buffer_lines(points, [count], 1.0, .Bevel, buffer_test_round_ends(), BUFFER_TEST_GRID)?
+        assert buffer_test_near(round, 1u64, 1u64, circle)
+    }
+    // Two lines that cross are one area.
+    let cross = buffer_test_points([-5.0, 0.0, 5.0, 0.0, 0.0, -5.0, 0.0, 5.0])
+    assert buffer_test_has(buffer_lines(cross, [2, 4], 1.0, .Bevel, .Flat, BUFFER_TEST_GRID)?, 1u64, 1u64, 12u64, 36.0)
+}
+
+test "buffer lines whose first sides are tiny" {
+    // The end points along a side of 0.01, across the rest of the line. It is rounded all the same.
+    let hook = buffer_test_points([0.0, 0.0, 0.01, 0.0, 0.01, 10.0])
+    let round = buffer_lines(hook, [3], 1.0, .Round { max_arc_sagitta: 0.02 }, buffer_test_round_ends(), BUFFER_TEST_GRID)?
+    assert union_test_close(union_test_total_area(round), 20.0 + 4.0 * BUFFER_TEST_QUARTER, 0.05)
+    // A bump of 0.01, less than the sagitta, tilts the strip of its second side by atan(0.1). So on the right of
+    // the line it reaches back to x = -0.29 at y = -4.87, behind the flat end.
+    let bumpy = buffer_test_points([0.0, 0.0, 0.1, 0.0, 0.2, 0.01, 0.3, 0.0, 10.0, 0.0])
+    let flat = buffer_lines(bumpy, [5], 5.0, .Round { max_arc_sagitta: 0.02 }, .Flat, BUFFER_TEST_GRID)?
+    assert buffer_test_inside(Point2 { x: -0.2, y: -4.87 }, flat)
+    assert !buffer_test_inside(Point2 { x: -0.4, y: -4.87 }, flat)
+}
+
+test "buffer much wider than the sides fills the gaps of a comb" {
+    // A bar of 39 by 1 with twenty teeth of 1 by 1 and gaps of 1 between them.
+    let comb = buffer_test_points([39.0, 0.0])
+    for tooth in 0u64..20u64 {
+        let right = 39.0 - 2.0 * tooth.to_f64()
+        for p in buffer_test_points([right, 2.0, right - 1.0, 2.0, right - 1.0, 1.0, right - 2.0, 1.0]) {
+            comb.push(p)
+        }
+    }
+    // The last gap isn't there: the bar ends with the last tooth.
+    comb.truncate(comb.len() - 2u64)
+    comb.push(Point2 { x: 0.0, y: 0.0 })
+    let grown = buffer_test_area(comb, [comb.len()], 20.0, .Mitre { limit: 5.0 })?
+    assert grown.points == buffer_test_points([-20.0, -20.0, 59.0, -20.0, 59.0, 22.0, -20.0, 22.0])
+    // The same comb as a hole in a plate that shrinks.
+    let plate = buffer_test_points([-100.0, -100.0, 100.0, -100.0, 100.0, 100.0, -100.0, 100.0])
+    for p in comb {
+        plate.push(p)
+    }
+    let shrunk = buffer_test_area(plate, [4, plate.len()], -20.0, .Mitre { limit: 5.0 })?
+    assert buffer_test_has(shrunk, 1u64, 2u64, 8u64, 160.0 * 160.0 - 79.0 * 42.0)
+}
+
+/// How far `p` lies from the sides of rings, or of lines if `closed` is false.
+priv fn buffer_test_distance(p: Point2, points: [Point2], ends: [u64], closed: bool) -> f64 {
+    let least = std.f64.INFINITY
+    let start = 0u64
+    for end in ends {
+        let a = points[if closed { end - 1u64 } else { start }]
+        for b in points[start..end] {
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let squared = dx * dx + dy * dy
+            let along = (p.x - a.x) * dx + (p.y - a.y) * dy
+            let share = if squared > 0.0 { (along / squared).clamp(0.0, 1.0) } else { 0.0 }
+            least = least.min((p.x - a.x - share * dx).hypot(p.y - a.y - share * dy))
+            a = b
+        }
+        start = end
+    }
+    least
+}
+
+priv fn buffer_test_inside(p: Point2, areas: JoinedAreas) -> bool {
+    let inside = false
+    let start = 0u64
+    for end in areas.ring_ends {
+        let a = areas.points[end - 1u64]
+        for b in areas.points[start..end] {
+            if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
+                inside = !inside
+            }
+            a = b
+        }
+        start = end
+    }
+    inside
+}
+
+/// A ring around (0, 0) whose corners lie between `near` and `far` from it, on a grid of 0.01.
+priv fn buffer_test_ring(mut rng: std.rand.Rng, count: u64, near: f64, far: f64) -> Vec<Point2> {
+    let ring: Vec<Point2> = []
+    for i in 0u64..count {
+        let (sin, cos) = (std.f64.TAU * i.to_f64() / count.to_f64()).sin_cos()
+        let radius = rng.range_f64(near, far)
+        ring.push(Point2 { x: (radius * cos * 100.0).round() / 100.0, y: (radius * sin * 100.0).round() / 100.0 })
+    }
+    ring
+}
+
+test "buffer with round corners holds what lies within the distance and nothing else" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let sagitta = 0.02
+    // The first has a few long sides, the second many short ones, and the third is smooth.
+    let shapes: [(Vec<Point2>, f64); 3] = [
+        (buffer_test_ring(mut rng, 4u64 + rng.below(12u64), 3.0, 12.0), rng.range_f64(0.1, 4.0)),
+        (buffer_test_ring(mut rng, 150u64, 9.0, 12.0), rng.range_f64(2.0, 8.0)),
+        (buffer_test_ring(mut rng, 300u64, 12.0, 12.001), rng.range_f64(0.5, 8.0)),
+    ]
+    for shape in shapes {
+        let n = shape.0.len()
+        for distance in [shape.1, -shape.1] {
+            let areas = buffer_areas(shape.0, [n], [1], distance, .Round { max_arc_sagitta: sagitta }, 0.01)?
+            buffer_test_check(mut rng, areas, shape.0, true, distance, sagitta)
+            // With a square far to the right, nothing else about the result changes.
+            let two = shape.0.clone()
+            two.append_copy(buffer_test_points([100.0, 0.0, 130.0, 0.0, 130.0, 30.0, 100.0, 30.0]))
+            let more = buffer_areas(two, [n, n + 4u64], [1, 2], distance, .Round { max_arc_sagitta: sagitta }, 0.01)?
+            assert more.area_ends.len() == areas.area_ends.len() + 1u64
+            assert more.points[0u64..areas.points.len()] == areas.points.view_of()
+        }
+        let ends: EndStyle = .Round { max_arc_sagitta: sagitta }
+        let band = buffer_lines(shape.0, [n], shape.1, .Round { max_arc_sagitta: sagitta }, ends, 0.01)?
+        buffer_test_check(mut rng, band, shape.0, false, shape.1, sagitta)
+    }
+}
+
+/// Checks every corner of a result on a grid of 0.01, the middle of every side, and 200 points around it.
+priv fn buffer_test_check(
+    mut rng: std.rand.Rng,
+    areas: JoinedAreas,
+    shape: [Point2],
+    closed: bool,
+    distance: f64,
+    sagitta: f64,
+) {
+    union_test_assert_ogc_valid(areas, 0.01)
+    let start = 0u64
+    for end in areas.ring_ends {
+        let a = areas.points[end - 1u64]
+        for b in areas.points[start..end] {
+            for p in [b, Point2 { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 }] {
+                let off = buffer_test_distance(p, shape, [shape.len()], closed) - distance.abs()
+                assert off.abs() <= sagitta + 0.01
+            }
+            a = b
+        }
+        start = end
+    }
+    let whole = JoinedAreas { points: shape.to_vec(), ring_ends: [shape.len()], area_ends: [1] }
+    for _ in 0u64..200u64 {
+        let p = Point2 { x: rng.range_f64(-20.0, 20.0), y: rng.range_f64(-20.0, 20.0) }
+        let far = buffer_test_distance(p, shape, [shape.len()], closed)
+        if (far - distance.abs()).abs() > sagitta + 0.015 {
+            let within = far < distance.abs()
+            let in_shape = closed && buffer_test_inside(p, whole)
+            let expected = if distance > 0.0 { within || in_shape } else { in_shape && !within }
+            assert buffer_test_inside(p, areas) == expected
+        }
+    }
+}
+
+test "buffer with mitred corners lies nowhere nearer than the distance" (seed: u64) {
+    // A gap between outlines that are drawn apart would be a hole thinner than a cell, but well inside.
+    let rng = std.rand.seeded(seed)
+    let ring = buffer_test_ring(mut rng, 600u64, 99.0, 101.0)
+    for distance in [15.0f64, -15.0] {
+        let areas = buffer_areas(ring, [600], [1], distance, .Mitre { limit: 5.0 }, 0.001)?
+        for p in areas.points {
+            let far = buffer_test_distance(p, ring, [600], true)
+            assert far >= 15.0 - 0.001 && far <= 75.0 + 0.001
+        }
+    }
+}
+
+test "buffer of rings that touch or cross themselves" {
+    // Both have few changes of direction, as a smooth ring has: a figure of eight, and a ring that touches
+    // itself halfway along a side.
+    let eight = buffer_test_points([0.0, 0.0, 5.0, 5.0, 10.0, 10.0, 10.0, 5.0, 10.0, 0.0, 5.0, 5.0, 0.0, 10.0, 0.0, 5.0])
+    let grown = buffer_test_area(eight, [8], 1.0, .Mitre { limit: 5.0 })?
+    let parts = buffer_test_points([0.0, 0.0, 5.0, 5.0, 0.0, 10.0, 10.0, 0.0, 10.0, 10.0, 5.0, 5.0])
+    assert grown == buffer_areas(parts, [3, 6], [1, 2], 1.0, .Mitre { limit: 5.0 }, BUFFER_TEST_GRID)?
+    let touching = buffer_test_points([0.0, 0.0, 10.0, 0.0, 10.0, 10.0, 7.0, 10.0, 5.0, 0.0, 3.0, 10.0, 0.0, 10.0])
+    let shrunk = buffer_test_area(touching, [7], -0.5, .Bevel)?
+    assert shrunk.area_ends.len() == 2u64
+    // An outline that runs to the right has nothing inside.
+    let left: Vec<UnionPt> = [UnionPt { x: 0, y: 0 }, UnionPt { x: 9, y: 0 }, UnionPt { x: 0, y: 9 }]
+    assert buffer_one_area(left, 1.0).points.len() == 3u64
+    left.reverse()
+    assert buffer_one_area(left, 1.0).points.len() == 0u64
+}
+
+test "buffer input errors" {
+    let square = buffer_test_points([0.0, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0, 10.0])
+    let nan = 0.0f64 / 0.0
+    for grid in [0.0f64, -1.0, nan, std.f64.INFINITY] {
+        assert (try buffer_areas(square, [4], [1], 1.0, .Bevel, grid)).err() == .Some(BufferError.InvalidGridSize)
+        assert (try buffer_lines(square, [4], 1.0, .Bevel, .Flat, grid)).err() == .Some(BufferError.InvalidGridSize)
+    }
+    // The last two take corners beyond 10^12 cells, or to where even an empty result can't be worked out.
+    for distance in [nan, std.f64.INFINITY, -std.f64.INFINITY, 2.0e9, -2.0e9] {
+        assert (try buffer_areas(square, [4], [1], distance, .Bevel, 0.001)).err() == .Some(BufferError.InvalidDistance)
+    }
+    assert (try buffer_lines(square, [4], 2.0e9, .Bevel, .Flat, 0.001)).err() == .Some(BufferError.InvalidDistance)
+    for value in [0.0f64, -1.0, nan, std.f64.INFINITY] {
+        let round: CornerStyle = .Round { max_arc_sagitta: value }
+        assert (try buffer_areas(square, [4], [1], 1.0, round, 0.001)).err() == .Some(BufferError.InvalidStyle)
+        let mitre: CornerStyle = .Mitre { limit: value }
+        assert (try buffer_areas(square, [4], [1], 1.0, mitre, 0.001)).err() == .Some(BufferError.InvalidStyle)
+        let ends: EndStyle = .Round { max_arc_sagitta: value }
+        assert (try buffer_lines(square, [4], 1.0, .Bevel, ends, 0.001)).err() == .Some(BufferError.InvalidStyle)
+    }
+    assert (try buffer_areas(square, [3], [1], 1.0, .Bevel, 0.001)).err() == .Some(BufferError.InvalidRings)
+    assert (try buffer_areas(square, [2, 4], [2], 1.0, .Bevel, 0.001)).err() == .Some(BufferError.InvalidRings)
+    assert (try buffer_lines(square, [5], 1.0, .Bevel, .Flat, 0.001)).err() == .Some(BufferError.InvalidRings)
+    assert (try buffer_lines(square, [2, 2, 4], 1.0, .Bevel, .Flat, 0.001)).err() == .Some(BufferError.InvalidRings)
+    for bad in [nan, std.f64.INFINITY, 1.0e30] {
+        square[2u64].y = bad
+        assert (try buffer_areas(square, [4], [1], 1.0, .Bevel, 0.001)).err() == .Some(BufferError.InvalidCoordinate)
+        assert (try buffer_lines(square, [4], 1.0, .Bevel, .Flat, 0.001)).err() == .Some(BufferError.InvalidCoordinate)
+    }
+    assert buffer_areas([], [], [], 1.0, .Bevel, 0.001)?.points.len() == 0u64
+    assert buffer_lines([], [], 1.0, .Bevel, .Flat, 0.001)?.points.len() == 0u64
+}
+
+test "buffer refuses an outline with too many corners" {
+    // Each half circle would have more than three million corners.
+    let ends: EndStyle = .Round { max_arc_sagitta: 1.0e-9 }
+    let points = buffer_test_points([0.0, 0.0, 1.0, 0.0, 0.0, 5.0, 1.0, 5.0])
+    assert (try buffer_lines(points, [2, 4], 5.0e8, .Bevel, ends, 0.001)).err() == .Some(BufferError.TooManyCorners)
+}
+
+// For VM fuzzing, add `mut tape: std.Tape` after seed, remove the rng binding
+// and replace rng.below with tape.pick. Blood 0.0.23 refuses tape in release tests.
+test "buffer fuzz random and damaged input" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    // On a grid of 1, corners often repeat, touch or lie in line, and sides go back on themselves.
+    let points: Vec<Point2> = []
+    for _ in 0u64..(1u64 + rng.below(20u64)) {
+        points.push(Point2 { x: rng.below(9).to_f64(), y: rng.below(9).to_f64() })
+    }
+    let n = points.len()
+    let first = 1u64 + rng.below(n)
+    let ring_ends: Vec<u64> = if first < n { [first, n] } else { [n] }
+    let area_ends: Vec<u64> = if first < n && rng.below(2) == 0u64 { [1, 2] } else { [ring_ends.len()] }
+    let distance = (rng.below(81).to_f64() - 30.0) / if rng.below(2) == 0u64 { 4.0 } else { 0.5 }
+    let corners: CornerStyle = match rng.below(3) {
+        0u64 => .Round { max_arc_sagitta: 0.1 },
+        1u64 => .Mitre { limit: 1.0 + rng.below(8).to_f64() },
+        _ => .Bevel,
+    }
+    let ends: EndStyle = match rng.below(3) {
+        0u64 => .Round { max_arc_sagitta: 0.1 },
+        1u64 => .Flat,
+        _ => .Square,
+    }
+    let too_short = first < 3u64 || (first < n && n - first < 3u64)
+    match try buffer_areas(points, ring_ends, area_ends, distance, corners, 1.0) {
+        .Ok(areas) => {
+            assert !too_short
+            union_test_assert_ogc_valid(areas, 1.0)
+        }
+        .Err(error) => assert error == .InvalidRings && too_short,
+    }
+    union_test_assert_ogc_valid(buffer_lines(points, ring_ends, distance, corners, ends, 1.0)?, 1.0)
+    points[rng.below(n)].x = if rng.below(2) == 0u64 { 0.0 / 0.0 } else { 1.0e30 }
+    let damaged = [first + rng.below(3), rng.below(20)]
+    assert (try buffer_areas(points, damaged, area_ends, distance, corners, 1.0)).ok() == .None
+    assert (try buffer_lines(points, damaged, distance, corners, ends, 1.0)).ok() == .None
+}
