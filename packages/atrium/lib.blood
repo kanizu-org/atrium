@@ -1,0 +1,8 @@
+namespace atrium
+
+// High-level indoor BIM domain layer built on top of `plasma` (IFC and GeoJSON) and `transfuse`
+// (transverse Mercator projections and 2D similarity alignment).
+//
+// See `rooms.blood` for extracting floors and room outlines in project metres, and
+// `rooms_geojson.blood` for placing floors and rooms onto WGS84 GeoJSON without assuming
+// any default country, datum, zone, or fallback position.

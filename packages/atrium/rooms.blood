@@ -1,0 +1,299 @@
+namespace atrium
+
+// Floors and rooms extracted from an IFC `StepFile` (ISO 16739: IFC2X3, IFC4, IFC4X3).
+//
+// Coordinates and heights returned here are in the IFC project's X/Y/Z axes converted to metres
+// using the file's own `LENGTHUNIT`. Floors appear in file/tree order, each carrying every
+// `IFCSPACE` whose nearest `IFCBUILDINGSTOREY` ancestor is that floor (including rooms nested
+// inside other rooms). Rooms with no `IFCBUILDINGSTOREY` ancestor (such as rooms placed directly
+// on an `IFCSITE` or `IFCBUILDING`) are preserved in `BuildingRooms.unfloored_rooms` with
+// `floor_id = .None`. Rooms whose shape is missing or unsupported remain listed without an
+// outline and with the reason.
+
+/// A 2D point `(x_m, y_m)` in the IFC project geometry context's horizontal plane, in metres.
+@derive(Copy, Eq, Show)
+pub struct RoomPoint2D {
+    pub x_m: f64
+    pub y_m: f64
+}
+
+/// A 2D polygon with optional holes in project X and Y, in metres.
+///
+/// - `outer` is a closed ring (`first == last`) oriented counter-clockwise.
+/// - Each ring in `holes` is a closed ring (`first == last`) oriented clockwise.
+@derive(Eq, Show)
+pub struct RoomPolygon2D {
+    pub outer: Vec<RoomPoint2D>
+    pub holes: Vec<Vec<RoomPoint2D>>
+}
+
+/// Extracted 2D outline(s) and lowest height of a room in project coordinates, in metres.
+///
+/// Note on overlapping polygons: a single IFC room whose representation has multiple solid or
+/// footprint items yields one polygon per item. Those polygons are not unioned here and may
+/// overlap; overlapping polygons cannot form one OGC-valid GeoJSON `MultiPolygon` until joined.
+@derive(Eq, Show)
+pub struct RoomOutline {
+    /// Whether the outline came from `'FootPrint'`, `'Body'`, or clipped (`Uncut`) `'Body'`.
+    pub kind: plasma.IfcOutlineKind
+    /// Polygons with holes in project X and Y (metres), each with CCW `outer` and CW `holes`.
+    /// Multiple items may overlap and are not joined here.
+    pub polygons: Vec<RoomPolygon2D>
+    /// Lowest project Z coordinate of the room's shape, in metres.
+    pub lowest_height_m: f64
+}
+
+/// Either an extracted 2D outline for a room or the reason none could be extracted.
+@derive(Eq, Show)
+pub enum RoomShape {
+    /// Outline extracted from `'FootPrint'`, `'Body'`, or clipped (`Uncut`) `'Body'`.
+    Outline(RoomOutline)
+    /// Room had no shape representation or used an unsupported/invalid geometry.
+    /// `reason` is a stable, deterministic tag (for example `"no_representation"` or
+    /// `"unsupported:IFCFACETEDBREP"`).
+    Missing { reason: str }
+}
+
+/// One room (`IFCSPACE`) extracted from an IFC file.
+@derive(Eq, Show)
+pub struct Room {
+    /// STEP record number (`#id`) of the `IFCSPACE`.
+    pub id: u64
+    /// `GlobalId` (attribute 1) as written in the file.
+    pub global_id: str
+    /// `Name` (attribute 3), or `.None` when written as `$`.
+    pub name: Option<str>
+    /// `LongName` (attribute 8), or `.None` when written as `$`.
+    pub long_name: Option<str>
+    /// `GlobalId` of the nearest `IFCBUILDINGSTOREY` above this room in `IFCRELAGGREGATES`,
+    /// or `.None` if the room is not under any storey (for example directly under `IFCSITE`).
+    pub floor_id: Option<str>
+    /// STEP record number (`#id`) of the nearest `IFCSITE` above this room, if any.
+    pub site_id: Option<u64>
+    /// Extracted 2D outline in project metres, or `.Missing { reason }` if unavailable.
+    pub shape: RoomShape
+}
+
+/// One building floor (`IFCBUILDINGSTOREY`) extracted from an IFC file, together with its rooms.
+@derive(Eq, Show)
+pub struct Floor {
+    /// STEP record number (`#id`) of the `IFCBUILDINGSTOREY`.
+    pub id: u64
+    /// `GlobalId` (attribute 1) as written in the file.
+    pub global_id: str
+    /// `Name` (attribute 3), or `.None` when written as `$`.
+    pub name: Option<str>
+    /// `LongName` (attribute 8), or `.None` when written as `$`.
+    pub long_name: Option<str>
+    /// Storey `Elevation` converted to metres using the project length unit, or `.None` if `$`.
+    pub elevation_m: Option<f64>
+    /// STEP record number (`#id`) of the nearest `IFCSITE` above this floor, if any.
+    pub site_id: Option<u64>
+    /// All rooms (`IFCSPACE`) whose nearest storey ancestor is this floor, in file/tree order.
+    pub rooms: Vec<Room>
+}
+
+/// All floors and rooms extracted from an IFC file in project coordinates (metres).
+@derive(Eq, Show)
+pub struct BuildingRooms {
+    /// Schema family (`Ifc2x3`, `Ifc4`, or `Ifc4x3`).
+    pub version: plasma.IfcVersion
+    /// Exact schema name as written in `FILE_SCHEMA`.
+    pub schema_name: str
+    /// Project length unit scale in metres per file unit (e.g. `0.001` for mm, `0.3048` for ft).
+    pub metres_per_length_unit: f64
+    /// Floors (`IFCBUILDINGSTOREY`) in file/tree order, each with its rooms in file/tree order.
+    pub floors: Vec<Floor>
+    /// Rooms (`IFCSPACE`) with no `IFCBUILDINGSTOREY` ancestor (such as rooms directly under an
+    /// `IFCSITE` or `IFCBUILDING`), in file/tree order, each with `floor_id == .None`.
+    pub unfloored_rooms: Vec<Room>
+}
+
+/// What went wrong when extracting floors and rooms from an IFC `StepFile`.
+@derive(Eq, Show)
+pub enum RoomsError {
+    /// `max_arc_sagitta_m` was NaN, infinite, or not above zero.
+    InvalidOptions { detail: str }
+    /// Reading the IFC schema version, project units, or spatial tree failed.
+    Ifc(plasma.IfcError)
+    /// Resolving a room's `ObjectPlacement` chain failed.
+    Placement { room_id: u64, error: plasma.IfcPlaceError }
+}
+
+/// Reads all floors (`IFCBUILDINGSTOREY`) and rooms (`IFCSPACE`) from an IFC `StepFile`.
+///
+/// - `file`: parsed STEP file (IFC2X3, IFC4, or IFC4X3).
+/// - `max_arc_sagitta_m`: maximum allowed chord-to-arc deviation (sagitta) in **metres** when
+///   approximating circular arcs in room outlines (strictly positive and finite; no default,
+///   for example `0.01` for 1 cm). Converted internally to the file's length unit.
+/// - Output coordinates and heights are in the project geometry context's X/Y/Z axes in **metres**.
+/// - A room whose shape is missing or unsupported remains in the list with
+///   `RoomShape.Missing { reason }` rather than failing the whole file.
+/// - Order is deterministic and follows the `IFCRELAGGREGATES` spatial tree in file order.
+pub fn read_building_rooms(
+    file: plasma.StepFile,
+    max_arc_sagitta_m: f64,
+) -> BuildingRooms fails { RoomsError } {
+    if !max_arc_sagitta_m.is_finite() || max_arc_sagitta_m <= 0.0 {
+        fail RoomsError.InvalidOptions { detail: "max_arc_sagitta_m must be finite and > 0" }
+    }
+
+    let structure = try {
+        plasma.read_ifc_structure(file)?
+    } catch {
+        e => fail RoomsError.Ifc(e)
+    }
+
+    let m_per_unit = structure.units.metres_per_length_unit
+    let max_arc_sagitta_file = max_arc_sagitta_m / m_per_unit
+    if !max_arc_sagitta_file.is_finite() || max_arc_sagitta_file <= 0.0 {
+        fail RoomsError.InvalidOptions { detail: "max_arc_sagitta_m underflows or overflows in project units" }
+    }
+
+    let outline_opts = plasma.IfcOutlineOptions {
+        max_arc_sagitta: max_arc_sagitta_file,
+        radians_per_angle_unit: structure.units.radians_per_angle_unit,
+    }
+
+    // Track nearest ancestor storey index and nearest ancestor site record id for every spatial element.
+    // Because `structure.elements` is pre-order DFS (parent always before child), one linear pass suffices.
+    let floor_idx_by_elem = Map.new<u64, u64>()
+    let site_id_by_elem = Map.new<u64, u64>()
+    let floors: Vec<Floor> = []
+    let unfloored_rooms: Vec<Room> = []
+    let place_cache = plasma.IfcPlacementCache.new()
+
+    for elem in structure.elements {
+        let inherited_floor = floor_idx_by_elem.lookup(elem.parent_id)
+        let inherited_site = site_id_by_elem.lookup(elem.parent_id)
+
+        let this_site: Option<u64> = if elem.entity_name == "IFCSITE" {
+            .Some(elem.id)
+        } else {
+            inherited_site
+        }
+        if this_site is .Some(sid) {
+            site_id_by_elem.insert(elem.id, sid)
+        }
+
+        if elem.entity_name == "IFCBUILDINGSTOREY" {
+            let f_idx = floors.len()
+            floor_idx_by_elem.insert(elem.id, f_idx)
+            let elev_m: Option<f64> = match elem.elevation {
+                .Some(v) => .Some(v * m_per_unit),
+                .None => .None,
+            }
+            floors.push(Floor {
+                id: elem.id,
+                global_id: elem.global_id.clone(),
+                name: elem.name.clone(),
+                long_name: elem.long_name.clone(),
+                elevation_m: elev_m,
+                site_id: this_site,
+                rooms: [],
+            })
+        } else {
+            if inherited_floor is .Some(f_idx) {
+                floor_idx_by_elem.insert(elem.id, f_idx)
+            }
+            if elem.entity_name == "IFCSPACE" {
+                let placement = match elem.placement_id {
+                    .Some(pid) => try {
+                        place_cache.resolve(file, pid)?
+                    } catch {
+                        e => fail RoomsError.Placement { room_id: elem.id, error: e }
+                    },
+                    .None => plasma.IfcTransform.identity(),
+                }
+
+                let shape = match elem.representation_id {
+                    .None => RoomShape.Missing { reason: "no_representation" },
+                    .Some(rep_id) => match try plasma.read_ifc_room_outline(file, rep_id, placement, outline_opts) {
+                        .Ok(raw) => RoomShape.Outline(rooms_convert_outline(raw, m_per_unit)),
+                        .Err(e) => RoomShape.Missing { reason: rooms_outline_error_reason(e) },
+                    },
+                }
+
+                let floor_gid: Option<str> = match inherited_floor {
+                    .Some(f_idx) => .Some(floors[f_idx].global_id.clone()),
+                    .None => .None,
+                }
+
+                let room = Room {
+                    id: elem.id,
+                    global_id: elem.global_id.clone(),
+                    name: elem.name.clone(),
+                    long_name: elem.long_name.clone(),
+                    floor_id: floor_gid,
+                    site_id: this_site,
+                    shape,
+                }
+
+                match inherited_floor {
+                    .Some(f_idx) => floors[f_idx].rooms.push(move room),
+                    .None => unfloored_rooms.push(move room),
+                }
+            }
+        }
+    }
+
+    BuildingRooms {
+        version: structure.version,
+        schema_name: structure.schema_name,
+        metres_per_length_unit: m_per_unit,
+        floors,
+        unfloored_rooms,
+    }
+}
+
+/// Returns the total number of rooms across all floors plus any unfloored rooms.
+pub fn BuildingRooms.room_count(b: BuildingRooms) -> u64 {
+    let total = b.unfloored_rooms.len()
+    for f in b.floors {
+        total += f.rooms.len()
+    }
+    total
+}
+
+priv fn rooms_convert_ring(ring: [plasma.IfcPoint2D], m_per_unit: f64) -> Vec<RoomPoint2D> {
+    let out = Vec.with_capacity<RoomPoint2D>(ring.len())
+    for p in ring {
+        out.push(RoomPoint2D { x_m: p.x * m_per_unit, y_m: p.y * m_per_unit })
+    }
+    out
+}
+
+priv fn rooms_convert_outline(raw: plasma.IfcRoomOutline, m_per_unit: f64) -> RoomOutline {
+    let polys = Vec.with_capacity<RoomPolygon2D>(raw.polygons.len())
+    for poly in raw.polygons {
+        let outer = rooms_convert_ring(poly.outer.view_of(), m_per_unit)
+        let holes = Vec.with_capacity<Vec<RoomPoint2D>>(poly.holes.len())
+        for h in poly.holes {
+            holes.push(rooms_convert_ring(h.view_of(), m_per_unit))
+        }
+        polys.push(RoomPolygon2D { outer, holes })
+    }
+    RoomOutline {
+        kind: raw.kind,
+        polygons: polys,
+        lowest_height_m: raw.min_z * m_per_unit,
+    }
+}
+
+priv fn rooms_outline_error_reason(e: plasma.IfcOutlineError) -> str {
+    match e.kind {
+        plasma.IfcOutlineErrorKind.NoUsableRepresentation => "no_usable_representation",
+        plasma.IfcOutlineErrorKind.UnsupportedEntity => "unsupported:${e.detail}",
+        plasma.IfcOutlineErrorKind.TiltedShape => "tilted_shape",
+        plasma.IfcOutlineErrorKind.MissingAngleUnit => "missing_angle_unit",
+        plasma.IfcOutlineErrorKind.OpenCurve => "open_curve",
+        plasma.IfcOutlineErrorKind.DegenerateShape => "degenerate_shape",
+        plasma.IfcOutlineErrorKind.PlacementError => "placement_error",
+        plasma.IfcOutlineErrorKind.Cycle => "cycle",
+        plasma.IfcOutlineErrorKind.MissingRef => "missing_ref",
+        plasma.IfcOutlineErrorKind.WrongEntity => "wrong_entity",
+        plasma.IfcOutlineErrorKind.RecordTooShort => "record_too_short",
+        plasma.IfcOutlineErrorKind.UnexpectedValue => "unexpected_value",
+        plasma.IfcOutlineErrorKind.InvalidOptions => "invalid_options",
+    }
+}

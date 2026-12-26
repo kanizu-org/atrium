@@ -1,0 +1,748 @@
+namespace atrium
+
+// Placing IFC floors and rooms onto the map and writing RFC 7946 GeoJSON.
+//
+// Coordinates written to GeoJSON are WGS84 longitude then latitude in decimal degrees
+// (`x = longitude`, `y = latitude`, RFC 7946). The caller always chooses how the building is
+// positioned (`PositionSource`); there is no default country, datum, zone, or fallback position.
+//
+// **Datum note:** `transfuse` never shifts between datums, whereas RFC 7946 GeoJSON expects WGS84.
+// When a map conversion or caller projection uses a grid on a non-WGS84 datum, output coordinates
+// differ from WGS84 by the datum shift (well under a metre for many modern datums, around 100 m
+// for older national datums such as OSGB36 / British National Grid).
+//
+// **Overlapping polygons note:** If one IFC room has several shape items whose outlines overlap,
+// they are written as one GeoJSON `MultiPolygon` without unioning them here; overlapping members
+// are not OGC-valid until joined (deferred to A-22).
+
+/// Longitude sign convention for `IFCSITE.RefLongitude` in an IFC2X3 file.
+///
+/// The published IFC2X3 specification defined west as positive, whereas IFC4 and later define east
+/// as positive; many authoring tools wrote IFC2X3 files with east positive anyway. Callers using
+/// rough site placement on an IFC2X3 file must state which convention the file follows.
+@derive(Copy, Eq, Show)
+pub enum Ifc2x3LongitudeSign {
+    /// Positive longitude counts east (negative west), as in IFC4+ and many IFC2X3 exporters.
+    EastPositive
+    /// Positive longitude counts west (negative east), as written in the IFC2X3 specification.
+    WestPositive
+}
+
+/// How the caller chooses to place IFC project coordinates onto the map. There is no default.
+pub enum PositionSource {
+    /// Use the file's `IFCMAPCONVERSION` / `IFCMAPCONVERSIONSCALED` together with a caller-chosen
+    /// `TransverseMercator` projection matching the file's `IFCPROJECTEDCRS`.
+    ///
+    /// Fails if the file has no map conversion, if `WorldCoordinateSystem` is not the plain origin,
+    /// or if the conversion's `Scale` does not fit `project_unit_m / map_unit_m` within 1%.
+    MapConversion {
+        projection: transfuse.TransverseMercator
+    }
+    /// Use a caller-supplied 2D similarity transform (`Similarity2D`, such as from
+    /// `transfuse.fit_similarity`) mapping room coordinates in **project metres** to projected
+    /// map easting/northing in **metres**, followed by `projection.inverse`.
+    Caller {
+        transform: transfuse.Similarity2D
+        projection: transfuse.TransverseMercator
+    }
+    /// Rough placement from an `IFCSITE`'s `RefLatitude` / `RefLongitude` (WGS84 degrees) and the
+    /// 3D model context's `TrueNorth`.
+    ///
+    /// Places a scale-1 `TransverseMercator` on WGS84 at the site's lat/lon, takes each room
+    /// corner's offset in metres from the site's own `ObjectPlacement` origin, rotates it by
+    /// `TrueNorth`, and inverts to WGS84.
+    ///
+    /// - `site_id`: STEP record `#id` of the `IFCSITE` to use, or `.None` when the file has
+    ///   exactly one `IFCSITE` carrying lat/lon.
+    /// - `ifc2x3_longitude`: required (`.Some(...)`) when the file is IFC2X3; ignored for IFC4+.
+    RoughSite {
+        site_id: Option<u64>
+        ifc2x3_longitude: Option<Ifc2x3LongitudeSign>
+    }
+}
+
+/// Summary of what map-position records an IFC file actually contains, included in errors when
+/// a requested position source is absent so callers never have to guess.
+@derive(Eq, Show)
+pub struct AvailablePositions {
+    /// `true` when the file carries an `IFCMAPCONVERSION` or `IFCMAPCONVERSIONSCALED`.
+    pub has_map_conversion: bool
+    /// Target `IFCPROJECTEDCRS.Name` if a map conversion is present.
+    pub map_crs_name: Option<str>
+    /// Target `IFCPROJECTEDCRS.GeodeticDatum` if a map conversion is present.
+    pub map_crs_datum: Option<str>
+    /// Target EPSG code if `map_crs_name` is `"EPSG:<digits>"`.
+    pub map_crs_epsg: Option<u32>
+    /// Number of `IFCSITE` records carrying both `RefLatitude` and `RefLongitude`.
+    pub site_count: u64
+    /// STEP record `#id`s of every `IFCSITE` carrying lat/lon, in file order.
+    pub site_ids: Vec<u64>
+    /// `true` when the 3D model context explicitly gave a `TrueNorth` direction.
+    pub has_true_north: bool
+}
+
+/// One room that was written with `"geometry":null` because its outline could not be extracted.
+@derive(Eq, Show)
+pub struct MissingRoomReport {
+    /// STEP record number (`#id`) of the `IFCSPACE`.
+    pub id: u64
+    /// `GlobalId` of the room.
+    pub global_id: str
+    /// `Name` of the room, if present.
+    pub name: Option<str>
+    /// `GlobalId` of its enclosing floor, if any.
+    pub floor_id: Option<str>
+    /// Deterministic reason why no outline was extracted (same string written in `"outline"`).
+    pub reason: str
+}
+
+/// Result of exporting an IFC file's floors and rooms to RFC 7946 GeoJSON.
+@derive(Eq, Show)
+pub struct GeoJsonExport {
+    /// Complete RFC 7946 GeoJSON `FeatureCollection` text.
+    pub geojson: str
+    /// Number of floor features written.
+    pub floor_count: u64
+    /// Total number of room features written (with or without outlines).
+    pub room_count: u64
+    /// Number of room features written with a non-null polygon/multipolygon geometry.
+    pub outlined_room_count: u64
+    /// Every room left without an outline, in feature order, with its reason.
+    pub missing_rooms: Vec<MissingRoomReport>
+    /// Position mode label written in every feature's `"position"` property
+    /// (`"map_conversion"`, `"caller"`, or `"rough"`).
+    pub position_label: str
+    /// Target CRS name from `IFCPROJECTEDCRS.Name` when `position_label == "map_conversion"`.
+    pub map_crs_name: Option<str>
+    /// Target geodetic datum from `IFCPROJECTEDCRS.GeodeticDatum` when `position_label == "map_conversion"`.
+    pub map_crs_datum: Option<str>
+}
+
+/// What went wrong when placing IFC rooms on the map or writing GeoJSON.
+@derive(Eq, Show)
+pub enum GeoJsonExportError {
+    /// Reading floors, rooms, or units failed.
+    Rooms(RoomsError)
+    /// Reading map-position records from the IFC file failed.
+    MapPosition(plasma.IfcMapError)
+    /// Reading a unit referenced by `IFCPROJECTEDCRS.MapUnit` failed or was not a length unit.
+    MapUnit { unit_id: u64, detail: str }
+    /// Caller asked for `MapConversion`, but the file has no `IFCMAPCONVERSION`.
+    /// `available` and `detail` report what the file does contain.
+    MissingMapConversion { available: AvailablePositions, detail: str }
+    /// `IFCMAPCONVERSION.Scale` does not fit `project_unit_m / map_unit_m` within 1%.
+    /// `expected_scale` states the scale that would fit.
+    MapScaleMismatch {
+        actual_scale: f64
+        expected_scale: f64
+        project_unit_m: f64
+        map_unit_m: f64
+    }
+    /// The file's 3D model `WorldCoordinateSystem` is not the plain origin while positioning
+    /// via `IFCMAPCONVERSION` (ISO 16739 leaves the order of application ambiguous there).
+    NonPlainWorldCoordinateSystem {
+        context_id: u64
+        world_coordinate_system_id: u64
+    }
+    /// Caller asked for `RoughSite`, but the file has no `IFCSITE` with `RefLatitude`/`RefLongitude`.
+    /// `available` and `detail` report what the file does contain.
+    MissingSitePosition { available: AvailablePositions, detail: str }
+    /// Caller asked for `RoughSite` on an IFC2X3 file without specifying `Ifc2x3LongitudeSign`.
+    Ifc2x3LongitudeSignRequired
+    /// Caller asked for `RoughSite` with `site_id: .None`, but the file has multiple sites with lat/lon.
+    AmbiguousSites { site_ids: Vec<u64> }
+    /// Caller asked for `RoughSite` with a `site_id` that does not match any site with lat/lon.
+    SiteNotFound { site_id: u64 }
+    /// Resolving the selected `IFCSITE`'s `ObjectPlacement` failed.
+    SitePlacement { site_id: u64, error: plasma.IfcPlaceError }
+    /// Inverse transverse Mercator projection failed (for example out of domain or non-finite).
+    Projection(transfuse.TmercError)
+    /// Writing or validating the RFC 7946 GeoJSON output failed.
+    GeoJson(plasma.GeoJsonError)
+}
+
+/// Summarizes what map-position records an `IfcMapPosition` contains.
+pub fn summarize_available_positions(map_pos: plasma.IfcMapPosition) -> AvailablePositions {
+    let site_ids = Vec.with_capacity<u64>(map_pos.sites.len())
+    for s in map_pos.sites {
+        site_ids.push(s.site_id)
+    }
+    let has_true_north = match map_pos.model_context {
+        .Some(ctx) => ctx.true_north_given,
+        .None => false,
+    }
+    match map_pos.map_conversion {
+        .Some(mc) => AvailablePositions {
+            has_map_conversion: true,
+            map_crs_name: mc.target_crs.name.clone(),
+            map_crs_datum: mc.target_crs.geodetic_datum.clone(),
+            map_crs_epsg: mc.target_crs.epsg_code,
+            site_count: map_pos.sites.len(),
+            site_ids,
+            has_true_north,
+        },
+        .None => AvailablePositions {
+            has_map_conversion: false,
+            map_crs_name: .None,
+            map_crs_datum: .None,
+            map_crs_epsg: .None,
+            site_count: map_pos.sites.len(),
+            site_ids,
+            has_true_north,
+        },
+    }
+}
+
+/// Formats a human-readable summary of `AvailablePositions` (used in missing-position errors).
+pub fn describe_available_positions(avail: AvailablePositions) -> str {
+    let parts: Vec<str> = []
+    if avail.has_map_conversion {
+        let crs = avail.map_crs_name ?? "<unnamed CRS>"
+        match avail.map_crs_datum {
+            .Some(d) => parts.push("map_conversion (CRS=${crs}, datum=${d})"),
+            .None => parts.push("map_conversion (CRS=${crs})"),
+        }
+    }
+    if avail.site_count > 0u64 {
+        parts.push("site lat/lon (${avail.site_count} IFCSITE record(s))")
+    }
+    if avail.has_true_north {
+        parts.push("TrueNorth")
+    }
+    if parts.len() == 0u64 {
+        "none (file has no map conversion, no IFCSITE lat/lon, and no TrueNorth)"
+    } else {
+        std.text.join(parts, ", ")
+    }
+}
+
+/// One-step conversion from an IFC `StepFile` to RFC 7946 GeoJSON floors and rooms on WGS84.
+///
+/// - `file`: parsed STEP file (IFC2X3, IFC4, or IFC4X3).
+/// - `max_arc_sagitta_m`: maximum allowed arc approximation deviation in **metres** (no default;
+///   e.g. `0.01` for 1 cm).
+/// - `position`: caller-selected positioning strategy (`MapConversion`, `Caller`, or `RoughSite`;
+///   no default).
+/// - `decimals`: GeoJSON coordinate decimal places (`0..=15`; no default; `6` ≈ 10 cm, `9` ≈ 0.1 mm).
+///
+/// **Datum caveat:** `transfuse` never applies a datum shift; output coordinates on non-WGS84
+/// grids differ from WGS84 by the datum shift.
+/// **Overlapping polygons caveat:** Multiple shape items on a single room are written as a
+/// `MultiPolygon` without unioning; overlapping parts are not OGC-valid until joined (A-22).
+pub fn ifc_to_geojson(
+    file: plasma.StepFile,
+    max_arc_sagitta_m: f64,
+    position: PositionSource,
+    decimals: u8,
+) -> GeoJsonExport fails { GeoJsonExportError } {
+    let rooms = try {
+        read_building_rooms(file, max_arc_sagitta_m)?
+    } catch {
+        e => fail GeoJsonExportError.Rooms(e)
+    }
+    let map_pos = try {
+        plasma.read_ifc_map_position(file)?
+    } catch {
+        e => fail GeoJsonExportError.MapPosition(e)
+    }
+    write_rooms_geojson(file, rooms, map_pos, position, decimals)?
+}
+
+/// Places an already-extracted `BuildingRooms` onto WGS84 and writes an RFC 7946 GeoJSON
+/// `FeatureCollection`.
+///
+/// Streams features directly through `plasma.GeoJsonCollectionWriter` in deterministic file order:
+/// each floor followed by its rooms, then any unfloored rooms (`floor_id: null`).
+///
+/// - `file`: the source `StepFile` (used to resolve `MapUnit` or `IFCSITE.ObjectPlacement` when needed).
+/// - `rooms`: floors and rooms extracted by `read_building_rooms`.
+/// - `map_pos`: map-position records extracted by `plasma.read_ifc_map_position`.
+/// - `position`: caller-chosen positioning mode (no default).
+/// - `decimals`: coordinate decimal places (`0..=15`; no default).
+///
+/// **Datum caveat:** `transfuse` never shifts datums; grids on non-WGS84 datums differ from WGS84
+/// by the datum shift.
+/// **Overlapping polygons caveat:** Multiple outlines on one room are emitted as a `MultiPolygon`
+/// without joining overlapping parts (deferred to A-22).
+pub fn write_rooms_geojson(
+    file: plasma.StepFile,
+    rooms: BuildingRooms,
+    map_pos: plasma.IfcMapPosition,
+    position: PositionSource,
+    decimals: u8,
+) -> GeoJsonExport fails { GeoJsonExportError } {
+    let avail = summarize_available_positions(map_pos)
+    let resolved = geojson_resolve_projector(file, rooms, map_pos, move avail, position)?
+
+    let writer = try {
+        plasma.GeoJsonCollectionWriter.new(decimals)?
+    } catch {
+        e => fail GeoJsonExportError.GeoJson(e)
+    }
+
+    let floor_count = 0u64
+    let room_count = 0u64
+    let outlined_room_count = 0u64
+    let missing_rooms: Vec<MissingRoomReport> = []
+
+    for floor in rooms.floors {
+        let floor_feat = geojson_make_floor_feature(floor, resolved.position_label)
+        try {
+            writer.push(floor_feat)?
+        } catch {
+            e => fail GeoJsonExportError.GeoJson(e)
+        }
+        floor_count += 1u64
+
+        for room in floor.rooms {
+            geojson_push_room(
+                mut writer,
+                room,
+                resolved,
+                mut room_count,
+                mut outlined_room_count,
+                mut missing_rooms,
+            )?
+        }
+    }
+
+    for room in rooms.unfloored_rooms {
+        geojson_push_room(
+            mut writer,
+            room,
+            resolved,
+            mut room_count,
+            mut outlined_room_count,
+            mut missing_rooms,
+        )?
+    }
+
+    let geojson = try {
+        writer.finish()?
+    } catch {
+        e => fail GeoJsonExportError.GeoJson(e)
+    }
+
+    GeoJsonExport {
+        geojson,
+        floor_count,
+        room_count,
+        outlined_room_count,
+        missing_rooms,
+        position_label: resolved.position_label,
+        map_crs_name: resolved.map_crs_name,
+        map_crs_datum: resolved.map_crs_datum,
+    }
+}
+
+// --- Internal coordinate projector & GeoJSON builders ---
+
+priv enum ResolvedProjectorKind {
+    MapConv {
+        eastings: f64
+        northings: f64
+        x_axis_abscissa: f64
+        x_axis_ordinate: f64
+        scale: f64
+        factor_x: f64
+        factor_y: f64
+        project_unit_m: f64
+        map_unit_m: f64
+        projection: transfuse.TransverseMercator
+    }
+    CallerSim {
+        transform: transfuse.Similarity2D
+        projection: transfuse.TransverseMercator
+    }
+    Rough {
+        origin_x_m: f64
+        origin_y_m: f64
+        tn_x: f64
+        tn_y: f64
+        projection: transfuse.TransverseMercator
+    }
+}
+
+priv struct ResolvedProjector {
+    kind: ResolvedProjectorKind
+    position_label: str
+    map_crs_name: Option<str>
+    map_crs_datum: Option<str>
+}
+
+priv fn geojson_resolve_projector(
+    file: plasma.StepFile,
+    rooms: BuildingRooms,
+    map_pos: plasma.IfcMapPosition,
+    move avail: AvailablePositions,
+    position: PositionSource,
+) -> ResolvedProjector fails { GeoJsonExportError } {
+    match position {
+        PositionSource.MapConversion { projection } => {
+            let conv = match map_pos.map_conversion {
+                .Some(mc) => mc,
+                .None => {
+                    let desc = describe_available_positions(avail)
+                    fail GeoJsonExportError.MissingMapConversion {
+                        available: avail,
+                        detail: "file has no IFCMAPCONVERSION; available: ${desc}",
+                    }
+                }
+            }
+            if map_pos.model_context is .Some(ctx) {
+                if !ctx.world_coordinate_system_is_plain {
+                    fail GeoJsonExportError.NonPlainWorldCoordinateSystem {
+                        context_id: ctx.id,
+                        world_coordinate_system_id: ctx.world_coordinate_system_id,
+                    }
+                }
+            }
+            let project_unit_m = rooms.metres_per_length_unit
+            let map_unit_m = match conv.target_crs.map_unit_id {
+                .None => project_unit_m,
+                .Some(uid) => {
+                    let u = try {
+                        plasma.ifc_unit_to_si(file, uid)?
+                    } catch {
+                        e => fail GeoJsonExportError.MapUnit {
+                            unit_id: uid,
+                            detail: "failed to read MapUnit #${uid}: ${e.detail}",
+                        }
+                    }
+                    if u.kind != plasma.IfcUnitKind.Length {
+                        fail GeoJsonExportError.MapUnit {
+                            unit_id: uid,
+                            detail: "MapUnit #${uid} is not a LENGTHUNIT",
+                        }
+                    }
+                    u.si_per_unit
+                }
+            }
+            let check = conv.check_scale(project_unit_m, map_unit_m)
+            if !check.fits {
+                fail GeoJsonExportError.MapScaleMismatch {
+                    actual_scale: check.actual_scale,
+                    expected_scale: check.expected_scale,
+                    project_unit_m,
+                    map_unit_m,
+                }
+            }
+            let crs_name = conv.target_crs.name.clone()
+            let crs_datum = conv.target_crs.geodetic_datum.clone()
+            ResolvedProjector {
+                kind: ResolvedProjectorKind.MapConv {
+                    eastings: conv.eastings,
+                    northings: conv.northings,
+                    x_axis_abscissa: conv.x_axis_abscissa,
+                    x_axis_ordinate: conv.x_axis_ordinate,
+                    scale: conv.scale,
+                    factor_x: conv.factor_x,
+                    factor_y: conv.factor_y,
+                    project_unit_m,
+                    map_unit_m,
+                    projection,
+                },
+                position_label: "map_conversion",
+                map_crs_name: crs_name,
+                map_crs_datum: crs_datum,
+            }
+        }
+        PositionSource.Caller { transform, projection } => ResolvedProjector {
+            kind: ResolvedProjectorKind.CallerSim { transform, projection },
+            position_label: "caller",
+            map_crs_name: .None,
+            map_crs_datum: .None,
+        },
+        PositionSource.RoughSite { site_id, ifc2x3_longitude } => {
+            if map_pos.sites.len() == 0u64 {
+                let desc = describe_available_positions(avail)
+                fail GeoJsonExportError.MissingSitePosition {
+                    available: avail,
+                    detail: "file has no IFCSITE with RefLatitude/RefLongitude; available: ${desc}",
+                }
+            }
+            let selected = match site_id {
+                .Some(want_id) => {
+                    let found: Option<plasma.IfcSitePosition> = .None
+                    for s in map_pos.sites {
+                        if s.site_id == want_id {
+                            found = .Some(s)
+                            break
+                        }
+                    }
+                    match found {
+                        .Some(s) => s,
+                        .None => fail GeoJsonExportError.SiteNotFound { site_id: want_id },
+                    }
+                }
+                .None => {
+                    if map_pos.sites.len() > 1u64 {
+                        fail GeoJsonExportError.AmbiguousSites { site_ids: avail.site_ids.clone() }
+                    }
+                    map_pos.sites[0u64]
+                }
+            }
+
+            let site_lon = if rooms.version == plasma.IfcVersion.Ifc2x3 {
+                match ifc2x3_longitude {
+                    .None => fail GeoJsonExportError.Ifc2x3LongitudeSignRequired,
+                    .Some(Ifc2x3LongitudeSign.EastPositive) => selected.longitude_deg,
+                    .Some(Ifc2x3LongitudeSign.WestPositive) => -selected.longitude_deg,
+                }
+            } else {
+                selected.longitude_deg
+            }
+
+            let tm = try {
+                transfuse.TransverseMercator.new(transfuse.TransverseMercatorParams {
+                    ellipsoid: transfuse.Ellipsoid.wgs84(),
+                    origin_lat_deg: selected.latitude_deg,
+                    origin_lon_deg: site_lon,
+                    scale_factor: 1.0,
+                    false_easting_m: 0.0,
+                    false_northing_m: 0.0,
+                })?
+            } catch {
+                e => fail GeoJsonExportError.Projection(e)
+            }
+
+            let m_per_unit = rooms.metres_per_length_unit
+            let origin_x_m = 0.0
+            let origin_y_m = 0.0
+            if selected.placement_id is .Some(pid) {
+                let t = try {
+                    plasma.read_ifc_local_placement(file, pid)?
+                } catch {
+                    e => fail GeoJsonExportError.SitePlacement {
+                        site_id: selected.site_id,
+                        error: e,
+                    }
+                }
+                let o = t.apply_point(plasma.IfcVec3 { x: 0.0, y: 0.0, z: 0.0 })
+                origin_x_m = o.x * m_per_unit
+                origin_y_m = o.y * m_per_unit
+            }
+
+            let tn_x = 0.0
+            let tn_y = 1.0
+            if map_pos.model_context is .Some(ctx) {
+                tn_x = ctx.true_north.x
+                tn_y = ctx.true_north.y
+            }
+
+            ResolvedProjector {
+                kind: ResolvedProjectorKind.Rough {
+                    origin_x_m,
+                    origin_y_m,
+                    tn_x,
+                    tn_y,
+                    projection: tm,
+                },
+                position_label: "rough",
+                map_crs_name: .None,
+                map_crs_datum: .None,
+            }
+        }
+    }
+}
+
+priv fn geojson_project_point(
+    proj: ResolvedProjector,
+    pt: RoomPoint2D,
+) -> plasma.Coord fails { GeoJsonExportError } {
+    let geo = match proj.kind {
+        ResolvedProjectorKind.MapConv {
+            eastings,
+            northings,
+            x_axis_abscissa,
+            x_axis_ordinate,
+            scale,
+            factor_x,
+            factor_y,
+            project_unit_m,
+            map_unit_m,
+            projection,
+        } => {
+            let x_file = pt.x_m / project_unit_m
+            let y_file = pt.y_m / project_unit_m
+            let sx = x_file * scale * factor_x
+            let sy = y_file * scale * factor_y
+            let easting_m = (eastings + x_axis_abscissa * sx - x_axis_ordinate * sy) * map_unit_m
+            let northing_m = (northings + x_axis_ordinate * sx + x_axis_abscissa * sy) * map_unit_m
+            try {
+                projection.inverse(transfuse.projected_2d(easting_m, northing_m))?
+            } catch {
+                e => fail GeoJsonExportError.Projection(e)
+            }
+        }
+        ResolvedProjectorKind.CallerSim { transform, projection } => {
+            let mapped = transform.apply(transfuse.projected_2d(pt.x_m, pt.y_m))
+            try {
+                projection.inverse(mapped)?
+            } catch {
+                e => fail GeoJsonExportError.Projection(e)
+            }
+        }
+        ResolvedProjectorKind.Rough { origin_x_m, origin_y_m, tn_x, tn_y, projection } => {
+            let dx_m = pt.x_m - origin_x_m
+            let dy_m = pt.y_m - origin_y_m
+            let easting_m = dx_m * tn_y - dy_m * tn_x
+            let northing_m = dx_m * tn_x + dy_m * tn_y
+            try {
+                projection.inverse(transfuse.projected_2d(easting_m, northing_m))?
+            } catch {
+                e => fail GeoJsonExportError.Projection(e)
+            }
+        }
+    }
+    plasma.coord_xy(geo.lon_deg, geo.lat_deg)
+}
+
+priv fn geojson_project_ring(
+    proj: ResolvedProjector,
+    ring: [RoomPoint2D],
+) -> Vec<plasma.Coord> fails { GeoJsonExportError } {
+    let n = ring.len()
+    let out = Vec.with_capacity<plasma.Coord>(n)
+    if n == 0u64 {
+        return out
+    }
+    for i in 0u64..n {
+        // Ensure exact bitwise closure: last coordinate copies first when input ring is closed.
+        if i + 1u64 == n && n >= 2u64 && ring[i] == ring[0u64] {
+            out.push(out[0u64])
+        } else {
+            out.push(geojson_project_point(proj, ring[i])?)
+        }
+    }
+    out
+}
+
+priv fn geojson_project_polygon(
+    proj: ResolvedProjector,
+    poly: RoomPolygon2D,
+) -> Vec<Vec<plasma.Coord>> fails { GeoJsonExportError } {
+    let rings = Vec.with_capacity<Vec<plasma.Coord>>(1u64 + poly.holes.len())
+    rings.push(geojson_project_ring(proj, poly.outer.view_of())?)
+    for h in poly.holes {
+        rings.push(geojson_project_ring(proj, h.view_of())?)
+    }
+    rings
+}
+
+priv fn geojson_opt_str_value(v: Option<str>) -> plasma.GeoJsonValue {
+    match v {
+        .Some(s) => plasma.GeoJsonValue.Text(s.clone()),
+        .None => plasma.GeoJsonValue.Null,
+    }
+}
+
+priv fn geojson_opt_num_value(v: Option<f64>) -> plasma.GeoJsonValue {
+    match v {
+        .Some(x) => plasma.GeoJsonValue.Number(x),
+        .None => plasma.GeoJsonValue.Null,
+    }
+}
+
+priv fn geojson_make_floor_feature(floor: Floor, position_label: str) -> plasma.GeoJsonFeature {
+    let props: Vec<plasma.GeoJsonProperty> = [
+        plasma.GeoJsonProperty { name: "kind", value: plasma.GeoJsonValue.Text("floor") },
+        plasma.GeoJsonProperty { name: "name", value: geojson_opt_str_value(floor.name) },
+        plasma.GeoJsonProperty { name: "long_name", value: geojson_opt_str_value(floor.long_name) },
+        plasma.GeoJsonProperty { name: "elevation_m", value: geojson_opt_num_value(floor.elevation_m) },
+        plasma.GeoJsonProperty { name: "position", value: plasma.GeoJsonValue.Text(position_label.clone()) },
+    ]
+    plasma.GeoJsonFeature {
+        id: .Some(plasma.GeoJsonId.Text(floor.global_id.clone())),
+        geometry: .None,
+        properties: props,
+    }
+}
+
+priv fn geojson_outline_kind_label(kind: plasma.IfcOutlineKind) -> str {
+    match kind {
+        plasma.IfcOutlineKind.Footprint => "footprint",
+        plasma.IfcOutlineKind.Body => "body",
+        plasma.IfcOutlineKind.Uncut => "uncut",
+    }
+}
+
+priv fn geojson_push_room(
+    mut writer: plasma.GeoJsonCollectionWriter,
+    room: Room,
+    proj: ResolvedProjector,
+    mut room_count: u64,
+    mut outlined_room_count: u64,
+    mut missing_rooms: Vec<MissingRoomReport>,
+) -> () fails { GeoJsonExportError } {
+    let geom: Option<plasma.WkbGeometry> = .None
+    let elev_val = plasma.GeoJsonValue.Null
+    let outline_label = ""
+
+    match room.shape {
+        RoomShape.Outline(o) => {
+            elev_val = plasma.GeoJsonValue.Number(o.lowest_height_m)
+            outline_label = geojson_outline_kind_label(o.kind)
+            if o.polygons.len() == 1u64 {
+                let rings = geojson_project_polygon(proj, o.polygons[0u64])?
+                geom = .Some(plasma.WkbGeometry {
+                    dims: plasma.Dimensions.Xy,
+                    srid: .None,
+                    shape: plasma.WkbShape.Polygon(rings),
+                })
+                outlined_room_count += 1u64
+            } else if o.polygons.len() > 1u64 {
+                let polys = Vec.with_capacity<Vec<Vec<plasma.Coord>>>(o.polygons.len())
+                for poly in o.polygons {
+                    polys.push(geojson_project_polygon(proj, poly)?)
+                }
+                geom = .Some(plasma.WkbGeometry {
+                    dims: plasma.Dimensions.Xy,
+                    srid: .None,
+                    shape: plasma.WkbShape.MultiPolygon(polys),
+                })
+                outlined_room_count += 1u64
+            } else {
+                outline_label = "empty_outline"
+                missing_rooms.push(MissingRoomReport {
+                    id: room.id,
+                    global_id: room.global_id.clone(),
+                    name: room.name.clone(),
+                    floor_id: room.floor_id.clone(),
+                    reason: "empty_outline",
+                })
+            }
+        }
+        RoomShape.Missing { reason } => {
+            outline_label = reason.clone()
+            missing_rooms.push(MissingRoomReport {
+                id: room.id,
+                global_id: room.global_id.clone(),
+                name: room.name.clone(),
+                floor_id: room.floor_id.clone(),
+                reason: reason.clone(),
+            })
+        }
+    }
+
+    let props: Vec<plasma.GeoJsonProperty> = [
+        plasma.GeoJsonProperty { name: "kind", value: plasma.GeoJsonValue.Text("room") },
+        plasma.GeoJsonProperty { name: "name", value: geojson_opt_str_value(room.name) },
+        plasma.GeoJsonProperty { name: "long_name", value: geojson_opt_str_value(room.long_name) },
+        plasma.GeoJsonProperty { name: "elevation_m", value: elev_val },
+        plasma.GeoJsonProperty { name: "floor_id", value: geojson_opt_str_value(room.floor_id) },
+        plasma.GeoJsonProperty { name: "outline", value: plasma.GeoJsonValue.Text(outline_label) },
+        plasma.GeoJsonProperty { name: "position", value: plasma.GeoJsonValue.Text(proj.position_label.clone()) },
+    ]
+    let feat = plasma.GeoJsonFeature {
+        id: .Some(plasma.GeoJsonId.Text(room.global_id.clone())),
+        geometry: geom,
+        properties: props,
+    }
+    try {
+        writer.push(feat)?
+    } catch {
+        e => fail GeoJsonExportError.GeoJson(e)
+    }
+    room_count += 1u64
+}

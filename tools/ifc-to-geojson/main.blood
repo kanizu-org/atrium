@@ -1,0 +1,397 @@
+namespace ifc_to_geojson
+
+// Command-line tool that converts an IFC file's floors and rooms into RFC 7946 GeoJSON.
+//
+// Reads one IFC file, writes GeoJSON to stdout (or `-o FILE`), and writes the grid's CRS/datum,
+// feature counts, and every room left without an outline (with its reason) to stderr.
+//
+// Never makes up a place: picks WGS84 UTM automatically for EPSG:32601-32660 and 32701-32760,
+// accepts explicit transverse Mercator parameters (`--tmerc`) or similarity alignment
+// (`--similarity`) for other grids, and requires `--rough` to use rough IFCSITE lat/lon placement.
+
+@derive(Eq, Show)
+pub enum CliError {
+    Usage(str)
+    Io(str)
+    Step(plasma.StepError)
+    MapPos(plasma.IfcMapError)
+    Export(atrium.GeoJsonExportError)
+    Projection(str)
+}
+
+priv struct CliArgs {
+    show_help: bool
+    input_path: Option<str>
+    output_path: Option<str>
+    decimals: u8
+    sagitta_m: f64
+    rough: bool
+    site_id: Option<u64>
+    ifc2x3_lon: Option<atrium.Ifc2x3LongitudeSign>
+    epsg: Option<u32>
+    tmerc: Option<transfuse.TransverseMercatorParams>
+    similarity: Option<transfuse.Similarity2D>
+}
+
+priv fn cli_help_text() -> str {
+    "Usage: ifc-to-geojson [OPTIONS] <INPUT.ifc>\n\nConvert IFC floors and rooms into RFC 7946 GeoJSON (WGS84 longitude, latitude).\nWrites GeoJSON to stdout (or -o FILE) and writes CRS/datum info, counts, and any\nrooms left without an outline to stderr.\n\nOptions:\n  -h, --help                 Show this help text\n  -o, --output <FILE>        Write GeoJSON to FILE instead of stdout\n  --decimals <0..15>         Coordinate decimal places (default: 9; 6 is ~10 cm)\n  --sagitta <METRES>         Max circular-arc deviation in metres (default: 0.01)\n  --epsg <CODE>              WGS84 UTM EPSG code (32601..32660 or 32701..32760)\n  --tmerc <A,INV_F,LAT0,LON0,K0,FE,FN>\n                             Transverse Mercator parameters (metres & decimal degrees):\n                             semi_major_m,inv_flattening,origin_lat,origin_lon,scale,false_e,false_n\n  --similarity <TX,TY,ROT_RAD,SCALE>\n                             Caller 2D similarity transform (project metres -> map metres);\n                             must be paired with --epsg or --tmerc\n  --rough                    Use rough IFCSITE RefLatitude/RefLongitude + TrueNorth placement\n  --site-id <ID>             STEP record #id of IFCSITE when multiple sites carry lat/lon\n  --ifc2x3-lon <east|west>   Longitude positive direction for rough placement on IFC2X3 files\n\nPositioning:\n  Without --rough or --similarity, uses the file's IFCMAPCONVERSION. WGS84 UTM codes\n  EPSG:32601-32660 and EPSG:32701-32760 are picked automatically via UtmZone.from_wgs84_epsg;\n  for any other projected grid pass --tmerc. A file without a map conversion fails and lists\n  what position records it does contain unless you pass --rough or --similarity.\n\nDatum note:\n  transfuse never shifts between datums, whereas RFC 7946 GeoJSON expects WGS84. For a grid\n  on another datum, output coordinates differ from WGS84 by the datum shift (well under a\n  metre for many modern datums, around 100 m for others such as the British National Grid).\n"
+}
+
+priv fn cli_parse_csv_f64s(raw: str, expected: u64, flag: str) -> Vec<f64> fails { CliError } {
+    let parts = raw.split(",")
+    if parts.len() != expected {
+        fail CliError.Usage("${flag} expects ${expected} comma-separated numbers, got ${parts.len()}")
+    }
+    let out = Vec.with_capacity<f64>(expected)
+    for part in parts {
+        let v = try {
+            std.num.parse_f64(part.trim())?
+        } catch {
+            _ => fail CliError.Usage("${flag}: invalid number '${part}'")
+        }
+        if !v.is_finite() {
+            fail CliError.Usage("${flag}: number must be finite")
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn cli_parse_args(argv: [str]) -> CliArgs fails { CliError } {
+    let show_help = false
+    let input_path: Option<str> = .None
+    let output_path: Option<str> = .None
+    let decimals = 9u8
+    let sagitta_m = 0.01
+    let rough = false
+    let site_id: Option<u64> = .None
+    let ifc2x3_lon: Option<atrium.Ifc2x3LongitudeSign> = .None
+    let epsg: Option<u32> = .None
+    let tmerc: Option<transfuse.TransverseMercatorParams> = .None
+    let similarity: Option<transfuse.Similarity2D> = .None
+
+    let i = 0u64
+    let n = argv.len()
+    while i < n {
+        let arg = argv[i]
+        if arg == "-h" || arg == "--help" {
+            show_help = true
+            i += 1u64
+        } else if arg == "-o" || arg == "--output" {
+            if i + 1u64 >= n {
+                fail CliError.Usage("${arg} requires a file path")
+            }
+            output_path = .Some(argv[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--decimals" {
+            if i + 1u64 >= n {
+                fail CliError.Usage("--decimals requires an integer 0..15")
+            }
+            let d = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => fail CliError.Usage("--decimals must be an integer 0..15")
+            }
+            if d > 15u64 {
+                fail CliError.Usage("--decimals must be in 0..15")
+            }
+            decimals = d.to_u8()
+            i += 2u64
+        } else if arg == "--sagitta" {
+            if i + 1u64 >= n {
+                fail CliError.Usage("--sagitta requires a positive distance in metres")
+            }
+            let s = try {
+                std.num.parse_f64(argv[i + 1u64])?
+            } catch {
+                _ => fail CliError.Usage("--sagitta must be a finite positive number")
+            }
+            if !s.is_finite() || s <= 0.0 {
+                fail CliError.Usage("--sagitta must be finite and > 0")
+            }
+            sagitta_m = s
+            i += 2u64
+        } else if arg == "--rough" {
+            rough = true
+            i += 1u64
+        } else if arg == "--site-id" {
+            if i + 1u64 >= n {
+                fail CliError.Usage("--site-id requires a STEP record id")
+            }
+            let sid = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => fail CliError.Usage("--site-id must be an unsigned integer")
+            }
+            site_id = .Some(sid)
+            i += 2u64
+        } else if arg == "--ifc2x3-lon" {
+            if i + 1u64 >= n {
+                fail CliError.Usage("--ifc2x3-lon requires 'east' or 'west'")
+            }
+            let v = argv[i + 1u64]
+            if v == "east" {
+                ifc2x3_lon = .Some(atrium.Ifc2x3LongitudeSign.EastPositive)
+            } else if v == "west" {
+                ifc2x3_lon = .Some(atrium.Ifc2x3LongitudeSign.WestPositive)
+            } else {
+                fail CliError.Usage("--ifc2x3-lon must be 'east' or 'west', got '${v}'")
+            }
+            i += 2u64
+        } else if arg == "--epsg" {
+            if i + 1u64 >= n {
+                fail CliError.Usage("--epsg requires an EPSG code (32601..32660 or 32701..32760)")
+            }
+            let code = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => fail CliError.Usage("--epsg must be a numeric EPSG code")
+            }
+            if code > 4294967295u64 {
+                fail CliError.Usage("--epsg value out of range")
+            }
+            epsg = .Some(code.to_u32())
+            i += 2u64
+        } else if arg == "--tmerc" {
+            if i + 1u64 >= n {
+                fail CliError.Usage("--tmerc requires 7 comma-separated numbers")
+            }
+            let vals = cli_parse_csv_f64s(argv[i + 1u64], 7u64, "--tmerc")?
+            let ell = try {
+                transfuse.Ellipsoid.new(vals[0u64], vals[1u64])?
+            } catch {
+                _ => fail CliError.Usage("--tmerc: invalid ellipsoid parameters")
+            }
+            tmerc = .Some(transfuse.TransverseMercatorParams {
+                ellipsoid: ell,
+                origin_lat_deg: vals[2u64],
+                origin_lon_deg: vals[3u64],
+                scale_factor: vals[4u64],
+                false_easting_m: vals[5u64],
+                false_northing_m: vals[6u64],
+            })
+            i += 2u64
+        } else if arg == "--similarity" {
+            if i + 1u64 >= n {
+                fail CliError.Usage("--similarity requires 4 comma-separated numbers: tx,ty,rotation_rad,scale")
+            }
+            let vals = cli_parse_csv_f64s(argv[i + 1u64], 4u64, "--similarity")?
+            if vals[3u64] <= 0.0 {
+                fail CliError.Usage("--similarity scale must be > 0")
+            }
+            similarity = .Some(transfuse.Similarity2D {
+                tx: vals[0u64],
+                ty: vals[1u64],
+                rotation_rad: vals[2u64],
+                scale: vals[3u64],
+            })
+            i += 2u64
+        } else if arg.starts_with("-") {
+            fail CliError.Usage("unknown option '${arg}' (try --help)")
+        } else {
+            if input_path is .Some(_) {
+                fail CliError.Usage("unexpected extra positional argument '${arg}'")
+            }
+            input_path = .Some(arg.clone())
+            i += 1u64
+        }
+    }
+
+    if !show_help {
+        if input_path is .None {
+            fail CliError.Usage("missing input IFC file path (try --help)")
+        }
+        if rough && (similarity is .Some(_) || epsg is .Some(_) || tmerc is .Some(_)) {
+            fail CliError.Usage("--rough cannot be combined with --similarity, --epsg, or --tmerc")
+        }
+        if epsg is .Some(_) && tmerc is .Some(_) {
+            fail CliError.Usage("specify at most one of --epsg or --tmerc")
+        }
+        if similarity is .Some(_) && epsg is .None && tmerc is .None {
+            fail CliError.Usage("--similarity requires --epsg or --tmerc")
+        }
+    }
+
+    CliArgs {
+        show_help,
+        input_path,
+        output_path,
+        decimals,
+        sagitta_m,
+        rough,
+        site_id,
+        ifc2x3_lon,
+        epsg,
+        tmerc,
+        similarity,
+    }
+}
+
+priv fn cli_build_explicit_projection(
+    epsg: Option<u32>,
+    tmerc: Option<transfuse.TransverseMercatorParams>,
+) -> Option<transfuse.TransverseMercator> fails { CliError } {
+    if epsg is .Some(code) {
+        let u = try {
+            transfuse.UtmZone.from_wgs84_epsg(code)?
+        } catch {
+            _ => fail CliError.Projection("EPSG:${code} is not a WGS84 UTM zone (32601..32660 or 32701..32760); pass --tmerc instead")
+        }
+        return .Some(u.projection())
+    }
+    if tmerc is .Some(params) {
+        let tm = try {
+            transfuse.TransverseMercator.new(params)?
+        } catch {
+            e => fail CliError.Projection("invalid --tmerc parameters: ${std.text.show(e)}")
+        }
+        return .Some(tm)
+    }
+    .None
+}
+
+priv fn cli_resolve_position(
+    args: CliArgs,
+    map_pos: plasma.IfcMapPosition,
+) -> atrium.PositionSource fails { CliError } {
+    if args.rough {
+        return atrium.PositionSource.RoughSite {
+            site_id: args.site_id,
+            ifc2x3_longitude: args.ifc2x3_lon,
+        }
+    }
+
+    let explicit_proj = cli_build_explicit_projection(args.epsg, args.tmerc)?
+
+    if args.similarity is .Some(sim) {
+        let proj = explicit_proj ?? {
+            fail CliError.Usage("--similarity requires --epsg or --tmerc")
+        }
+        return atrium.PositionSource.Caller {
+            transform: sim,
+            projection: proj,
+        }
+    }
+
+    // Default mode: use file's IFCMAPCONVERSION (never fall back to rough site placement silently).
+    let avail = atrium.summarize_available_positions(map_pos)
+    let mc = match map_pos.map_conversion {
+        .Some(c) => c,
+        .None => {
+            let desc = atrium.describe_available_positions(avail)
+            fail CliError.Projection(
+                "file has no IFCMAPCONVERSION; available: ${desc}. Pass --rough (for IFCSITE lat/lon) or --similarity with --epsg/--tmerc."
+            )
+        }
+    }
+
+    let proj = match explicit_proj {
+        .Some(p) => p,
+        .None => match mc.target_crs.epsg_code {
+            .Some(code) => {
+                let u = try {
+                    transfuse.UtmZone.from_wgs84_epsg(code)?
+                } catch {
+                    _ => {
+                        let crs_label = mc.target_crs.name ?? "EPSG:${code}"
+                        let datum_label = mc.target_crs.geodetic_datum ?? "<unspecified>"
+                        fail CliError.Projection(
+                            "map conversion CRS '${crs_label}' (datum: ${datum_label}) is not WGS84 UTM (EPSG:32601..32660 / 32701..32760); pass --tmerc parameters"
+                        )
+                    }
+                }
+                u.projection()
+            }
+            .None => {
+                let crs_label = mc.target_crs.name ?? "<unnamed>"
+                let datum_label = mc.target_crs.geodetic_datum ?? "<unspecified>"
+                fail CliError.Projection(
+                    "map conversion CRS '${crs_label}' (datum: ${datum_label}) has no WGS84 UTM EPSG code; pass --tmerc parameters"
+                )
+            }
+        },
+    }
+
+    atrium.PositionSource.MapConversion { projection: proj }
+}
+
+priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let args = cli_parse_args(argv)?
+    if args.show_help {
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str(cli_help_text()).view_of())?
+        } catch {
+            e => fail CliError.Io("stdout write failed: ${std.text.show(e)}")
+        }
+        return
+    }
+
+    let path = args.input_path ?? ""
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail CliError.Io("failed to read '${path}': ${std.text.show(e)}")
+    }
+
+    let step = try {
+        plasma.read_step(bytes.view_of())?
+    } catch {
+        e => fail CliError.Step(e)
+    }
+
+    let map_pos = try {
+        plasma.read_ifc_map_position(step)?
+    } catch {
+        e => fail CliError.MapPos(e)
+    }
+
+    let pos_source = cli_resolve_position(args, map_pos)?
+
+    let result = try {
+        atrium.ifc_to_geojson(step, args.sagitta_m, pos_source, args.decimals)?
+    } catch {
+        e => fail CliError.Export(e)
+    }
+
+    match args.output_path {
+        .Some(out_path) => {
+            try {
+                std.sys.write_text(out_path, result.geojson)?
+            } catch {
+                e => fail CliError.Io("failed to write '${out_path}': ${std.text.show(e)}")
+            }
+        }
+        .None => {
+            try {
+                std.sys.Stdio.write_out(std.bytes.of_str(result.geojson).view_of())?
+                std.sys.Stdio.write_out(std.bytes.of_str("\n").view_of())?
+            } catch {
+                e => fail CliError.Io("stdout write failed: ${std.text.show(e)}")
+            }
+        }
+    }
+
+    // Write CRS/datum info, counts, and rooms without outlines to stderr.
+    if result.position_label == "map_conversion" {
+        let crs_text = result.map_crs_name ?? "<unnamed>"
+        let datum_text = result.map_crs_datum ?? "<unspecified>"
+        std.sys.Stdio.eprintln("grid: ${crs_text} | datum: ${datum_text}")
+    } else {
+        std.sys.Stdio.eprintln("position: ${result.position_label}")
+    }
+    std.sys.Stdio.eprintln(
+        "floors: ${result.floor_count}, rooms: ${result.room_count}, outlined: ${result.outlined_room_count}, without_outline: ${result.missing_rooms.len()}"
+    )
+    for m in result.missing_rooms {
+        let rname = m.name ?? "<unnamed>"
+        std.sys.Stdio.eprintln("  no outline: #${m.id} ${m.global_id} (${rname}): ${m.reason}")
+    }
+}
+
+/// CLI entry point for `ifc-to-geojson`.
+pub fn main() fails { CliError } {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        cli_run(argv.view_of())?
+    }
+}
