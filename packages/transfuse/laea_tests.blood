@@ -1,0 +1,315 @@
+namespace transfuse
+
+/// A grid on WGS 84 without false easting and northing.
+priv fn laea_plain(origin_lat_deg: f64, origin_lon_deg: f64) -> LambertAzimuthalEqualArea fails { LaeaError } {
+    LambertAzimuthalEqualArea.new(
+        ellipsoid: Ellipsoid.wgs84(),
+        natural_origin_lat_deg: origin_lat_deg,
+        natural_origin_lon_deg: origin_lon_deg,
+        false_easting_m: 0.0,
+        false_northing_m: 0.0,
+    )?
+}
+
+/// ETRS89 / LAEA Europe (EPSG:3035).
+priv fn laea_europe() -> LambertAzimuthalEqualArea fails { LaeaError } {
+    LambertAzimuthalEqualArea.new(
+        ellipsoid: Ellipsoid.grs80(),
+        natural_origin_lat_deg: 52.0,
+        natural_origin_lon_deg: 10.0,
+        false_easting_m: 4321000.0,
+        false_northing_m: 3210000.0,
+    )?
+}
+
+/// Checks one point against PROJ, both ways, with its two scales and its convergence.
+priv fn check_laea_ref(
+    laea: LambertAzimuthalEqualArea,
+    g: GeoCoord,
+    want: ProjectedCoord,
+    ref_parallel_scale: f64,
+    ref_meridian_scale: f64,
+    ref_conv_deg: f64,
+) fails { LaeaError } {
+    let p = laea.forward(g)?
+    assert (p.x - want.x).hypot(p.y - want.y) < 0.0001
+    assert p.z == g.height_m
+    let back = laea.inverse(ProjectedCoord { z: g.height_m, ..want })?
+    assert lcc_ground_m(back, g) < 0.0001
+    assert back.height_m == g.height_m
+
+    // The table has 8 decimals of the convergence and 9 of the scales.
+    let f = laea.factors(g)?
+    assert (f.convergence_deg - ref_conv_deg).abs() < 0.6e-8
+    assert (f.parallel_scale - ref_parallel_scale).abs() < 0.6e-9
+    assert (f.meridian_scale - ref_meridian_scale).abs() < 0.6e-9
+}
+
+test "laea proj 9.8.1 reference grids" {
+    let europe = laea_europe()?
+    check_laea_ref(
+        europe, GeoCoord { lat_deg: 48.8566, lon_deg: 2.3522, height_m: 35.5 },
+        projected_2d(3760771.8648, 2889484.8019), 0.999521988, 1.000480795, -5.82543681,
+    )?
+    check_laea_ref(
+        europe, geo_2d(37.98, 23.73),
+        projected_2d(5528703.9827, 1764368.6100), 1.005308753, 0.994896623, 9.23747470,
+    )?
+    // WGS 84 / NSIDC EASE-Grid 2.0 South and North (EPSG:6932 and EPSG:6931).
+    check_laea_ref(
+        laea_plain(-90.0, 0.0)?, geo_2d(-77.85, 166.67),
+        projected_2d(312255.0815, -1317849.4462), 1.005646932, 0.994384776, -166.67,
+    )?
+    check_laea_ref(
+        laea_plain(90.0, 0.0)?, geo_2d(78.22, 15.65),
+        projected_2d(354263.6483, -1264568.2051), 1.005306775, 0.994721238, 15.65,
+    )?
+}
+
+test "laea at the origin, wherever it is" {
+    for lat0_deg in [-90.0f64, -89.9999999, -23.4, 0.0, 1.0e-9, 52.0, 89.9999999, 90.0] {
+        let laea = LambertAzimuthalEqualArea.new(
+            ellipsoid: Ellipsoid.bessel_1841(),
+            natural_origin_lat_deg: lat0_deg,
+            natural_origin_lon_deg: -70.25,
+            false_easting_m: 400000.0,
+            false_northing_m: -250000.0,
+        )?
+        let p = laea.forward(laea.origin())?
+        assert p.x == laea.false_easting_m()
+        assert p.y == laea.false_northing_m()
+        let g = laea.inverse(p)?
+        assert (g.lat_deg - lat0_deg).abs() < 1.0e-13
+        assert g.lon_deg == -70.25
+        if lat0_deg.abs() < 90.0 {
+            let f = laea.factors(laea.origin())?
+            assert f.convergence_deg.abs() < 1.0e-13
+            assert (f.meridian_scale - 1.0).abs() < 1.0e-14
+            assert (f.parallel_scale - 1.0).abs() < 1.0e-14
+        } else {
+            assert (try laea.factors(laea.origin())).err() == .Some(LaeaError.OutOfRange)
+        }
+    }
+    let europe = laea_europe()?
+    assert europe.ellipsoid().inv_flattening() == 298.257222101
+    assert europe.origin().lat_deg == 52.0 && europe.origin().lon_deg == 10.0
+}
+
+test "laea close to a pole, the equator and the point opposite the origin" {
+    // Expected values from the EPSG formulas in 80 digits. A centimetre from the pole, `qp - q` as
+    // it is printed has only its last digit left.
+    let north = laea_plain(90.0, 0.0)?
+    let p = north.forward(geo_2d(89.9999999, 30.0))?
+    assert (p.x - 0.005584698646).hypot(p.y + 0.009672981801) < 1.0e-11
+    let back = north.inverse(p)?
+    assert (back.lon_deg - 30.0).abs() < 1.0e-12
+    assert (back.lat_deg - 89.9999999).abs() < 1.0e-13
+
+    let q = laea_plain(0.0, -60.0)?.forward(geo_2d(0.5, -179.0))?
+    assert (q.x + 10990567.7329563).hypot(q.y - 108928.6591382) < 1.0e-6
+
+    let grs80 = LaeaParams {
+        ellipsoid: Ellipsoid.grs80(),
+        natural_origin_lat_deg: 89.9999999,
+        natural_origin_lon_deg: 20.0,
+        false_easting_m: 0.0,
+        false_northing_m: 0.0,
+    }
+    let r = LambertAzimuthalEqualArea.new(grs80)?.forward(geo_2d(60.0, 50.0))?
+    assert (r.x - 1654909.7751926).hypot(r.y + 2866387.8025704) < 1.0e-6
+
+    // 7 km from the point opposite the origin, and close to the edge of the map.
+    let far = LambertAzimuthalEqualArea.new(LaeaParams {
+        natural_origin_lat_deg: 40.0,
+        natural_origin_lon_deg: 10.0,
+        ..grs80
+    })?
+    let g = geo_2d(-39.95, -170.05)
+    let s = far.forward(g)?
+    assert (s.x - 7771257.1436082).hypot(s.y - 10095131.7276246) < 1.0e-4
+    assert lcc_ground_m(far.inverse(s)?, g) < 1.0e-4
+}
+
+test "laea the point opposite the origin and the edge of the map" {
+    let cases: [(f64, f64, f64, f64); 6] = [
+        (35.7, 139.7671, -35.7, -40.2329),
+        (-12.3, -77.1, 12.3, 102.9),
+        (0.0, 0.0, 0.0, 180.0),
+        (0.0, 0.0, 0.0, -180.0),
+        (90.0, 0.0, -90.0, 12.0),
+        (-90.0, 0.0, 90.0, -100.0),
+    ]
+    for c in cases {
+        let (lat0_deg, lon0_deg, lat_deg, lon_deg) = c
+        let laea = laea_plain(lat0_deg, lon0_deg)?
+        let opposite = geo_2d(lat_deg, lon_deg)
+        assert (try laea.forward(opposite)).err() == .Some(LaeaError.OutOfRange)
+        assert (try laea.factors(opposite)).err() == .Some(LaeaError.OutOfRange)
+
+        // A metre away there is an answer. All of them lie on the edge, whose radius is `east_radius_m`
+        // and `north_radius_m` twice.
+        let near = laea.forward(geo_2d(lat_deg * (1.0 - 1.0e-7) + 1.0e-7, lon_deg))?
+        let edge = (near.x / laea.east_radius_m).hypot(near.y / laea.north_radius_m)
+        assert (edge - 2.0).abs() < 1.0e-12
+
+        for i in 0u64..12u64 {
+            let (sin_az, cos_az) = (i.to_f64() * 30.0 * DEG_TO_RAD).sin_cos()
+            let x = 2.0 * laea.east_radius_m * sin_az
+            let y = 2.0 * laea.north_radius_m * cos_az
+            let g = laea.inverse(projected_2d(x, y))?
+            assert lcc_ground_m(g, opposite) < 0.5
+            // A millimetre outside.
+            let out = projected_2d(x * (1.0 + 1.0e-10), y * (1.0 + 1.0e-10))
+            assert (try laea.inverse(out)).err() == .Some(LaeaError.OutOfRange)
+        }
+    }
+}
+
+test "laea areas on the map are the areas on the ellipsoid" {
+    let cells: [(LambertAzimuthalEqualArea, AreaCell); 4] = [
+        (laea_europe()?, AreaCell { lat_deg: 48.0, lon_deg: 2.0, area_m2: 8217732076.144 }),
+        (laea_plain(90.0, 0.0)?, AreaCell { lat_deg: 89.0, lon_deg: 0.0, area_m2: 108866681.636 }),
+        (laea_plain(-90.0, 0.0)?, AreaCell { lat_deg: -78.0, lon_deg: 166.0, area_m2: 2698461109.814 }),
+        (laea_plain(0.0, 60.0)?, AreaCell { lat_deg: 0.0, lon_deg: 0.0, area_m2: 12308463893.995 }),
+    ]
+    for c in cells {
+        let side = 250u64
+        let first = c.0.forward(area_cell_corner(c.1, side, 0u64))?
+        let p = first
+        let twice_m2 = 0.0
+        for i in 1u64..4u64 * side {
+            let q = c.0.forward(area_cell_corner(c.1, side, i))?
+            twice_m2 = twice_m2 + twice_area_m2(first, p, q)
+            p = q
+        }
+        assert (0.5 * twice_m2 / c.1.area_m2 - 1.0).abs() < 1.0e-6
+    }
+}
+
+test "laea reports the error for each invalid input" {
+    let good = LaeaParams {
+        ellipsoid: Ellipsoid.wgs84(),
+        natural_origin_lat_deg: -45.0,
+        natural_origin_lon_deg: 170.0,
+        false_easting_m: 0.0,
+        false_northing_m: 0.0,
+    }
+    let cases: [(LaeaParams, LaeaError); 7] = [
+        (LaeaParams { natural_origin_lat_deg: 90.5, ..good }, LaeaError.InvalidGeographicCoord),
+        (LaeaParams { natural_origin_lat_deg: std.f64.NAN, ..good }, LaeaError.NonFiniteInput),
+        (LaeaParams { natural_origin_lat_deg: std.f64.NEG_INFINITY, ..good }, LaeaError.NonFiniteInput),
+        (LaeaParams { natural_origin_lon_deg: -180.5, ..good }, LaeaError.InvalidGeographicCoord),
+        (LaeaParams { natural_origin_lon_deg: std.f64.INFINITY, ..good }, LaeaError.NonFiniteInput),
+        (LaeaParams { false_easting_m: std.f64.INFINITY, ..good }, LaeaError.NonFiniteInput),
+        (LaeaParams { false_northing_m: std.f64.NAN, ..good }, LaeaError.NonFiniteInput),
+    ]
+    for c in cases {
+        assert (try LambertAzimuthalEqualArea.new(c.0)).err() == .Some(c.1)
+    }
+    // The ellipsoid is checked before it gets here.
+    for bad in [(0.0f64, 298.0f64), (-1.0, 298.0), (std.f64.NAN, 298.0), (6378137.0, 2.0), (6378137.0, std.f64.INFINITY)] {
+        assert (try Ellipsoid.new(bad.0, bad.1)).err() == .Some(TmercError.InvalidEllipsoid)
+    }
+
+    let laea = LambertAzimuthalEqualArea.new(good)?
+    for g in [geo_2d(90.5, 0.0), geo_2d(0.0, 180.5)] {
+        assert (try laea.forward(g)).err() == .Some(LaeaError.InvalidGeographicCoord)
+        assert (try laea.factors(g)).err() == .Some(LaeaError.InvalidGeographicCoord)
+    }
+    for g in [geo_2d(std.f64.NAN, 0.0), geo_2d(0.0, std.f64.INFINITY), GeoCoord { height_m: std.f64.NAN, ..geo_2d(0.0, 0.0) }] {
+        assert (try laea.forward(g)).err() == .Some(LaeaError.NonFiniteInput)
+    }
+    assert (try laea.inverse(projected_2d(std.f64.NAN, 0.0))).err() == .Some(LaeaError.NonFiniteInput)
+    assert (try laea.inverse(projected_2d(0.0, std.f64.INFINITY))).err() == .Some(LaeaError.NonFiniteInput)
+    assert (try laea.inverse(projected_2d(1.0e308, -1.0e308))).err() == .Some(LaeaError.OutOfRange)
+    // So small that the division by its radius overflows.
+    let speck = Ellipsoid.new(1.0e-300, 298.0) ?? { assert false; return }
+    let tiny = LambertAzimuthalEqualArea.new(LaeaParams { ellipsoid: speck, ..good })?
+    assert (try tiny.inverse(projected_2d(1.0e100, 1.0e100))).err() == .Some(LaeaError.OutOfRange)
+}
+
+test "laea batch conversions match scalar and do not allocate" {
+    let laea = laea_europe()?
+    let geos: Vec<GeoCoord> = [
+        GeoCoord { lat_deg: 48.8566, lon_deg: 2.3522, height_m: 12.0 },
+        GeoCoord { lat_deg: 37.98, lon_deg: 23.73, height_m: 230.5 },
+        GeoCoord { lat_deg: 52.0, lon_deg: 10.0, height_m: -4.25 },
+    ]
+    let n = geos.len()
+    let projs: Vec<ProjectedCoord> = Vec.filled<ProjectedCoord>(n, projected_2d(0.0, 0.0))
+    let back: Vec<GeoCoord> = Vec.filled<GeoCoord>(n, geo_2d(0.0, 0.0))
+
+    let allocs_before = std.perf.heap_allocs()
+    laea.forward_batch(geos.view_of(), mut projs.slice_mut(0u64, n))?
+    laea.inverse_batch(projs.view_of(), mut back.slice_mut(0u64, n))?
+    assert std.perf.heap_allocs() == allocs_before
+
+    for i in 0u64..n {
+        let p = laea.forward(geos[i])?
+        assert projs[i].x == p.x && projs[i].y == p.y && projs[i].z == p.z
+        assert lcc_ground_m(back[i], geos[i]) < 0.0001
+        assert back[i].height_m == geos[i].height_m
+    }
+
+    let short_err = LaeaError.BufferLengthMismatch { input_len: 3u64, output_len: 2u64 }
+    assert (try laea.forward_batch(geos.view_of(), mut projs.slice_mut(0u64, 2u64))).err() == .Some(short_err)
+    assert (try laea.inverse_batch(projs.view_of(), mut back.slice_mut(0u64, 2u64))).err() == .Some(short_err)
+}
+
+test "laea property roundtrip and factors on the whole map up to 5 deg from its edge" (seed: u64) {
+    let rng = std.rand.seeded(seed ^ 0xA43_1AEA_2026u64)
+    let flat = Ellipsoid.new(6378137.0, 5.0) ?? { assert false; return }
+    for ell in [Ellipsoid.grs80(), Ellipsoid.airy_1830(), flat] {
+        for grid_idx in 0u64..24u64 {
+            let lat0_deg = match grid_idx {
+                0 => 90.0,
+                1 => -90.0,
+                2 => 0.0,
+                _ => (rng.unit() * 2.0 - 1.0) * 90.0,
+            }
+            let laea = LambertAzimuthalEqualArea.new(
+                ellipsoid: ell,
+                natural_origin_lat_deg: lat0_deg,
+                natural_origin_lon_deg: (rng.unit() * 2.0 - 1.0) * 180.0,
+                false_easting_m: (rng.unit() * 2.0 - 1.0) * 5000000.0,
+                false_northing_m: (rng.unit() * 2.0 - 1.0) * 10000000.0,
+            )?
+            for _ in 0u64..40u64 {
+                let g = GeoCoord {
+                    lat_deg: (rng.unit() * 2.0 - 1.0) * 89.9,
+                    lon_deg: (rng.unit() * 2.0 - 1.0) * 180.0,
+                    height_m: (rng.unit() * 2.0 - 1.0) * 4000.0,
+                }
+                if laea_point(laea, g)?.one_plus_cos_c < 1.0 - (5.0 * DEG_TO_RAD).cos() {
+                    continue
+                }
+                let p = laea.forward(g)?
+                let back = laea.inverse(p)?
+                assert lcc_ground_m(back, g) < 0.0001
+                assert back.height_m == g.height_m
+                assert back.lon_deg > -180.0 && back.lon_deg <= 180.0
+
+                // The factors say how a metre to the north and one to the east land on the grid, and
+                // a square metre stays one.
+                let f = laea.factors(g)?
+                let step_deg = 0.0001
+                let a = laea.forward(geo_2d(g.lat_deg - step_deg, g.lon_deg))?
+                let b = laea.forward(geo_2d(g.lat_deg + step_deg, g.lon_deg))?
+                let c = laea.forward(geo_2d(g.lat_deg, wrap_delta_lon_deg(g.lon_deg - step_deg)))?
+                let d = laea.forward(geo_2d(g.lat_deg, wrap_delta_lon_deg(g.lon_deg + step_deg)))?
+                let sin_lat = (g.lat_deg * DEG_TO_RAD).sin()
+                let w = authalic_w(laea.authalic.e, sin_lat)
+                let step_m = 2.0 * step_deg * DEG_TO_RAD * ell.a_m / w.sqrt()
+                let north_m = step_m * (1.0 - laea.authalic.e * laea.authalic.e) / w
+                let east_m = step_m * (g.lat_deg * DEG_TO_RAD).cos()
+                assert ((b.x - a.x).hypot(b.y - a.y) / north_m / f.meridian_scale - 1.0).abs() < 1.0e-6
+                assert ((d.x - c.x).hypot(d.y - c.y) / east_m / f.parallel_scale - 1.0).abs() < 1.0e-6
+                let turn_deg = -(b.x - a.x).atan2(b.y - a.y) * RAD_TO_DEG - f.convergence_deg
+                assert wrap_delta_lon_deg(turn_deg).abs() < 0.0001
+                let area = (d.x - c.x) * (b.y - a.y) - (b.x - a.x) * (d.y - c.y)
+                assert (area / (north_m * east_m) - 1.0).abs() < 1.0e-6
+                assert f.meridian_scale * f.parallel_scale > 1.0 - 1.0e-12
+            }
+        }
+    }
+}
