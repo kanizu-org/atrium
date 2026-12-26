@@ -81,3 +81,12 @@ test "ifc-to-geojson says when it reads names in another encoding" {
     assert quote.note.contains("1 text(s) in the file have codes that are no letters")
     assert quote.bytes.len() == 0u64
 }
+
+test "ifc-to-geojson joins on a grid of 1 mm unless told otherwise" {
+    assert cli_parse_args(["in.ifc"])?.grid_m == 0.001
+    assert cli_parse_args(["in.ifc", "--grid", "0.05"])?.grid_m == 0.05
+    for bad in ["0", "-1", "wide"] {
+        assert (try cli_parse_args(["in.ifc", "--grid", bad.clone()])).err() is .Some(CliError.Usage(_))
+    }
+    assert (try cli_parse_args(["in.ifc", "--grid"])).err() is .Some(CliError.Usage(_))
+}

@@ -1,0 +1,244 @@
+namespace atrium
+
+// Tests for `outlines.blood` and the floors of `rooms.blood`, on made-up buildings whose outlines
+// were worked out by hand.
+
+const OUTLINE_TEST_MILLIMETRES: str = "#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);"
+const OUTLINE_TEST_FEET: str = "#1=IFCCONVERSIONBASEDUNIT(#6,.LENGTHUNIT.,'FOOT',#7);#6=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);#7=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(0.3048),#8);#8=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);"
+
+// A building with one storey, `#13`. `storey_shape` and `records` are the test's own.
+priv fn outline_test_file(schema: str, unit: str, storey_shape: str, records: str) -> plasma.StepFile fails { plasma.StepError } {
+    let text = "ISO-10303-21;HEADER;FILE_SCHEMA(('${schema}'));ENDSEC;DATA;${unit}
+#2=IFCUNITASSIGNMENT((#1));
+#3=IFCCARTESIANPOINT((0.,0.,0.));
+#4=IFCAXIS2PLACEMENT3D(#3,$$,$$);
+#5=IFCGEOMETRICREPRESENTATIONCONTEXT($$,'Model',3,1.E-5,#4,$$);
+#9=IFCDIRECTION((0.,0.,1.));
+#10=IFCPROJECT('P',$$,'P',$$,$$,$$,$$,(#5),#2);
+#11=IFCLOCALPLACEMENT($$,#4);
+#13=IFCBUILDINGSTOREY('F',$$,'Ground',$$,$$,#11,${storey_shape},$$,.ELEMENT.,0.);
+#14=IFCRELAGGREGATES('A',$$,$$,$$,#10,(#13));
+${records}
+ENDSEC;END-ISO-10303-21;"
+    plasma.read_step(std.bytes.of_str(text).view_of())?
+}
+
+// A closed line through corners such as `0.,0. 4.,0. 4.,3.`, as records from `base` on. The line
+// is `#base`.
+priv fn outline_test_line(base: u64, corners: str) -> str {
+    let points = ""
+    let ids = ""
+    let id = base
+    for corner in corners.split(" ") {
+        id += 1u64
+        points.push("#${id}=IFCCARTESIANPOINT((${corner}));")
+        ids.push("#${id},")
+    }
+    "${points}#${base}=IFCPOLYLINE((${ids}#${base + 1u64}));"
+}
+
+// An upright solid on that line, 3 units high, as the shape `#base + 90`.
+priv fn outline_test_solid(base: u64, corners: str) -> str {
+    let line = outline_test_line(base, corners)
+    "${line}#${base + 80u64}=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$$,#${base});#${base + 81u64}=IFCEXTRUDEDAREASOLID(#${base + 80u64},#4,#9,3.);#${base + 82u64}=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#${base + 81u64}));#${base + 90u64}=IFCPRODUCTDEFINITIONSHAPE($$,$$,(#${base + 82u64}));"
+}
+
+priv fn outline_test_slab(id: u64, shape: str, kind: str) -> str {
+    "#${id}=IFCSLAB('S${id}',$$,'Slab ${id}',$$,$$,#11,${shape},$$,${kind});"
+}
+
+priv fn outline_test_room(id: u64, shape: u64) -> str {
+    "#${id}=IFCSPACE('R${id}',$$,'Room ${id}',$$,$$,#11,#${shape},$$,.ELEMENT.,.INTERNAL.,$$);"
+}
+
+priv fn outline_test_contained(ids: str) -> str {
+    "#15=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$,(${ids}),#13);"
+}
+
+priv fn outline_test_rooms(ids: str) -> str {
+    "#16=IFCRELAGGREGATES('B',$$,$$,$$,#13,(${ids}));"
+}
+
+// The shape as `source: ring / hole | ring`, with corners in whole millimetres.
+priv fn outline_test_show(shape: RoomShape) -> str {
+    match shape {
+        RoomShape.Missing { reason } => reason.clone(),
+        RoomShape.Outline(o) => {
+            let out = "${std.text.show(o.source)}:"
+            for i in 0u64..o.polygons.len() {
+                out.push(if i > 0u64 { " |" } else { "" })
+                out.push(outline_test_show_ring(o.polygons[i].outer))
+                for hole in o.polygons[i].holes {
+                    out.push(" /")
+                    out.push(outline_test_show_ring(hole))
+                }
+            }
+            out
+        }
+    }
+}
+
+priv fn outline_test_show_ring(ring: [RoomPoint2D]) -> str {
+    assert ring.len() >= 4u64 && ring[0u64] == ring[ring.len() - 1u64]
+    let out = ""
+    for p in ring[..ring.len() - 1u64] {
+        let x = (p.x_m * 1000.0).round()
+        let y = (p.y_m * 1000.0).round()
+        assert (p.x_m * 1000.0 - x).abs() < 1.0e-6 && (p.y_m * 1000.0 - y).abs() < 1.0e-6
+        out.push(" ${x.to_i64()},${y.to_i64()}")
+    }
+    out
+}
+
+priv fn outline_test_floor(schema: str, unit: str, storey_shape: str, records: str) -> Floor fails { plasma.StepError, RoomsError } {
+    let file = outline_test_file(schema, unit, storey_shape, records)?
+    let building = read_building_rooms(file, 0.01, 0.001)?
+    building.floors[0u64].clone()
+}
+
+test "outline of a floor comes from its own footprint first" {
+    // In feet: 10 by 20 feet, with a slab that is larger.
+    let line = outline_test_line(100u64, "0.,0. 10.,0. 10.,20. 0.,20.")
+    let slab = outline_test_solid(200u64, "0.,0. 30.,0. 30.,30. 0.,30.")
+    let records = "${line}#190=IFCGEOMETRICCURVESET((#100));#191=IFCSHAPEREPRESENTATION(#5,'FootPrint','GeometricCurveSet',(#190));#192=IFCPRODUCTDEFINITIONSHAPE($$,$$,(#191));${slab}${outline_test_slab(300u64, "#290", ".FLOOR.")}${outline_test_contained("#300")}"
+    let floor = outline_test_floor("IFC4", OUTLINE_TEST_FEET, "#192", records)?
+    assert outline_test_show(floor.shape) == "OutlineSource.Footprint: 0,0 3048,0 3048,6096 0,6096"
+    assert floor.unused_shapes.is_empty()
+
+    // A storey whose shape can't be read goes on to its slabs and says so.
+    let broken = "#192=IFCPRODUCTDEFINITIONSHAPE($$,$$,(#191));#191=IFCSHAPEREPRESENTATION(#5,'Body','CSG',(#190));#190=IFCSPHERE(#4,1.);${slab}${outline_test_slab(300u64, "#290", ".FLOOR.")}${outline_test_contained("#300")}"
+    let second = outline_test_floor("IFC4", OUTLINE_TEST_FEET, "#192", broken)?
+    assert outline_test_show(second.shape) == "OutlineSource.Slabs: 0,0 9144,0 9144,9144 0,9144"
+    assert second.unused_shapes.len() == 1u64
+    assert second.unused_shapes[0u64].entity_name == "IFCBUILDINGSTOREY"
+    assert second.unused_shapes[0u64].reason == "unsupported:IFCSPHERE"
+}
+
+test "outline of a floor joins slabs that meet, without roofs and landings" {
+    let shapes = "${outline_test_solid(100u64, "0.,0. 4000.,0. 4000.,3000. 0.,3000.")}${outline_test_solid(200u64, "4000.,0. 6000.,0. 6000.,5000. 4000.,5000.")}${outline_test_solid(300u64, "0.,0. 99000.,0. 99000.,99000. 0.,99000.")}"
+    let slabs = "${outline_test_slab(400u64, "#190", ".FLOOR.")}${outline_test_slab(401u64, "#290", "$$")}${outline_test_slab(402u64, "#390", ".ROOF.")}${outline_test_slab(403u64, "#390", ".LANDING.")}"
+    let rooms = "${outline_test_room(410u64, 390u64)}${outline_test_rooms("#410")}"
+    let floor = outline_test_floor("IFC2X3", OUTLINE_TEST_MILLIMETRES, "$$", "${shapes}${slabs}${rooms}${outline_test_contained("#400,#401,#402,#403,#401,#999")}")?
+    assert outline_test_show(floor.shape) == "OutlineSource.Slabs: 0,0 6000,0 6000,5000 4000,5000 4000,3000 0,3000"
+    assert floor.unused_shapes.is_empty()
+}
+
+test "outline of a floor leaves out slabs that it can't read, and lists them" {
+    let shapes = "${outline_test_solid(100u64, "0.,0. 4000.,0. 4000.,3000. 0.,3000.")}#290=IFCPRODUCTDEFINITIONSHAPE($$,$$,(#291));#291=IFCSHAPEREPRESENTATION(#5,'Body','CSG',(#292));#292=IFCSPHERE(#4,1.);"
+    let bad = "${outline_test_slab(401u64, "#290", ".BASESLAB.")}${outline_test_slab(402u64, "$$", ".FLOOR.")}"
+    let floor = outline_test_floor("IFC4", OUTLINE_TEST_MILLIMETRES, "$$", "${shapes}${outline_test_slab(400u64, "#190", ".FLOOR.")}${bad}${outline_test_contained("#400,#401,#402")}")?
+    assert outline_test_show(floor.shape) == "OutlineSource.Slabs: 0,0 4000,0 4000,3000 0,3000"
+    assert floor.unused_shapes == [
+        UnusedShape { id: 401u64, entity_name: "IFCSLAB", global_id: "S401", name: .Some("Slab 401"), reason: "unsupported:IFCSPHERE" },
+        UnusedShape { id: 402u64, entity_name: "IFCSLAB", global_id: "S402", name: .Some("Slab 402"), reason: "no_representation" },
+    ]
+
+    // With none left, the rooms take over.
+    let rooms = "${outline_test_room(410u64, 190u64)}${outline_test_rooms("#410")}"
+    let second = outline_test_floor("IFC4", OUTLINE_TEST_MILLIMETRES, "$$", "${shapes}${bad}${rooms}${outline_test_contained("#401,#402")}")?
+    assert outline_test_show(second.shape) == "OutlineSource.Rooms: 0,0 4000,0 4000,3000 0,3000"
+    assert second.unused_shapes.len() == 2u64
+}
+
+test "outline of a floor takes a slab in parts" {
+    // In feet, with a slab that has parts and no shape, a part in that slab that has parts too, and
+    // records that name each other as parts.
+    let shapes = "${outline_test_solid(100u64, "0.,0. 10.,0. 10.,10. 0.,10.")}${outline_test_solid(200u64, "10.,0. 20.,0. 20.,10. 10.,10.")}${outline_test_solid(300u64, "0.,20. 10.,20. 10.,30. 0.,30.")}"
+    let slab = "#400=IFCSLABELEMENTEDCASE('E',$$,'Deck',$$,$$,#11,$$,$$,.FLOOR.);"
+    let parts = "#401=IFCBUILDINGELEMENTPART('P1',$$,$$,$$,$$,#11,#190,$$,$$);#402=IFCELEMENTASSEMBLY('P2',$$,$$,$$,$$,#11,$$,$$,$$,$$);#403=IFCPLATE('P3',$$,$$,$$,$$,#11,#290,$$,$$);#404=IFCPLATE('P4',$$,$$,$$,$$,#11,#390,$$,$$);"
+    let ties = "#17=IFCRELAGGREGATES('X',$$,$$,$$,#400,(#401,#402));#18=IFCRELAGGREGATES('Y',$$,$$,$$,#402,(#403,#400));#19=IFCRELAGGREGATES('Z',$$,$$,$$,#402,(#404));"
+    let floor = outline_test_floor("IFC4", OUTLINE_TEST_FEET, "$$", "${shapes}${slab}${parts}${ties}${outline_test_contained("#400")}")?
+    assert outline_test_show(floor.shape) == "OutlineSource.Slabs: 0,0 6096,0 6096,3048 0,3048 | 0,6096 3048,6096 3048,9144 0,9144"
+    assert floor.unused_shapes.is_empty()
+}
+
+test "outline of a floor made of rooms keeps the gaps of the walls" {
+    // Two rooms with a wall of 200 mm between them, a room inside the first, and one on a storey
+    // inside this one.
+    let shapes = "${outline_test_solid(100u64, "0.,0. 4000.,0. 4000.,3000. 0.,3000.")}${outline_test_solid(200u64, "4200.,0. 6000.,0. 6000.,3000. 4200.,3000.")}${outline_test_solid(300u64, "1000.,1000. 2000.,1000. 2000.,2000. 1000.,2000.")}"
+    let rooms = "${outline_test_room(410u64, 190u64)}${outline_test_room(411u64, 290u64)}${outline_test_room(412u64, 390u64)}${outline_test_room(413u64, 390u64)}#414=IFCBUILDINGSTOREY('M',$$,'Mezzanine',$$,$$,#11,$$,$$,.ELEMENT.,2000.);"
+    let ties = "${outline_test_rooms("#410,#411,#414")}#17=IFCRELAGGREGATES('X',$$,$$,$$,#410,(#412));#18=IFCRELAGGREGATES('Y',$$,$$,$$,#414,(#413));"
+    let file = outline_test_file("IFC2X3", OUTLINE_TEST_MILLIMETRES, "$$", "${shapes}${rooms}${ties}")?
+    let building = read_building_rooms(file, 0.01, 0.001)?
+    assert building.floors.len() == 2u64
+    assert outline_test_show(building.floors[0u64].shape) == "OutlineSource.Rooms: 0,0 4000,0 4000,3000 0,3000 | 4200,0 6000,0 6000,3000 4200,3000"
+    assert outline_test_show(building.floors[1u64].shape) == "OutlineSource.Rooms: 1000,1000 2000,1000 2000,2000 1000,2000"
+
+    let empty = outline_test_floor("IFC2X3", OUTLINE_TEST_MILLIMETRES, "$$", "")?
+    assert empty.shape == RoomShape.Missing { reason: "no_slabs_or_rooms" }
+}
+
+test "outline of a mesh is that of the same room as a solid" {
+    // An L in feet, once as a solid and once as a set of faces: floor and ceiling in two halves
+    // each, and one of the upright sides.
+    let solid = outline_test_solid(100u64, "0.,0. 10.,0. 10.,5. 5.,5. 5.,12. 0.,12.")
+    let mesh = "#200=IFCCARTESIANPOINTLIST3D(((0.,0.,1.),(10.,0.,1.),(10.,5.,1.),(5.,5.,1.),(5.,12.,1.),(0.,12.,1.),(0.,5.,1.),(0.,0.,9.),(10.,0.,9.),(10.,5.,9.),(5.,5.,9.),(5.,12.,9.),(0.,12.,9.),(0.,5.,9.)));#201=IFCINDEXEDPOLYGONALFACE((1,2,3,4,7));#202=IFCINDEXEDPOLYGONALFACE((7,4,5,6));#203=IFCINDEXEDPOLYGONALFACE((14,11,10,9,8));#204=IFCINDEXEDPOLYGONALFACE((14,13,12,11));#205=IFCINDEXEDPOLYGONALFACE((1,2,9,8));#206=IFCPOLYGONALFACESET(#200,$$,(#201,#202,#203,#204,#205),$$);#207=IFCSHAPEREPRESENTATION(#5,'Body','Tessellation',(#206));#290=IFCPRODUCTDEFINITIONSHAPE($$,$$,(#207));"
+    let mixed = "#208=IFCSHAPEREPRESENTATION(#5,'Body','Mixed',(#181,#206));#291=IFCPRODUCTDEFINITIONSHAPE($$,$$,(#208));"
+    let rooms = "${outline_test_room(410u64, 190u64)}${outline_test_room(411u64, 290u64)}${outline_test_room(412u64, 291u64)}${outline_test_rooms("#410,#411,#412")}"
+    let floor = outline_test_floor("IFC4", OUTLINE_TEST_FEET, "$$", "${solid}${mesh}${mixed}${rooms}")?
+    let ring = " 0,0 3048,0 3048,1524 1524,1524 1524,3658 0,3658"
+    assert outline_test_show(floor.rooms[0u64].shape) == "OutlineSource.Body:$ring"
+    assert outline_test_show(floor.rooms[1u64].shape) == "OutlineSource.Mesh:$ring"
+    assert floor.rooms[2u64].shape == RoomShape.Missing { reason: "mesh_mixed_with:IFCEXTRUDEDAREASOLID" }
+    if floor.rooms[1u64].shape is RoomShape.Outline(o) {
+        assert (o.lowest_height_m - 0.3048).abs() < 1.0e-12
+    }
+    assert outline_test_show(floor.shape) == "OutlineSource.Rooms:$ring"
+}
+
+test "outline of a room is one valid shape" {
+    // A column that touches the wall in one point, drawn as part of the room's outer line: a ring
+    // that touches itself becomes a ring and a hole. The area is 100 - 2 square metres.
+    let column = outline_test_solid(100u64, "0.,0. 10000.,0. 10000.,10000. 0.,10000. 0.,5000. 1000.,6000. 2000.,5000. 1000.,4000. 0.,5000.")
+    // Two solids that overlap, in one room.
+    let pair = "${outline_test_solid(200u64, "0.,0. 3000.,0. 3000.,2000. 0.,2000.")}${outline_test_solid(300u64, "2000.,1000. 5000.,1000. 5000.,4000. 2000.,4000.")}#500=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#281,#381));#501=IFCPRODUCTDEFINITIONSHAPE($$,$$,(#500));"
+    // Thinner than the grid, once it is on the grid.
+    let sliver = outline_test_solid(600u64, "0.,0. 3000.,0. 3000.,0.2 0.,0.2")
+    let rooms = "${outline_test_room(410u64, 190u64)}${outline_test_room(411u64, 501u64)}${outline_test_room(412u64, 690u64)}${outline_test_rooms("#410,#411,#412")}"
+    let floor = outline_test_floor("IFC4", OUTLINE_TEST_MILLIMETRES, "$$", "${column}${pair}${sliver}${rooms}")?
+    assert outline_test_show(floor.rooms[0u64].shape) == "OutlineSource.Body: 0,0 10000,0 10000,10000 0,10000 / 0,5000 1000,6000 2000,5000 1000,4000"
+    assert outline_test_show(floor.rooms[1u64].shape) == "OutlineSource.Body: 0,0 3000,0 3000,1000 5000,1000 5000,4000 2000,4000 2000,2000 0,2000"
+    assert outline_test_show(floor.rooms[2u64].shape) == "empty_outline"
+}
+
+test "outline joining answers what it can't do" {
+    let square = RoomPolygon2D {
+        outer: [
+            RoomPoint2D { x_m: 0.0, y_m: 0.0 }, RoomPoint2D { x_m: 1.0, y_m: 0.0 }, RoomPoint2D { x_m: 1.0, y_m: 1.0 },
+            RoomPoint2D { x_m: 0.0, y_m: 1.0 }, RoomPoint2D { x_m: 0.0, y_m: 0.0 },
+        ],
+        holes: [],
+    }
+    assert join_polygons([square.clone()], 0.001)? == [square.clone()]
+    assert join_polygons([], 0.001)?.is_empty()
+    assert join_polygons([RoomPolygon2D { outer: [], holes: [] }], 0.001)?.is_empty()
+    assert (try join_polygons([square.clone()], 0.0)).err() == .Some(marrow.UnionError.InvalidGridSize)
+    assert (try join_polygons([square], 1.0e-13)).err() == .Some(marrow.UnionError.InvalidCoordinate)
+
+    let file = outline_test_file("IFC4", OUTLINE_TEST_MILLIMETRES, "$$", "")?
+    let grids: [f64; 4] = [0.0, -1.0, std.f64.INFINITY, std.f64.NAN]
+    for grid in grids {
+        assert (try read_building_rooms(file, 0.01, grid)).err() is .Some(RoomsError.InvalidOptions { .. })
+    }
+}
+
+test "outline of a floor is written to GeoJSON, without holes that rounding closes" {
+    // A slab of 40 by 40 m with a hole of 20 mm, and the floor inside a frame.
+    let line = outline_test_line(100u64, "0.,0. 40000.,0. 40000.,40000. 0.,40000.")
+    let hole = outline_test_line(200u64, "20000.,20000. 20020.,20000. 20020.,20020. 20000.,20020.")
+    let shape = "${line}${hole}#380=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$$,#100,(#200));#381=IFCEXTRUDEDAREASOLID(#380,#4,#9,300.);#382=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#381));#390=IFCPRODUCTDEFINITIONSHAPE($$,$$,(#382));"
+    let bad = outline_test_slab(401u64, "$$", ".FLOOR.")
+    let file = outline_test_file("IFC4", OUTLINE_TEST_MILLIMETRES, "$$", "${shape}${outline_test_slab(400u64, "#390", ".FLOOR.")}${bad}${outline_test_contained("#400,#401")}")?
+    let place = PositionSource.Caller {
+        transform: transfuse.Similarity2D { tx: 500000.0, ty: 0.0, rotation_rad: 0.0, scale: 1.0 },
+        projection: transfuse.UtmZone.from_wgs84_epsg(32631u32)?.projection(),
+    }
+    let fine = ifc_to_geojson(file, 0.01, 0.001, place, 9u8)?
+    assert fine.floor_count == 1u64 && fine.outlined_floor_count == 1u64
+    assert fine.unused_shapes.len() == 1u64 && fine.unused_shapes[0u64].id == 401u64
+    assert fine.geojson.contains("\"outline\":\"slabs\"")
+    assert fine.geojson.contains("]],[[")
+    let coarse = ifc_to_geojson(file, 0.01, 0.001, place, 5u8)?
+    assert coarse.outlined_floor_count == 1u64
+    assert !coarse.geojson.contains("]],[[")
+}
