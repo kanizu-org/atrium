@@ -1,0 +1,337 @@
+namespace transfuse
+
+// Albers equal-area conic projection: EPSG method 9822.
+//
+// Formulas: IOGP Publication 373-7-2 (EPSG Guidance Note 7-2), "Albers Equal Area". It gives the
+// distance from the cone's centre to a parallel as `r = a sqrt(C - n q) / n`. The code works with
+// `t = sqrt(C - n q) = n r / a`, which stays near 1 when the cone is almost a cylinder and its
+// centre is far away, and takes differences of two distances from the difference of their `q`.
+
+// Parallels closer than this (in degrees) to each other's mirror across the equator make no cone.
+const ALBERS_NO_CONE_DEG: f64 = 1.0e-8
+// What rounding does to 1 - sin(beta) in the inverse.
+const ALBERS_ROUNDING: f64 = 1.0e-15
+
+/// Errors returned by Albers equal-area construction and projection operations.
+///
+/// `Ellipsoid.new` checks the ellipsoid itself and fails with `TmercError.InvalidEllipsoid`.
+@derive(Copy, Eq, Show)
+pub enum AlbersError {
+    /// A standard parallel is outside `[-90.0, 90.0]`.
+    InvalidParallel
+    /// The standard parallels are at the same distance on both sides of the equator, or both are
+    /// the equator. That makes a cylinder, not a cone.
+    NoCone
+    /// An input coordinate or projection parameter contains `NaN` or infinity.
+    NonFiniteInput
+    /// Latitude is outside `[-90.0, 90.0]` or longitude is outside `[-180.0, 180.0]`.
+    InvalidGeographicCoord
+    /// The grid position isn't on the map: in the gap that is left when the cone is laid flat, or
+    /// beyond the arc of one of the poles. For `factors`, the poles, where the scales have no value.
+    OutOfRange
+    /// Output buffer length does not match input slice length in a batch conversion.
+    BufferLengthMismatch { input_len: u64, output_len: u64 }
+}
+
+/// Parameters of an Albers equal-area grid (EPSG method 9822).
+///
+/// All angles are in decimal degrees (north and east positive) and all distances are in metres.
+/// The parallels may come in either order, and may be the same one.
+@derive(Copy)
+pub struct AlbersParams {
+    pub ellipsoid: Ellipsoid
+    /// Latitude of false origin (EPSG 8821).
+    pub false_origin_lat_deg: f64
+    /// Longitude of false origin (EPSG 8822).
+    pub false_origin_lon_deg: f64
+    /// Latitude of 1st standard parallel (EPSG 8823).
+    pub first_parallel_deg: f64
+    /// Latitude of 2nd standard parallel (EPSG 8824).
+    pub second_parallel_deg: f64
+    /// Easting at false origin (EPSG 8826), in metres also for a grid in feet.
+    pub false_origin_easting_m: f64
+    /// Northing at false origin (EPSG 8827), in metres also for a grid in feet.
+    pub false_origin_northing_m: f64
+}
+
+/// A validated Albers equal-area conic projection, with its cone computed once.
+///
+/// Projects geographic coordinates (`lat_deg`, `lon_deg` in decimal degrees on the caller's datum)
+/// to planar coordinates (`x = easting`, `y = northing` in metres) and back without shifting datums.
+///
+/// The map holds the whole ellipsoid. The poles are arcs on it, except one that is a standard
+/// parallel itself: that one is a point. Towards an arc the map presses the parallels together, so
+/// the inverse knows the latitude less well there: to about half a metre on the ground at the arc
+/// itself, 2 mm at 100 m from the pole, and 0.01 mm at 10 km.
+pub struct AlbersEqualArea {
+    priv ellipsoid: Ellipsoid
+    priv origin_lat_deg: f64
+    priv origin_lon_deg: f64
+    priv false_easting_m: f64
+    priv false_northing_m: f64
+    priv authalic: Authalic
+    /// `n`, negative when the cone opens to the north.
+    priv cone_constant: f64
+    /// `t` at the pole that is nearer to the cone's centre.
+    priv t_pole: f64
+    /// `t` and the authalic latitude's sine on the parallel through the origin.
+    priv t_origin: f64
+    priv sin_beta_origin: f64
+}
+
+/// Makes a projection from two standard parallels (EPSG method 9822).
+///
+/// Fails on non-finite values (`NonFiniteInput`), parallels beyond a pole (`InvalidParallel`) or that
+/// mirror each other across the equator (`NoCone`), and an invalid false origin
+/// (`InvalidGeographicCoord`).
+pub fn AlbersEqualArea.new(params: AlbersParams) -> AlbersEqualArea fails { AlbersError } {
+    let lat0 = params.false_origin_lat_deg
+    let lon0 = params.false_origin_lon_deg
+    let lat1 = params.first_parallel_deg
+    let lat2 = params.second_parallel_deg
+    if !lat0.is_finite()
+        || !lon0.is_finite()
+        || !lat1.is_finite()
+        || !lat2.is_finite()
+        || !params.false_origin_easting_m.is_finite()
+        || !params.false_origin_northing_m.is_finite()
+    {
+        fail AlbersError.NonFiniteInput
+    }
+    if lat1.abs() > 90.0 || lat2.abs() > 90.0 {
+        fail AlbersError.InvalidParallel
+    }
+    if (lat1 + lat2).abs() < ALBERS_NO_CONE_DEG {
+        fail AlbersError.NoCone
+    }
+    if lat0.abs() > 90.0 || lon0.abs() > 180.0 {
+        fail AlbersError.InvalidGeographicCoord
+    }
+
+    let authalic = authalic_of(params.ellipsoid)
+    let n = albers_cone_constant(authalic, lat1, lat2)
+    // From the parallel nearer to the pole, where the two parts are smallest.
+    let near = authalic_parallel(authalic, if (lat1 - lat2) * n > 0.0 { lat1 } else { lat2 })
+    let t2_pole = near.m * near.m - n.abs() * authalic.q_pole * albers_to_pole(near, n)
+    let origin = authalic_parallel(authalic, lat0)
+    let albers = AlbersEqualArea {
+        ellipsoid: params.ellipsoid,
+        origin_lat_deg: lat0,
+        origin_lon_deg: lon0,
+        false_easting_m: params.false_origin_easting_m,
+        false_northing_m: params.false_origin_northing_m,
+        authalic,
+        cone_constant: n,
+        t_pole: t2_pole.max(0.0).sqrt(),
+        t_origin: 0.0,
+        sin_beta_origin: origin.sin_beta,
+    }
+    albers.t_origin = albers_t(albers, origin)
+    albers
+}
+
+/// Returns the projection's reference ellipsoid.
+pub fn AlbersEqualArea.ellipsoid(albers: AlbersEqualArea) -> Ellipsoid {
+    albers.ellipsoid
+}
+
+/// Returns the false origin (`origin_lat_deg`, `origin_lon_deg`, `height_m = 0.0`).
+pub fn AlbersEqualArea.origin(albers: AlbersEqualArea) -> GeoCoord {
+    GeoCoord {
+        lat_deg: albers.origin_lat_deg,
+        lon_deg: albers.origin_lon_deg,
+        height_m: 0.0,
+    }
+}
+
+/// Returns the easting at the origin in metres.
+pub fn AlbersEqualArea.false_easting_m(albers: AlbersEqualArea) -> f64 {
+    albers.false_easting_m
+}
+
+/// Returns the northing at the origin in metres.
+pub fn AlbersEqualArea.false_northing_m(albers: AlbersEqualArea) -> f64 {
+    albers.false_northing_m
+}
+
+/// Returns the cone constant `n`: degrees of convergence for each degree of longitude from the
+/// origin. Positive when the cone's centre is on the north side, negative on the south side.
+pub fn AlbersEqualArea.cone_constant(albers: AlbersEqualArea) -> f64 {
+    albers.cone_constant
+}
+
+/// Converts geographic coordinates (decimal degrees, caller's datum) to projected grid
+/// coordinates in metres (`x = easting`, `y = northing`). `height_m` passes through into `z`.
+///
+/// Never shifts between datums. Fails on non-finite values and invalid geographic angles.
+pub fn AlbersEqualArea.forward(
+    albers: AlbersEqualArea,
+    coord: GeoCoord,
+) -> ProjectedCoord fails { AlbersError } {
+    let dlon_deg = albers_validate_geo(albers, coord)?
+    let n = albers.cone_constant
+    let a = albers.ellipsoid.a_m
+    let p = authalic_parallel(albers.authalic, coord.lat_deg)
+    let t = albers_t(albers, p)
+    let theta = n * dlon_deg * DEG_TO_RAD
+    let half_sin = (0.5 * theta).sin()
+
+    // r0 - r, over `a`. From the two distances when they are short, and else from the difference in
+    // `q`, which doesn't divide by a small `n`.
+    let t_sum = albers.t_origin + t
+    let inward = if t_sum * t_sum < n.abs() {
+        (albers.t_origin - t) / n
+    } else {
+        albers.authalic.q_pole * (p.sin_beta - albers.sin_beta_origin) / t_sum
+    }
+    ProjectedCoord {
+        x: albers.false_easting_m + a * (t * theta.sin() / n),
+        y: albers.false_northing_m + a * (inward + 2.0 * t * half_sin * half_sin / n),
+        z: coord.height_m,
+    }
+}
+
+/// Converts projected grid coordinates in metres (`x = easting`, `y = northing`) back to
+/// geographic coordinates in decimal degrees on the same ellipsoid/datum. `z` passes through
+/// into `height_m`.
+///
+/// A pole that is a point on the map comes back with the origin's longitude. Fails on non-finite
+/// values, and on positions in the gap that the flat cone leaves open or beyond the arc of a pole
+/// (`OutOfRange`).
+pub fn AlbersEqualArea.inverse(
+    albers: AlbersEqualArea,
+    coord: ProjectedCoord,
+) -> GeoCoord fails { AlbersError } {
+    if !coord.x.is_finite() || !coord.y.is_finite() || !coord.z.is_finite() {
+        fail AlbersError.NonFiniteInput
+    }
+    let n = albers.cone_constant
+    let q_pole = albers.authalic.q_pole
+    let u = (coord.x - albers.false_easting_m) / albers.ellipsoid.a_m
+    let v = (coord.y - albers.false_northing_m) / albers.ellipsoid.a_m
+
+    // EPSG's two arguments of the angle, times n / a. That gives both the sign that they need.
+    let across = n * u
+    let along = albers.t_origin - n * v
+    let t = across.hypot(along)
+    let dlon_rad = across.atan2(along) / n
+    if (dlon_rad.abs() - std.f64.PI) * t > EQUAL_AREA_EDGE {
+        fail AlbersError.OutOfRange
+    }
+
+    // 1 - sin(beta), counted from the pole nearer to the cone's centre. As in `forward`, from the
+    // distance itself when that is short.
+    let to_pole = if t * t < n.abs() {
+        (t - albers.t_pole) * (t + albers.t_pole) / (n.abs() * q_pole)
+    } else {
+        let sin_beta = albers.sin_beta_origin + (2.0 * albers.t_origin * v - n * (u * u + v * v)) / q_pole
+        1.0 - sin_beta.copysign(sin_beta * n)
+    }
+    // This way round, a position too far away for a finite `to_pole` fails too.
+    let slack = 2.0 * t * EQUAL_AREA_EDGE + ALBERS_ROUNDING
+    if !(to_pole > -slack && to_pole < 2.0 + slack) {
+        fail AlbersError.OutOfRange
+    }
+    to_pole = to_pole.clamp(0.0, 2.0)
+    let sin_beta = (1.0 - to_pole) * 1.0f64.copysign(n)
+    let cos_beta = (to_pole * (2.0 - to_pole)).sqrt()
+    let dlon_deg = (dlon_rad * RAD_TO_DEG).clamp(-180.0, 180.0)
+    GeoCoord {
+        lat_deg: authalic_latitude_deg(albers.authalic, sin_beta, cos_beta),
+        lon_deg: wrap_delta_lon_deg(albers.origin_lon_deg + dlon_deg),
+        height_m: coord.z,
+    }
+}
+
+/// Computes the meridian convergence (decimal degrees) and the point scale factors along the
+/// meridian and along the parallel at `coord` in one pass.
+///
+/// Meridians and parallels cross at right angles on this map, so the product of the two scales is 1.
+/// Both are 1 on the standard parallels. Fails like `forward`, and with `OutOfRange` at the poles.
+pub fn AlbersEqualArea.factors(
+    albers: AlbersEqualArea,
+    coord: GeoCoord,
+) -> EqualAreaFactors fails { AlbersError } {
+    let dlon_deg = albers_validate_geo(albers, coord)?
+    if coord.lat_deg.abs() == 90.0 {
+        fail AlbersError.OutOfRange
+    }
+    let p = authalic_parallel(albers.authalic, coord.lat_deg)
+    let t = albers_t(albers, p)
+    EqualAreaFactors {
+        convergence_deg: albers.cone_constant * dlon_deg,
+        meridian_scale: p.m / t,
+        parallel_scale: t / p.m,
+    }
+}
+
+/// Converts a slice of geographic coordinates into `output` (metres) without heap allocation.
+pub fn AlbersEqualArea.forward_batch(
+    albers: AlbersEqualArea,
+    input: [GeoCoord],
+    mut output: [ProjectedCoord],
+) -> () fails { AlbersError } {
+    let len = input.len()
+    if len != output.len() {
+        fail AlbersError.BufferLengthMismatch { input_len: len, output_len: output.len() }
+    }
+    for i in 0u64..len {
+        output[i] = albers.forward(input[i])?
+    }
+}
+
+/// Converts a slice of projected coordinates (metres) into `output` (degrees) without heap allocation.
+pub fn AlbersEqualArea.inverse_batch(
+    albers: AlbersEqualArea,
+    input: [ProjectedCoord],
+    mut output: [GeoCoord],
+) -> () fails { AlbersError } {
+    let len = input.len()
+    if len != output.len() {
+        fail AlbersError.BufferLengthMismatch { input_len: len, output_len: output.len() }
+    }
+    for i in 0u64..len {
+        output[i] = albers.inverse(input[i])?
+    }
+}
+
+/// The cone constant `n` of two parallels that don't mirror each other.
+///
+/// EPSG has `(m1^2 - m2^2) / (q2 - q1)`, which is 0 / 0 for the same parallel twice. The difference
+/// of the two sines is a factor above and below the line. Without it, `n` is good for any pair.
+priv fn albers_cone_constant(authalic: Authalic, lat1_deg: f64, lat2_deg: f64) -> f64 {
+    let e = authalic.e
+    let sin1 = authalic_parallel(authalic, lat1_deg).sin_lat
+    let sin2 = authalic_parallel(authalic, lat2_deg).sin_lat
+    let (sin_mid, cos_mid) = (0.5 * (lat1_deg + lat2_deg) * DEG_TO_RAD).sin_cos()
+    let (sin_half, cos_half) = (0.5 * (lat2_deg - lat1_deg) * DEG_TO_RAD).sin_cos()
+    let sum = 2.0 * sin_mid * cos_half
+    let slope = authalic_q_slope(e, sin1, sin2, 2.0 * cos_mid * sin_half)
+    (1.0 - e * e) * sum / (authalic_w(e, sin1) * authalic_w(e, sin2) * slope)
+}
+
+/// `1 - sin(beta)`, counted from the pole nearer to the cone's centre.
+priv fn albers_to_pole(p: AuthalicParallel, n: f64) -> f64 {
+    if p.sin_beta * n > 0.0 {
+        p.cos_beta * p.cos_beta / (1.0 + p.sin_beta.abs())
+    } else {
+        1.0 + p.sin_beta.abs()
+    }
+}
+
+/// `t` on a parallel, from the one at the pole. Both parts are positive, so nothing cancels.
+priv fn albers_t(albers: AlbersEqualArea, p: AuthalicParallel) -> f64 {
+    let n = albers.cone_constant
+    (albers.t_pole * albers.t_pole + n.abs() * albers.authalic.q_pole * albers_to_pole(p, n)).sqrt()
+}
+
+/// Checks a point and returns its longitude from the origin's meridian, in `(-180, 180]` degrees.
+priv fn albers_validate_geo(albers: AlbersEqualArea, coord: GeoCoord) -> f64 fails { AlbersError } {
+    if !coord.lat_deg.is_finite() || !coord.lon_deg.is_finite() || !coord.height_m.is_finite() {
+        fail AlbersError.NonFiniteInput
+    }
+    if coord.lat_deg.abs() > 90.0 || coord.lon_deg.abs() > 180.0 {
+        fail AlbersError.InvalidGeographicCoord
+    }
+    wrap_delta_lon_deg(coord.lon_deg - albers.origin_lon_deg)
+}

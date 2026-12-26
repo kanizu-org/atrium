@@ -4,8 +4,8 @@ namespace transfuse
 /// ellipsoidal height (`height_m`) in metres.
 ///
 /// The datum is whatever the caller's data uses (for example WGS 84, JGD2011,
-/// ETRS89, NAD83, OSGB36, or DHDN). Conversions in `transfuse` project on the
-/// chosen ellipsoid and never shift between datums.
+/// ETRS89, NAD83, OSGB36, or DHDN). The projections in `transfuse` work on the
+/// chosen ellipsoid and never shift between datums. `DatumTransformation` does.
 @repr(C) @derive(Copy)
 pub struct GeoCoord {
     pub lat_deg: f64

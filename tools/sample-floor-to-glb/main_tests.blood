@@ -1,0 +1,8 @@
+namespace sample_floor_to_glb
+
+test "the sample floor can be written" {
+    let parts = sample_floor()?
+    assert [part.name.clone() for part in parts] == ["Slab", "Walls", "Hall", "Office", "Meeting room", "Kitchen"]
+    let glb = fibrin.write_glb(parts)?
+    assert glb.origin == fibrin.Point3 { x: 312407.0, y: 148205.0, z: 1.0 }
+}

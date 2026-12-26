@@ -1,0 +1,325 @@
+namespace plasma
+
+// Tests for `dbf.blood`, `iso_8859_1.blood` and `windows_1252.blood`, on made-up tables.
+
+// The 32 bytes that describe a field.
+priv fn dbf_test_field(name: [u8], letter: u8, width: u8, decimals: u8) -> Vec<u8> {
+    let field = Vec.filled<u8>(32u64, 0u8)
+    for i in 0u64..name.len() {
+        field[i] = name[i]
+    }
+    field[11u64] = letter
+    field[16u64] = width
+    field[17u64] = decimals
+    field
+}
+
+// A table whose rows are given as bytes, each with its mark for deleted rows.
+priv fn dbf_test_file(fields: [Vec<u8>], row_count: u64, rows: [u8], language: u8) -> Vec<u8> {
+    let width = 1u64
+    let described: Vec<u8> = []
+    for field in fields {
+        width += field[16u64].to_u64()
+        repair_push(mut described, field)
+    }
+    let w = std.bytes.Writer.new()
+    w.push_bytes([3u8, 126u8, 12u8, 26u8])
+    w.push_u32_le(row_count.to_u32())
+    w.push_u16_le((33u64 + described.len()).to_u16())
+    w.push_u16_le(width.to_u16())
+    w.push_bytes(Vec.filled<u8>(17u64, 0u8))
+    w.push_u8(language)
+    w.push_bytes([0u8, 0u8])
+    w.push_bytes(described)
+    w.push_bytes(b"\r")
+    w.push_bytes(rows)
+    w.into_vec()
+}
+
+// The values of one field, a row each.
+priv fn dbf_test_column(letter: u8, decimals: u8, cells: [[u8]]) -> Vec<DbfValue> fails { DbfError } {
+    let width = cells[0u64].len()
+    let rows: Vec<u8> = []
+    for cell in cells {
+        assert cell.len() == width
+        rows.push(' ')
+        repair_push(mut rows, cell)
+    }
+    let table = read_dbf(dbf_test_file([dbf_test_field(b"A", letter, width.to_u8(), decimals)], cells.len(), rows, 0u8), .None, .None)?
+    [row.values[0u64].clone() for row in table.rows]
+}
+
+// What one cell is in a table with this `.cpg`, language byte and word from the caller.
+priv fn dbf_test_text(
+    cell: [u8],
+    cpg: Option<str>,
+    language: u8,
+    encoding: Option<TextEncoding>,
+) -> DbfValue fails { DbfError } {
+    let row = std.slice.to_vec(b" ")
+    repair_push(mut row, cell)
+    let table = read_dbf(dbf_test_file([dbf_test_field(b"A", 'C', cell.len().to_u8(), 0u8)], 1u64, row, language), cpg, encoding)?
+    table.rows[0u64].values[0u64].clone()
+}
+
+priv fn dbf_test_error(bytes: [u8]) -> DbfErrorKind {
+    let error = (try read_dbf(bytes, .None, .None)).err() ?? { assert false; return .InvalidText }
+    error.kind.clone()
+}
+
+// Every row has a value for each field, and the numbers of the rows rise.
+priv fn dbf_test_is_sound(table: DbfTable) -> bool {
+    let last = 0u64
+    for row in table.rows {
+        if row.values.len() != table.fields.len() || row.number <= last {
+            return false
+        }
+        last = row.number
+    }
+    last <= table.row_count
+}
+
+test "dbf reads fields and rows" {
+    let fields = [
+        dbf_test_field(b"name", 'C', 5u8, 0u8), dbf_test_field(b"count", 'N', 3u8, 0u8), dbf_test_field(b"LENGTH_IN_M", 'F', 6u8, 2u8),
+        dbf_test_field(b"open", 'L', 1u8, 0u8), dbf_test_field(b"since", 'D', 8u8, 0u8),
+    ]
+    let rows = b" oak   12  3.50T20240229*elm    1  1.00F20240101 ash   -7 -0.25n19000301\x1A"
+    let table = read_dbf(dbf_test_file(fields, 3u64, rows, 0u8), .None, .None)?
+    let names = [field.name.clone() for field in table.fields]
+    assert std.text.join(names, " ") == "name count LENGTH_IN_M open since"
+    assert table.fields[2u64] == DbfField { name: "LENGTH_IN_M", letter: 'F', width: 6u8, decimals: 2u8 }
+    // The second row is deleted.
+    assert table.row_count == 3u64 && table.rows.len() == 2u64
+    assert table.rows[0u64].number == 1u64 && table.rows[1u64].number == 3u64
+    let first: Vec<DbfValue> = [.Text("oak"), .Integer(12i64), .Number(3.5), .Bool(true), .Date(DbfDate { year: 2024u16, month: 2u8, day: 29u8 })]
+    let last: Vec<DbfValue> = [.Text("ash"), .Integer(-7i64), .Number(-0.25), .Bool(false), .Date(DbfDate { year: 1900u16, month: 3u8, day: 1u8 })]
+    assert table.rows[0u64].values == first && table.rows[1u64].values == last
+}
+
+test "dbf reads numbers" {
+    let whole = dbf_test_column('N', 0u8, [
+        b"                  12", b"-9223372036854775808", b" 9223372036854775807", b" 9223372036854775808", b"99999999999999999999", b"+5                  ", b"                 2.5", b"                 1e3",
+    ])?
+    let wanted_whole: Vec<DbfValue> = [
+        .Integer(12i64), .Integer(std.i64.MIN), .Integer(std.i64.MAX), .Number(9223372036854775808.0), .Number(1.0e20), .Integer(5i64), .Number(2.5), .Number(1000.0),
+    ]
+    assert whole == wanted_whole
+    let parts = dbf_test_column('F', 3u8, [b"      12", b"  -1.250", b"1.25e-05", b"0.000000"])?
+    let wanted_parts: Vec<DbfValue> = [.Number(12.0), .Number(-1.25), .Number(0.0000125), .Number(0.0)]
+    assert parts == wanted_parts
+}
+
+test "dbf knows every kind of no value" {
+    let none = DbfValue.Null
+    for value in dbf_test_column('N', 0u8, [b"   ", b"***", b"\0\0\0"])? {
+        assert value == none
+    }
+    for value in dbf_test_column('F', 2u8, [b"     ", b"*****", b"\0\0\0\0\0"])? {
+        assert value == none
+    }
+    for value in dbf_test_column('L', 0u8, [b"?", b" ", b"\0"])? {
+        assert value == none
+    }
+    for value in dbf_test_column('D', 0u8, [b"        ", b"00000000", b"0       ", b"\0\0\0\0\0\0\0\0"])? {
+        assert value == none
+    }
+    for value in dbf_test_column('C', 0u8, [b"  ", b"\0\0", b"\0x"])? {
+        assert value == none
+    }
+}
+
+test "dbf keeps values that don't fit their type" {
+    // The bytes as they are, padding included.
+    let numbers = dbf_test_column('N', 2u8, [b" 12,5 ", b"  1 2 ", b"   nan", b"   inf", b" 1e999", b"  **1 ", b"    \xE9 "])?
+    let wanted = [" 12,5 ", "  1 2 ", "   nan", "   inf", " 1e999", "  **1 ", "    é "]
+    for i in 0u64..7u64 {
+        assert numbers[i] == .Raw { letter: 'N', text: wanted[i].clone() }
+    }
+    for cell in [b"20230229", b"20231301", b"20230001", b"20230100", b"20230431", b"19000229", b"2023-1-1", b" 2023010", b"2111011 "] {
+        assert dbf_test_column('D', 0u8, [cell])?[0u64] == .Raw { letter: 'D', text: std.text.from_utf8_slice(cell)? }
+    }
+    // A year before 1000 can have blanks in place of its zeros.
+    assert dbf_test_column('D', 0u8, [b" 9870102"])?[0u64] == .Date(DbfDate { year: 987u16, month: 1u8, day: 2u8 })
+    assert dbf_test_column('D', 0u8, [b"20000229"])?[0u64] == .Date(DbfDate { year: 2000u16, month: 2u8, day: 29u8 })
+    let flags = dbf_test_column('L', 0u8, [b"T", b"t", b"Y", b"y", b"F", b"f", b"N", b"n", b"1"])?
+    for i in 0u64..8u64 {
+        assert flags[i] == .Bool(i < 4u64)
+    }
+    assert flags[8u64] == .Raw { letter: 'L', text: "1" }
+}
+
+test "dbf gives other field types as raw text" {
+    // A memo field has the number of a block, and an integer field four bytes, here 233 and 1000.
+    let memo = dbf_test_column('M', 0u8, [b"        12"])?
+    assert memo[0u64] == .Raw { letter: 'M', text: "        12" }
+    let binary = dbf_test_column('I', 0u8, [b"\xE9\0\0\0", b"\xE8\x03\0\0"])?
+    assert binary[0u64] == .Raw { letter: 'I', text: "\u{E9}\0\0\0" }
+    assert binary[1u64] == .Raw { letter: 'I', text: "\u{E8}\u{3}\0\0" }
+}
+
+test "dbf trims text only after it" {
+    let texts = dbf_test_column('C', 0u8, [b" a b  ", b"ab\0cd ", b"abcdef"])?
+    let wanted: Vec<DbfValue> = [.Text(" a b"), .Text("ab"), .Text("abcdef")]
+    assert texts == wanted
+}
+
+test "dbf takes the encoding from the caller, the cpg or the language byte" {
+    // `é`, `€` and `ソ`, whose second byte is a `\`.
+    assert dbf_test_text(b"\xE9 ", .None, 0u8, .Some(.Page(iso_8859_1())))? == .Text("é")
+    assert dbf_test_text(b"\x80 ", .None, 0u8, .Some(.Page(windows_1252())))? == .Text("€")
+    assert dbf_test_text(b"\x83\\ ", .None, 0u8, .Some(.Page(shift_jis())))? == .Text("ソ")
+    assert dbf_test_text(b"\xE2\x82\xAC ", .None, 0u8, .Some(.Utf8))? == .Text("€")
+    // The caller goes before the `.cpg`, and that before the language byte.
+    assert dbf_test_text(b"\xC3\xA9 ", .Some("1252"), 0x13u8, .Some(.Utf8))? == .Text("é")
+    assert dbf_test_text(b"\xC3\xA9 ", .Some("UTF-8"), 0x03u8, .None)? == .Text("é")
+    assert dbf_test_text(b"\xC3\xA9 ", .Some(" \r\n"), 0x03u8, .None)? == .Text("Ã©")
+    for language in [0x03u8, 0x58u8, 0x59u8] {
+        assert dbf_test_text(b"\x80 ", .None, language, .None)? == .Text("€")
+    }
+    for language in [0x13u8, 0x7Bu8] {
+        assert dbf_test_text(b"\x83\\ ", .None, language, .None)? == .Text("ソ")
+    }
+    for name in ["UTF-8", "utf8\r\n", "65001", "CP65001"] {
+        assert dbf_test_text(b"\xC3\xA9 ", .Some(name.clone()), 0u8, .None)? == .Text("é")
+    }
+    for name in ["932", "CP932", "ANSI 932", "Shift_JIS", "SJIS", "windows-31j"] {
+        assert dbf_test_text(b"\x83\\ ", .Some(name.clone()), 0u8, .None)? == .Text("ソ")
+    }
+    for name in ["1252", "cp1252", "ANSI 1252", "Windows-1252"] {
+        assert dbf_test_text(b"\x80 ", .Some(name.clone()), 0u8, .None)? == .Text("€")
+    }
+    for name in ["ISO-8859-1", "ISO 88591", "88591", "8859-1", "ISO_8859-1", "Latin1", "28591"] {
+        assert dbf_test_text(b"\x80 ", .Some(name.clone()), 0u8, .None)? == .Text("\u{80}")
+    }
+}
+
+test "dbf asks for an encoding only if it needs one" {
+    // Nothing is said, or only "the ANSI code page of the computer".
+    for language in [0u8, 0x57u8] {
+        assert (try dbf_test_text(b"\xE9 ", .None, language, .None)).err() == .Some(DbfError { kind: .EncodingNeeded, row: .Some(1u64), field: .Some(1u64) })
+        assert dbf_test_text(b"e ", .None, language, .None)? == .Text("e")
+    }
+    // An encoding without a table. What the `.cpg` says isn't passed over for the language byte.
+    let by_cpg = (try dbf_test_text(b"\xE9 ", .Some("ISO-8859-15"), 0x03u8, .None)).err()
+    assert by_cpg == .Some(DbfError { kind: .UnsupportedEncoding("ISO-8859-15"), row: .Some(1u64), field: .Some(1u64) })
+    let by_language = (try dbf_test_text(b"\xE9 ", .None, 0x65u8, .None)).err()
+    assert by_language == .Some(DbfError { kind: .UnsupportedEncoding("language byte 101"), row: .Some(1u64), field: .Some(1u64) })
+    assert dbf_test_text(b"e ", .Some("ISO-8859-15"), 0u8, .None)? == .Text("e")
+    // The name of a field needs one too.
+    let named = dbf_test_file([dbf_test_field(b"A", 'C', 1u8, 0u8), dbf_test_field(b"h\xF6he", 'C', 1u8, 0u8)], 0u64, b"", 0u8)
+    assert (try read_dbf(named, .None, .None)).err() == .Some(DbfError { kind: .EncodingNeeded, row: .None, field: .Some(2u64) })
+    assert read_dbf(named, .Some("1252"), .None)?.fields[1u64].name == "höhe"
+}
+
+test "dbf leaves out half a character at the end of a full field" {
+    let japanese = Option.Some(TextEncoding.Page(shift_jis()))
+    let utf8 = Option.Some(TextEncoding.Utf8)
+    // `日本` in Shift-JIS and in UTF-8, cut to each width.
+    assert dbf_test_text(b"\x93\xFA\x96", .None, 0u8, japanese)? == .Text("日")
+    assert dbf_test_text(b"\x93", .None, 0u8, japanese)? == .Null
+    for cut in 3u64..6u64 {
+        assert dbf_test_text(b"\xE6\x97\xA5\xE6\x9C\xAC"[0u64..cut], .None, 0u8, utf8)? == .Text("日")
+    }
+    // Four bytes, `😀`, and characters whose second byte has a smaller range.
+    for whole in [b"a\xF0\x9F\x98\x80".to_vec(), b"a\xE0\xA4\x85".to_vec(), b"a\xED\x9F\xBF".to_vec(), b"a\xF4\x8F\xBF\xBF".to_vec()] {
+        for cut in 1u64..whole.len() {
+            assert dbf_test_text(whole[0u64..cut], .None, 0u8, utf8)? == .Text("a")
+        }
+    }
+    // Names are cut to 10 bytes, or to 11.
+    for name in [b"abcdefgh\xE6\x97".to_vec(), b"abcdefgh\xE6\x97\0".to_vec(), b"abcdefghi\xE6\x97".to_vec()] {
+        let table = read_dbf(dbf_test_file([dbf_test_field(name, 'C', 1u8, 0u8)], 0u64, b"", 0u8), .None, utf8)?
+        assert table.fields[0u64].name.starts_with("abcdefgh") && table.fields[0u64].name.len() < 10u64
+    }
+    // In a field that isn't full, and before the end, it's an error, and so is what starts no character.
+    for bad in [b"caf\xE9 ".to_vec(), b"a\xE6\x97b".to_vec(), b"ab\xFF".to_vec(), b"ab\x80".to_vec(), b"a\xC0".to_vec(), b"a\xED\xA0".to_vec()] {
+        assert (try dbf_test_text(bad, .None, 0u8, utf8)).err() == .Some(DbfError { kind: .InvalidText, row: .Some(1u64), field: .Some(1u64) })
+    }
+    for bad in [b"\x93 ".to_vec(), b"a\x80".to_vec(), b"a\xFF".to_vec()] {
+        assert (try dbf_test_text(bad, .None, 0u8, japanese)).err() is .Some(e) && e.kind == .InvalidText
+    }
+    // Windows-1252 has no character here, and nothing to wait for.
+    assert (try dbf_test_text(b"a\x81", .Some("1252"), 0u8, .None)).err() is .Some(e) && e.kind == .InvalidText
+}
+
+test "dbf checks lengths and counts" {
+    let good = dbf_test_file([dbf_test_field(b"A", 'C', 2u8, 0u8), dbf_test_field(b"B", 'N', 1u8, 0u8)], 2u64, b" ab1 cd2", 0u8)
+    assert read_dbf(good, .None, .None)?.rows.len() == 2u64
+    for cut in 0u64..good.len() {
+        assert dbf_test_error(good[0u64..cut]) == .UnexpectedEnd
+    }
+    // 4 billion rows.
+    let many = good.clone()
+    for i in 4u64..8u64 {
+        many[i] = 0xFFu8
+    }
+    assert dbf_test_error(many) == .UnexpectedEnd
+    // A header that ends in itself, rows that are shorter or longer than their fields, and a field
+    // without a width.
+    for change in [(8u64, 31u8), (10u64, 3u8), (10u64, 5u8), (10u64, 0u8), (32u64 + 16u64, 0u8)] {
+        let bad = good.clone()
+        bad[change.0] = change.1
+        bad[4u64] = 1u8
+        assert dbf_test_error(bad) == .InvalidHeader
+    }
+    let no_width = dbf_test_file([dbf_test_field(b"A", 'C', 2u8, 0u8), dbf_test_field(b"B", 'N', 0u8, 0u8)], 1u64, b" ab", 0u8)
+    assert dbf_test_error(no_width) == .InvalidHeader
+    // More after the carriage return, as in tables of FoxPro.
+    let more = good[0u64..97u64].to_vec()
+    repair_push(mut more, Vec.filled<u8>(263u64, 7u8))
+    repair_push(mut more, good[97u64..good.len()])
+    more[8u64] = 104u8
+    more[9u64] = 1u8
+    assert read_dbf(more, .None, .None)? == read_dbf(good, .None, .None)?
+    // No carriage return after the fields.
+    let open = good.clone()
+    let _ = open.remove(96u64)?
+    open[8u64] = 96u8
+    assert read_dbf(open, .None, .None)? == read_dbf(good, .None, .None)?
+}
+
+test "code pages of one byte have all their characters" {
+    let latin = TextEncoding.Page(iso_8859_1())
+    let windows = TextEncoding.Page(windows_1252())
+    for byte in 0x80u32..0x100u32 {
+        let c = decode_at(latin, [byte], 0u64) ?? { assert false; return }
+        assert c.code == byte && c.size == 1u64
+        let w = decode_at(windows, [byte, 0x40u32], 0u64)
+        if byte >= 0xA0u32 {
+            assert w is .Some(same) && same.code == byte && same.size == 1u64
+        }
+    }
+    let signs: [(u32, u32); 6] = [(0x80u32, 0x20ACu32), (0x85u32, 0x2026u32), (0x8Au32, 0x160u32), (0x93u32, 0x201Cu32), (0x99u32, 0x2122u32), (0x9Fu32, 0x178u32)]
+    for case in signs {
+        assert decode_at(windows, [case.0], 0u64) is .Some(c) && c.code == case.1
+    }
+    for none in [0x81u32, 0x8Du32, 0x8Fu32, 0x90u32, 0x9Du32] {
+        assert decode_at(windows, [none, 0x40u32], 0u64) is .None
+    }
+}
+
+test "dbf never traps on random and damaged input" (seed: u64) {
+    let rng = std.rand.seeded(seed ^ 0xDBF_2026_1226u64)
+    let fields = [
+        dbf_test_field(b"name", 'C', 4u8, 0u8), dbf_test_field(b"n", 'N', 6u8, 0u8), dbf_test_field(b"x", 'F', 6u8, 2u8),
+        dbf_test_field(b"on", 'L', 1u8, 0u8), dbf_test_field(b"day", 'D', 8u8, 0u8), dbf_test_field(b"note", 'M', 3u8, 0u8),
+    ]
+    let good = dbf_test_file(fields, 2u64, b" \x93\xFAab    12  3.50T20240229  1*\xE6\x97\xA5 -99999  1e10?00000000  2", 0u8)
+    let encodings: Vec<TextEncoding> = [.Utf8, .Page(shift_jis()), .Page(windows_1252()), .Page(iso_8859_1())]
+    for _ in 0u64..40u64 {
+        let bytes = good.clone()
+        let from = if rng.below(2u64) == 0u64 { 0u64 } else { good.len() - 58u64 }
+        for _ in 0u64..rng.below(8u64) + 1u64 {
+            bytes[from + rng.below(good.len() - from)] = rng.below(256u64).to_u8()
+        }
+        if rng.below(4u64) == 0u64 {
+            bytes.truncate(rng.below(bytes.len() + 1u64))
+        }
+        let sound = match try read_dbf(bytes, .None, .Some(encodings[rng.below(4u64)].clone())) {
+            .Ok(table) => dbf_test_is_sound(table),
+            .Err(error) => error.kind != .EncodingNeeded,
+        }
+        assert sound
+    }
+}

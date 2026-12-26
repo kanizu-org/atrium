@@ -1,0 +1,115 @@
+namespace sample_floor_to_glb
+
+// Writes a made-up floor as a binary glTF file, to look at what `fibrin` makes in any 3D viewer:
+// a slab with an opening for the stairs, walls, and rooms that can be seen through.
+
+/// The floor's corner on a made-up map grid, in millimetres. It is far enough from zero that a
+/// viewer would show jagged walls if positions weren't written from an origin nearby.
+priv const EAST: i32 = 312400000
+priv const NORTH: i32 = 148200000
+
+priv const WALL_HEIGHT_M: f64 = 2.6
+/// Lower than the walls, so that they stand out from above.
+priv const ROOM_HEIGHT_M: f64 = 2.4
+priv const SLAB_THICKNESS_M: f64 = 0.3
+
+/// A room between two corners, in millimetres from the floor's corner.
+priv struct SampleRoom {
+    name: str
+    low: (i32, i32)
+    high: (i32, i32)
+    color: fibrin.Color
+}
+
+priv fn sample_rooms() -> Vec<SampleRoom> {
+    [
+        SampleRoom {
+            name: "Hall", low: (200, 200), high: (3900, 8800),
+            color: .{ red: 240, green: 200, blue: 90, alpha: 110 },
+        },
+        SampleRoom {
+            name: "Office", low: (4000, 200), high: (8900, 4400),
+            color: .{ red: 90, green: 160, blue: 230, alpha: 110 },
+        },
+        SampleRoom {
+            name: "Meeting room", low: (9000, 200), high: (13800, 4400),
+            color: .{ red: 110, green: 200, blue: 130, alpha: 110 },
+        },
+        SampleRoom {
+            name: "Kitchen", low: (4000, 4500), high: (8800, 8800),
+            color: .{ red: 230, green: 120, blue: 100, alpha: 110 },
+        },
+    ]
+}
+
+/// The corners of the opening for the stairs, which no room covers.
+priv const STAIRS: [(i32, i32); 4] = [(9000, 4500), (13800, 4500), (13800, 5800), (9000, 5800)]
+
+priv fn on_map(corners: [(i32, i32)]) -> Vec<fibrin.GridPoint> {
+    [fibrin.GridPoint { x: EAST + x, y: NORTH + y } for (x, y) in corners]
+}
+
+priv fn SampleRoom.corners(room: SampleRoom) -> Vec<fibrin.GridPoint> {
+    let ((x0, y0), (x1, y1)) = (room.low, room.high)
+    on_map([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+}
+
+priv fn sample_floor() -> Vec<fibrin.GlbPart> fails { fibrin.ExtrudeError } {
+    let outline = on_map([(0, 0), (14000, 0), (14000, 6000), (9000, 6000), (9000, 9000), (0, 9000)])
+    let level = fibrin.GlbProperty { name: "level", value: .Integer(0) }
+
+    let slab_points = outline.clone()
+    slab_points.append_copy(on_map(STAIRS))
+    let slab = fibrin.extrude(slab_points, [6, 10], .{ bottom_m: -SLAB_THICKNESS_M, top_m: 0.0, step_m: 0.001 })?
+
+    let rooms = sample_rooms()
+    let wall_points = slab_points.clone()
+    let wall_ends: Vec<u64> = [6, 10]
+    for room in rooms {
+        wall_points.append_copy(room.corners())
+        wall_ends.push(wall_points.len())
+    }
+    let walls = fibrin.extrude(wall_points, wall_ends, .{ bottom_m: 0.0, top_m: WALL_HEIGHT_M, step_m: 0.001 })?
+
+    let parts = [
+        fibrin.GlbPart {
+            name: "Slab", mesh: slab, color: .{ red: 150, green: 150, blue: 150 }, properties: [level.clone()],
+        },
+        fibrin.GlbPart {
+            name: "Walls", mesh: walls, color: .{ red: 235, green: 235, blue: 230 }, properties: [level.clone()],
+        },
+    ]
+    for room in rooms {
+        let mesh = fibrin.extrude(room.corners(), [4], .{ bottom_m: 0.0, top_m: ROOM_HEIGHT_M, step_m: 0.001 })?
+        let height = fibrin.GlbProperty { name: "height_m", value: .Number(ROOM_HEIGHT_M) }
+        parts.push(fibrin.GlbPart {
+            name: room.name.clone(), mesh, color: room.color, properties: [level.clone(), height],
+        })
+    }
+    parts
+}
+
+/// Writes the floor to the path in the only argument. The floor is always the same, and a test makes
+/// sure that it can be written.
+pub fn main() -> u8 fails { fibrin.ExtrudeError, fibrin.GlbError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 || args[0].starts_with("-") {
+            std.sys.Stdio.eprintln("Usage: sample-floor-to-glb <OUTPUT.glb>")
+            return 1
+        }
+        try {
+            let glb = fibrin.write_glb(sample_floor()?)?
+            std.sys.Fs.write(args[0], glb.bytes)?
+            let o = glb.origin
+            std.sys.Stdio.eprintln("${glb.bytes.len()} bytes, with the origin at x ${o.x}, y ${o.y}, height ${o.z} m")
+            0
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("sample-floor-to-glb: can't write ${path}: ${kind}")
+                1
+            }
+            _ => ?
+        }
+    }
+}

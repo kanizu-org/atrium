@@ -96,6 +96,7 @@ END-ISO-10303-21;
     assert out1.polygons.len() == 1u64
     assert out1.polygons[0u64].holes.len() == 0u64
     assert ifc_outline_test_close(out1.min_z, 200.0, 1.0e-9)
+    assert out1.max_z is .Some(top) && ifc_outline_test_close(top, 3000.0, 1.0e-9)
     let r1 = out1.polygons[0u64].outer.view_of()
     assert r1.len() == 5u64
     assert r1[0u64] == r1[4u64]
@@ -178,7 +179,7 @@ END-ISO-10303-21;
     assert fp.kind == .Footprint
     assert fp.polygons.len() == 1u64
     assert fp.polygons[0u64].holes.len() == 1u64
-    assert ifc_outline_test_close(fp.min_z, 12.0, 1.0e-9)
+    assert ifc_outline_test_close(fp.min_z, 12.0, 1.0e-9) && fp.max_z is .None
     assert ifc_outline_test_close(ifc_outline_test_area(fp.polygons[0u64].outer.view_of()), 1200.0, 1.0e-9)
     assert ifc_outline_test_close(ifc_outline_test_area(fp.polygons[0u64].holes[0u64].view_of()), -16.0, 1.0e-9)
 }
@@ -652,6 +653,10 @@ END-ISO-10303-21;
     assert straight.polygons.len() == 1u64
     assert straight.polygons[0u64].holes.len() == 0u64
     assert ifc_outline_test_close(straight.min_z, 0.5, 1.0e-12)
+    assert straight.max_z is .Some(top) && ifc_outline_test_close(top, 3.0, 1.0e-12)
+    // Without a 'Body', a 'Reference' is the same.
+    let reference = read_step(std.bytes.of_str(text.replace("'Body'", "'Reference'")).view_of())?
+    assert read_ifc_room_outline(reference, 200u64, IfcTransform.identity(), opts)? == straight
     let ring = straight.polygons[0u64].outer.view_of()
     assert ring.len() == 5u64 && ring[0u64] == ring[4u64]
     assert ifc_outline_test_close(ifc_outline_test_area(ring), 3.6, 1.0e-12)
