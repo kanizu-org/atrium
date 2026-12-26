@@ -1,9 +1,9 @@
 ---
 id: A-43
 title: transfuse converts grids that keep areas true
-status: codex
+status: claimed
 waits_on:
-agent:
+agent: Claude Code, 2026-12-26T10:43Z
 ---
 
 # A-43: Equal-area grids

@@ -1,9 +1,9 @@
 ---
 id: A-38
 title: marrow grows and shrinks shapes
-status: codex
+status: claimed
 waits_on: A-32
-agent:
+agent: Claude Code, 2026-12-26T10:43Z
 ---
 
 # A-38: Grow and shrink shapes

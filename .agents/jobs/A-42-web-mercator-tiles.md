@@ -1,9 +1,9 @@
 ---
 id: A-42
 title: transfuse knows Web Mercator and its map tiles
-status: codex
+status: claimed
 waits_on:
-agent:
+agent: Claude Code, 2026-12-26T10:43Z
 ---
 
 # A-42: Web Mercator and map tiles
