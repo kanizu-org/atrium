@@ -249,7 +249,7 @@ priv fn buffer_arc_step(max_arc_sagitta: f64, distance: f64, grid_size: f64) -> 
     }
     let share = buffer_sagitta(max_arc_sagitta, grid_size) / distance.abs()
     // sagitta = distance * (1 - cos(angle / 2)) = 2 * distance * sin(angle / 4)^2
-    if share < 0.25 { 4.0 * (share / 2.0).sqrt().asin() } else { std.f64.HALF_PI }
+    (4.0 * (share.min(0.5) / 2.0).sqrt().asin()).min(std.f64.HALF_PI)
 }
 
 /// Moves to a finer grid if the outline of `points`, given in the caller's cells, fits on it.
