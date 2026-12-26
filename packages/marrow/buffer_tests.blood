@@ -197,6 +197,36 @@ test "buffer grown and shrunk by the same distance gives a rectangle back" {
     }
 }
 
+test "buffer circles keep to the sagitta however coarse it is" {
+    // A quarter turn needs a sagitta of 0.293 times the distance. Below that, more corners are needed.
+    for (sagitta, corners) in [(1.0f64, 24u64), (10.0, 8), (25.0, 8), (29.0, 8), (30.0, 4), (500.0, 4)] {
+        let circle = buffer_lines([Point2 { x: 0.0, y: 0.0 }], [1], 100.0, .Bevel, .Round { max_arc_sagitta: sagitta }, 0.001)?
+        assert circle.points.len() == corners
+        for i in 0u64..corners {
+            let a = circle.points[i]
+            let b = circle.points[(i + 1u64) % corners]
+            assert 100.0 - ((a.x + b.x) / 2.0).hypot((a.y + b.y) / 2.0) <= sagitta + 0.002
+        }
+    }
+}
+
+test "buffer mitre at a corner that nearly turns back reaches its tip" {
+    for half in 1u64..=40u64 {
+        let y = half.to_f64()
+        let needle = [Point2 { x: 0.0, y: 0.0 }, Point2 { x: 1.0e9, y: -y }, Point2 { x: 1.0e9, y }]
+        // Both sides part by so little that the tip lies 1e9 / y away, to far less than a cell.
+        let tip = -1.0e9 / y
+        for (limit, west) in [(2.0e9f64, tip), (1.0e6, -1.0e6)] {
+            let grown = buffer_areas(needle, [3], [1], 1.0, .Mitre { limit }, 1.0)?
+            let least = 0.0f64
+            for p in grown.points {
+                least = least.min(p.x)
+            }
+            assert union_test_close(least, west, 1.0)
+        }
+    }
+}
+
 test "buffer mitre at a sharp corner stops at the limit" {
     let needle = buffer_test_points([0.0, 0.0, 10.0, -1.0, 10.0, 1.0])
     // The tip would be at -1 / sin(atan(0.1)) = -10.04988.
