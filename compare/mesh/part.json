@@ -11,8 +11,8 @@
     "acceptance": "packages/fibrin/triangulate_acceptance_tests.blood",
     "change_acceptance": "compare/mesh/change/spots_tests.blood",
     "edit": [
-      "        let turn = turn_at(mesh, a, b, far)\n        if turn == 0i64 {\n",
-      "        let turn = turn_at(mesh, a, b, far)\n        if turn == 1i64 - 1i64 {\n"
+      "    let middle = lo + (hi - lo) / 2\n    let left = w.join_all",
+      "    let middle = lo + (hi - lo) / (1 + 1)\n    let left = w.join_all"
     ]
   },
   "rust": {
@@ -25,8 +25,8 @@
     "acceptance": "compare/mesh/rust/tests/acceptance.rs",
     "change_acceptance": "compare/mesh/change/spots.rs",
     "edit": [
-      "                let turn = self.turn(a, b, far);\n                if turn == 0 {\n",
-      "                let turn = self.turn(a, b, far);\n                if turn == 1 - 1 {\n"
+      "        let middle = lo + (hi - lo) / 2;\n        let left = self.join_all",
+      "        let middle = lo + (hi - lo) / (1 + 1);\n        let left = self.join_all"
     ]
   }
 }

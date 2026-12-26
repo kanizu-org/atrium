@@ -163,12 +163,7 @@ const NO_RING: usize = usize::MAX;
 /// leaves from and its neighbours around that corner. The face of an arrow is the one on its left.
 struct EdgeWeb {
     corners: Vec<Corner>,
-    /// For each arrow, the corner it leaves from.
-    tail: Vec<usize>,
-    /// For each arrow, the next one counter-clockwise that leaves from the same corner.
-    ccw: Vec<usize>,
-    /// For each arrow, the next one clockwise that leaves from the same corner.
-    cw: Vec<usize>,
+    arrows: Vec<Arrow>,
     /// For each edge, the ring that it belongs to, or `NO_RING`.
     ring: Vec<usize>,
     /// For each edge, the job that drew it. A job may only erase its own edges.
@@ -178,6 +173,16 @@ struct EdgeWeb {
     spare: Vec<usize>,
     /// For each corner, some arrow that leaves from it.
     out: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct Arrow {
+    /// The corner it leaves from.
+    tail: usize,
+    /// The next arrow counter-clockwise that leaves from the same corner.
+    ccw: usize,
+    /// The next arrow clockwise that leaves from the same corner.
+    cw: usize,
 }
 
 /// Part of a face's border: the arrows from `first` to `last`, each followed by `after`.
@@ -192,9 +197,7 @@ impl EdgeWeb {
         let n = corners.len();
         EdgeWeb {
             corners,
-            tail: Vec::with_capacity(6 * n),
-            ccw: Vec::with_capacity(6 * n),
-            cw: Vec::with_capacity(6 * n),
+            arrows: Vec::with_capacity(6 * n),
             ring: Vec::with_capacity(3 * n),
             job: Vec::with_capacity(3 * n),
             current_job: 0,
@@ -205,17 +208,17 @@ impl EdgeWeb {
 
     /// The corner that an arrow points to.
     fn head(&self, e: usize) -> usize {
-        self.tail[e ^ 1]
+        self.arrows[e ^ 1].tail
     }
 
     /// The arrow after `e` around the face on its left.
     fn after(&self, e: usize) -> usize {
-        self.cw[e ^ 1]
+        self.arrows[e ^ 1].cw
     }
 
     /// The arrow before `e` around the face on its left.
     fn before(&self, e: usize) -> usize {
-        self.ccw[e] ^ 1
+        self.arrows[e].ccw ^ 1
     }
 
     fn turn(&self, a: usize, b: usize, c: usize) -> i64 {
@@ -228,11 +231,10 @@ impl EdgeWeb {
 
     /// Draws an edge that touches no other yet.
     fn draw(&mut self, a: usize, b: usize) -> usize {
-        let e = self.spare.pop().unwrap_or(self.tail.len());
-        if e == self.tail.len() {
-            for arrows in [&mut self.tail, &mut self.ccw, &mut self.cw] {
-                arrows.extend([0, 0]);
-            }
+        let e = self.spare.pop().unwrap_or(self.arrows.len());
+        if e == self.arrows.len() {
+            self.arrows.push(Arrow { tail: a, ccw: e, cw: e });
+            self.arrows.push(Arrow { tail: b, ccw: e ^ 1, cw: e ^ 1 });
             self.ring.push(NO_RING);
             self.job.push(0);
         }
@@ -244,26 +246,26 @@ impl EdgeWeb {
     }
 
     fn set_arrow(&mut self, e: usize, corner: usize) {
-        self.tail[e] = corner;
-        self.ccw[e] = e;
-        self.cw[e] = e;
+        self.arrows[e].tail = corner;
+        self.arrows[e].ccw = e;
+        self.arrows[e].cw = e;
         self.out[corner] = e;
     }
 
     /// Puts the lone arrow `e` just counter-clockwise of `f`, at the same corner.
     fn place_after(&mut self, e: usize, f: usize) {
-        let g = self.ccw[f];
-        self.ccw[f] = e;
-        self.cw[e] = f;
-        self.ccw[e] = g;
-        self.cw[g] = e;
+        let g = self.arrows[f].ccw;
+        self.arrows[f].ccw = e;
+        self.arrows[e].cw = f;
+        self.arrows[e].ccw = g;
+        self.arrows[g].cw = e;
     }
 
     /// Draws an arrow from the head of `a` to the tail of `b`, across the face that both border.
     /// The new arrow's own face is the part with `b` to `a`.
     fn connect(&mut self, a: usize, b: usize) -> usize {
-        let e = self.draw(self.head(a), self.tail[b]);
-        self.place_after(e, self.cw[a ^ 1]);
+        let e = self.draw(self.head(a), self.arrows[b].tail);
+        self.place_after(e, self.arrows[a ^ 1].cw);
         self.place_after(e ^ 1, b);
         e
     }
@@ -275,10 +277,10 @@ impl EdgeWeb {
     }
 
     fn lift_arrow(&mut self, e: usize) {
-        let (next, previous) = (self.ccw[e], self.cw[e]);
-        self.ccw[previous] = next;
-        self.cw[next] = previous;
-        self.out[self.tail[e]] = next;
+        let (next, previous) = (self.arrows[e].ccw, self.arrows[e].cw);
+        self.arrows[previous].ccw = next;
+        self.arrows[next].cw = previous;
+        self.out[self.arrows[e].tail] = next;
     }
 
     /// Triangulates the corners from `lo` up to `hi`, at least two, without looking at any ring.
@@ -313,17 +315,17 @@ impl EdgeWeb {
         // The edge below both halves. `l` and `r` face each other to begin with.
         let (mut l, mut r) = (left.last, right.first);
         loop {
-            if self.turn(self.tail[l], self.head(l), self.tail[r]) > 0 {
+            if self.turn(self.arrows[l].tail, self.head(l), self.arrows[r].tail) > 0 {
                 l = self.after(l);
-            } else if self.turn(self.tail[r], self.head(r), self.tail[l]) < 0 {
-                r = self.ccw[r ^ 1];
+            } else if self.turn(self.arrows[r].tail, self.head(r), self.arrows[l].tail) < 0 {
+                r = self.arrows[r ^ 1].ccw;
             } else {
                 break;
             }
         }
         let base = self.connect(r ^ 1, l) ^ 1;
-        let first = if self.tail[l] == self.tail[left.first] { base } else { left.first };
-        let last = if self.tail[r] == self.tail[right.last] { base ^ 1 } else { right.last };
+        let first = if self.arrows[l].tail == self.arrows[left.first].tail { base } else { left.first };
+        let last = if self.arrows[r].tail == self.arrows[right.last].tail { base ^ 1 } else { right.last };
         self.zip(base);
         BorderRun { first, last }
     }
@@ -335,12 +337,12 @@ impl EdgeWeb {
     fn zip(&mut self, base: usize) {
         let mut e = base;
         loop {
-            let (p, q) = (self.tail[e], self.head(e));
+            let (p, q) = (self.arrows[e].tail, self.head(e));
 
-            let mut left = self.ccw[e];
+            let mut left = self.arrows[e].ccw;
             let left_fits = self.turn(p, q, self.head(left)) > 0;
             while left_fits && self.job[left >> 1] == self.current_job {
-                let next = self.ccw[left];
+                let next = self.arrows[left].ccw;
                 if !self.circle_holds(p, q, self.head(left), self.head(next)) {
                     break;
                 }
@@ -348,10 +350,10 @@ impl EdgeWeb {
                 left = next;
             }
 
-            let mut right = self.cw[e ^ 1];
+            let mut right = self.arrows[e ^ 1].cw;
             let right_fits = self.turn(p, q, self.head(right)) > 0;
             while right_fits && self.job[right >> 1] == self.current_job {
-                let next = self.cw[right];
+                let next = self.arrows[right].cw;
                 if !self.circle_holds(p, q, self.head(right), self.head(next)) {
                     break;
                 }
@@ -394,7 +396,7 @@ impl EdgeWeb {
             if bend == 0 && (c > a) == (b > a) {
                 return Err(MeshError::CrossingEdges);
             }
-            let next = self.ccw[start];
+            let next = self.arrows[start].ccw;
             if bend > 0 && self.turn(a, self.head(next), b) < 0 {
                 break;
             }
@@ -427,7 +429,7 @@ impl EdgeWeb {
             }
         }
         let b_start = self.after(e);
-        let a_start = self.ccw[start] ^ 1;
+        let a_start = self.arrows[start].ccw ^ 1;
         for f in crossed {
             self.erase(f);
         }
@@ -470,16 +472,16 @@ impl EdgeWeb {
 
         // `l` and `r` are the last arrows cut off by the string so far, on either side.
         let (mut l, mut r) = (left.first, right.last);
-        if self.turn(self.head(l), self.tail[l], self.tail[r]) >= 0 {
+        if self.turn(self.head(l), self.arrows[l].tail, self.arrows[r].tail) >= 0 {
             return BorderRun { first: right.first, last: left.last };
         }
         loop {
-            let (p, q) = (self.head(l), self.tail[r]);
+            let (p, q) = (self.head(l), self.arrows[r].tail);
             let (next_l, next_r) = (self.after(l), self.before(r));
             let cut_left = l != left.last && self.turn(self.head(next_l), p, q) < 0;
-            let cut_right = r != right.first && self.turn(p, q, self.tail[next_r]) < 0;
+            let cut_right = r != right.first && self.turn(p, q, self.arrows[next_r].tail) < 0;
             // When both can be cut, one of the two corners may hide the other.
-            if cut_left && (!cut_right || self.turn(q, self.head(next_l), self.tail[next_r]) > 0) {
+            if cut_left && (!cut_right || self.turn(q, self.head(next_l), self.arrows[next_r].tail) > 0) {
                 l = next_l;
             } else if cut_right {
                 r = next_r;
@@ -505,7 +507,7 @@ impl EdgeWeb {
         let previous = place[(at + count - 1) % count];
         let mut e = self.out[corner];
         while self.head(e) != next {
-            e = self.ccw[e];
+            e = self.arrows[e].ccw;
         }
         if self.turn(previous, corner, next) > 0 { e } else { e ^ 1 }
     }
@@ -515,7 +517,7 @@ impl EdgeWeb {
     /// Fails if that leaves out a ring, because the ring is then outside the outline or in a hole.
     fn collect(&self, start: usize, rings: usize) -> Result<Vec<Triangle>, MeshError> {
         let mut triangles = Vec::with_capacity(self.corners.len() + 2 * rings);
-        let mut done = vec![false; self.tail.len()];
+        let mut done = vec![false; self.arrows.len()];
         let mut reached = vec![false; rings];
         let mut waiting = vec![start];
         while let Some(e) = waiting.pop() {
@@ -524,7 +526,7 @@ impl EdgeWeb {
             }
             let f = self.after(e);
             let g = self.after(f);
-            let [a, b, c] = [e, f, g].map(|side| self.corners[self.tail[side]].source);
+            let [a, b, c] = [e, f, g].map(|side| self.corners[self.arrows[side].tail].source);
             triangles.push(Triangle { a, b, c });
             for side in [e, f, g] {
                 done[side] = true;

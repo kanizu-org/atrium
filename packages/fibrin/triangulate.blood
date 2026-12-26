@@ -136,15 +136,13 @@ priv struct WideSum {
 /// Adds `size * factor`. `size` isn't negative.
 @inline @overflow(wrap)
 priv fn WideSum.plus(s: WideSum, size: i64, factor: i64) -> WideSum {
-    let product = size.to_u64().mul_wide(factor.unsigned_abs())
-    if factor >= 0 {
-        let lo = s.lo + product.lo
-        let carry: u64 = if lo < product.lo { 1 } else { 0 }
-        WideSum { hi: s.hi + product.hi + carry, lo }
-    } else {
-        let borrow: u64 = if s.lo < product.lo { 1 } else { 0 }
-        WideSum { hi: s.hi - product.hi - borrow, lo: s.lo - product.lo }
-    }
+    // Below zero, `factor` counts as 2^64 more than it is, and that adds `size` to `hi`. Taking it
+    // away again needs no branch, which is worth it because nobody can guess the sign.
+    let product = size.to_u64().mul_wide(factor.to_u64())
+    let too_much = size & (factor >> 63)
+    let lo = s.lo + product.lo
+    let carry: u64 = if lo < product.lo { 1 } else { 0 }
+    WideSum { hi: s.hi + product.hi + carry - too_much.to_u64(), lo }
 }
 
 /// Whether `d` lies strictly inside the circle through `a`, `b`, `c`, which turn left.
@@ -174,12 +172,7 @@ priv const NO_RING: u64 = 18446744073709551615
 /// leaves from and its neighbours around that corner. The face of an arrow is the one on its left.
 priv struct EdgeWeb {
     corners: Vec<MeshCorner>
-    /// For each arrow, the corner it leaves from.
-    tail: Vec<u64>
-    /// For each arrow, the next one counter-clockwise that leaves from the same corner.
-    ccw: Vec<u64>
-    /// For each arrow, the next one clockwise that leaves from the same corner.
-    cw: Vec<u64>
+    arrows: Vec<Arrow>
     /// For each edge, the ring that it belongs to, or `NO_RING`.
     ring: Vec<u64>
     /// For each edge, the job that drew it. A job may only erase its own edges.
@@ -189,6 +182,16 @@ priv struct EdgeWeb {
     spare: Vec<u64>
     /// For each corner, some arrow that leaves from it.
     out: Vec<u64>
+}
+
+@derive(Copy)
+priv struct Arrow {
+    /// The corner it leaves from.
+    tail: u64
+    /// The next arrow counter-clockwise that leaves from the same corner.
+    ccw: u64
+    /// The next arrow clockwise that leaves from the same corner.
+    cw: u64
 }
 
 /// Part of a face's border: the arrows from `first` to `last`, each followed by `after`.
@@ -202,9 +205,7 @@ priv fn EdgeWeb.new(move corners: Vec<MeshCorner>) -> EdgeWeb {
     let n = corners.len()
     EdgeWeb {
         corners: move corners,
-        tail: Vec.with_capacity<u64>(6 * n),
-        ccw: Vec.with_capacity<u64>(6 * n),
-        cw: Vec.with_capacity<u64>(6 * n),
+        arrows: Vec.with_capacity<Arrow>(6 * n),
         ring: Vec.with_capacity<u64>(3 * n),
         job: Vec.with_capacity<u64>(3 * n),
         current_job: 0,
@@ -215,15 +216,15 @@ priv fn EdgeWeb.new(move corners: Vec<MeshCorner>) -> EdgeWeb {
 
 /// The corner that an arrow points to.
 @inline
-priv fn EdgeWeb.head(w: EdgeWeb, e: u64) -> u64 { w.tail[e ^ 1] }
+priv fn EdgeWeb.head(w: EdgeWeb, e: u64) -> u64 { w.arrows[e ^ 1].tail }
 
 /// The arrow after `e` around the face on its left.
 @inline
-priv fn EdgeWeb.after(w: EdgeWeb, e: u64) -> u64 { w.cw[e ^ 1] }
+priv fn EdgeWeb.after(w: EdgeWeb, e: u64) -> u64 { w.arrows[e ^ 1].cw }
 
 /// The arrow before `e` around the face on its left.
 @inline
-priv fn EdgeWeb.before(w: EdgeWeb, e: u64) -> u64 { w.ccw[e] ^ 1 }
+priv fn EdgeWeb.before(w: EdgeWeb, e: u64) -> u64 { w.arrows[e].ccw ^ 1 }
 
 @inline
 priv fn EdgeWeb.turn(w: EdgeWeb, a: u64, b: u64, c: u64) -> i64 {
@@ -237,13 +238,10 @@ priv fn EdgeWeb.circle_holds(w: EdgeWeb, a: u64, b: u64, c: u64, d: u64) -> bool
 
 /// Draws an edge that touches no other yet.
 priv fn EdgeWeb.draw(mut w: EdgeWeb, a: u64, b: u64) -> u64 {
-    let e = w.spare.pop() ?? w.tail.len()
-    if e == w.tail.len() {
-        for _ in 0..2 {
-            w.tail.push(0)
-            w.ccw.push(0)
-            w.cw.push(0)
-        }
+    let e = w.spare.pop() ?? w.arrows.len()
+    if e == w.arrows.len() {
+        w.arrows.push(Arrow { tail: a, ccw: e, cw: e })
+        w.arrows.push(Arrow { tail: b, ccw: e ^ 1, cw: e ^ 1 })
         w.ring.push(NO_RING)
         w.job.push(0)
     }
@@ -256,27 +254,27 @@ priv fn EdgeWeb.draw(mut w: EdgeWeb, a: u64, b: u64) -> u64 {
 
 @inline
 priv fn EdgeWeb.set_arrow(mut w: EdgeWeb, e: u64, corner: u64) {
-    w.tail[e] = corner
-    w.ccw[e] = e
-    w.cw[e] = e
+    w.arrows[e].tail = corner
+    w.arrows[e].ccw = e
+    w.arrows[e].cw = e
     w.out[corner] = e
 }
 
 /// Puts the lone arrow `e` just counter-clockwise of `f`, at the same corner.
 @inline
 priv fn EdgeWeb.place_after(mut w: EdgeWeb, e: u64, f: u64) {
-    let g = w.ccw[f]
-    w.ccw[f] = e
-    w.cw[e] = f
-    w.ccw[e] = g
-    w.cw[g] = e
+    let g = w.arrows[f].ccw
+    w.arrows[f].ccw = e
+    w.arrows[e].cw = f
+    w.arrows[e].ccw = g
+    w.arrows[g].cw = e
 }
 
 /// Draws an arrow from the head of `a` to the tail of `b`, across the face that both border. The
 /// new arrow's own face is the part with `b` to `a`.
 priv fn EdgeWeb.connect(mut w: EdgeWeb, a: u64, b: u64) -> u64 {
-    let e = w.draw(w.head(a), w.tail[b])
-    w.place_after(e, w.cw[a ^ 1])
+    let e = w.draw(w.head(a), w.arrows[b].tail)
+    w.place_after(e, w.arrows[a ^ 1].cw)
     w.place_after(e ^ 1, b)
     e
 }
@@ -289,11 +287,11 @@ priv fn EdgeWeb.erase(mut w: EdgeWeb, e: u64) {
 
 @inline
 priv fn EdgeWeb.lift_arrow(mut w: EdgeWeb, e: u64) {
-    let next = w.ccw[e]
-    let previous = w.cw[e]
-    w.ccw[previous] = next
-    w.cw[next] = previous
-    w.out[w.tail[e]] = next
+    let next = w.arrows[e].ccw
+    let previous = w.arrows[e].cw
+    w.arrows[previous].ccw = next
+    w.arrows[next].cw = previous
+    w.out[w.arrows[e].tail] = next
 }
 
 /// Triangulates the corners from `lo` up to `hi`, at least two, without looking at any ring.
@@ -327,17 +325,17 @@ priv fn EdgeWeb.join_all(mut w: EdgeWeb, lo: u64, hi: u64) -> BorderRun {
     let l = left.last
     let r = right.first
     while true {
-        if w.turn(w.tail[l], w.head(l), w.tail[r]) > 0 {
+        if w.turn(w.arrows[l].tail, w.head(l), w.arrows[r].tail) > 0 {
             l = w.after(l)
-        } else if w.turn(w.tail[r], w.head(r), w.tail[l]) < 0 {
-            r = w.ccw[r ^ 1]
+        } else if w.turn(w.arrows[r].tail, w.head(r), w.arrows[l].tail) < 0 {
+            r = w.arrows[r ^ 1].ccw
         } else {
             break
         }
     }
     let base = w.connect(r ^ 1, l) ^ 1
-    let first = if w.tail[l] == w.tail[left.first] { base } else { left.first }
-    let last = if w.tail[r] == w.tail[right.last] { base ^ 1 } else { right.last }
+    let first = if w.arrows[l].tail == w.arrows[left.first].tail { base } else { left.first }
+    let last = if w.arrows[r].tail == w.arrows[right.last].tail { base ^ 1 } else { right.last }
     w.zip(base)
     BorderRun { first, last }
 }
@@ -349,22 +347,22 @@ priv fn EdgeWeb.join_all(mut w: EdgeWeb, lo: u64, hi: u64) -> BorderRun {
 priv fn EdgeWeb.zip(mut w: EdgeWeb, base: u64) {
     let e = base
     while true {
-        let p = w.tail[e]
+        let p = w.arrows[e].tail
         let q = w.head(e)
 
-        let left = w.ccw[e]
+        let left = w.arrows[e].ccw
         let left_fits = w.turn(p, q, w.head(left)) > 0
         while left_fits && w.job[left >> 1] == w.current_job {
-            let next = w.ccw[left]
+            let next = w.arrows[left].ccw
             if !w.circle_holds(p, q, w.head(left), w.head(next)) { break }
             w.erase(left)
             left = next
         }
 
-        let right = w.cw[e ^ 1]
+        let right = w.arrows[e ^ 1].cw
         let right_fits = w.turn(p, q, w.head(right)) > 0
         while right_fits && w.job[right >> 1] == w.current_job {
-            let next = w.cw[right]
+            let next = w.arrows[right].cw
             if !w.circle_holds(p, q, w.head(right), w.head(next)) { break }
             w.erase(right)
             right = next
@@ -401,7 +399,7 @@ priv fn EdgeWeb.add_side(mut w: EdgeWeb, side: RingSide) fails { MeshError } {
         let bend = w.turn(a, c, b)
         // The places go from left to right, so this tells whether `b` and `c` lie on the same side.
         if bend == 0 && (c > a) == (b > a) { fail MeshError.CrossingEdges }
-        let next = w.ccw[start]
+        let next = w.arrows[start].ccw
         if bend > 0 && w.turn(a, w.head(next), b) < 0 { break }
         start = next
         // Never true: the triangles around `a` leave no gap towards another corner.
@@ -423,7 +421,7 @@ priv fn EdgeWeb.add_side(mut w: EdgeWeb, side: RingSide) fails { MeshError } {
         if bend < 0 { e = w.after(right) }
     }
     let b_start = w.after(e)
-    let a_start = w.ccw[start] ^ 1
+    let a_start = w.arrows[start].ccw ^ 1
     for f in crossed { w.erase(f) }
 
     let new_edge = w.connect(a_start, b_start)
@@ -463,18 +461,18 @@ priv fn EdgeWeb.fill_run(mut w: EdgeWeb, border: Vec<u64>, lo: u64, hi: u64) -> 
     // `l` and `r` are the last arrows cut off by the string so far, on either side.
     let l = left.first
     let r = right.last
-    if w.turn(w.head(l), w.tail[l], w.tail[r]) >= 0 {
+    if w.turn(w.head(l), w.arrows[l].tail, w.arrows[r].tail) >= 0 {
         return BorderRun { first: right.first, last: left.last }
     }
     while true {
         let p = w.head(l)
-        let q = w.tail[r]
+        let q = w.arrows[r].tail
         let next_l = w.after(l)
         let next_r = w.before(r)
         let cut_left = l != left.last && w.turn(w.head(next_l), p, q) < 0
-        let cut_right = r != right.first && w.turn(p, q, w.tail[next_r]) < 0
+        let cut_right = r != right.first && w.turn(p, q, w.arrows[next_r].tail) < 0
         // When both can be cut, one of the two corners may hide the other.
-        if cut_left && (!cut_right || w.turn(q, w.head(next_l), w.tail[next_r]) > 0) {
+        if cut_left && (!cut_right || w.turn(q, w.head(next_l), w.arrows[next_r].tail) > 0) {
             l = next_l
         } else if cut_right {
             r = next_r
@@ -500,7 +498,7 @@ priv fn EdgeWeb.first_inner_edge(w: EdgeWeb, place: Vec<u64>, count: u64) -> u64
     let next = place[(at + 1) % count]
     let previous = place[(at + count - 1) % count]
     let e = w.out[corner]
-    while w.head(e) != next { e = w.ccw[e] }
+    while w.head(e) != next { e = w.arrows[e].ccw }
     if w.turn(previous, corner, next) > 0 { e } else { e ^ 1 }
 }
 
@@ -509,7 +507,7 @@ priv fn EdgeWeb.first_inner_edge(w: EdgeWeb, place: Vec<u64>, count: u64) -> u64
 /// Fails if that leaves out a ring, because the ring is then outside the outline or in a hole.
 priv fn EdgeWeb.collect(w: EdgeWeb, start: u64, rings: u64) -> Vec<Triangle> fails { MeshError } {
     let triangles: Vec<Triangle> = Vec.with_capacity<Triangle>(w.corners.len() + 2 * rings)
-    let done = Vec.filled<bool>(w.tail.len(), false)
+    let done = Vec.filled<bool>(w.arrows.len(), false)
     let reached = Vec.filled<bool>(rings, false)
     let waiting: Vec<u64> = [start]
     while waiting.try_pop() is .Some(e) {
@@ -517,9 +515,9 @@ priv fn EdgeWeb.collect(w: EdgeWeb, start: u64, rings: u64) -> Vec<Triangle> fai
         let f = w.after(e)
         let g = w.after(f)
         triangles.push(Triangle {
-            a: w.corners[w.tail[e]].source,
-            b: w.corners[w.tail[f]].source,
-            c: w.corners[w.tail[g]].source,
+            a: w.corners[w.arrows[e].tail].source,
+            b: w.corners[w.arrows[f].tail].source,
+            c: w.corners[w.arrows[g].tail].source,
         })
         for side in [e, f, g] {
             done[side] = true
