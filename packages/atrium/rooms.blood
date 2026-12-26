@@ -46,7 +46,7 @@ pub enum RoomShape {
     /// The outline, joined.
     Outline(RoomOutline)
     /// There is no shape, or it is unsupported or invalid. `reason` is a stable, deterministic tag
-    /// (for example `"no_representation"` or `"unsupported:IFCADVANCEDBREP"`). A floor with neither
+    /// (for example `"no_representation"` or `"unsupported:IFCSPHERICALSURFACE"`). A floor with neither
     /// a shape of its own nor slabs or rooms with one has `"no_slabs_or_rooms"`.
     Missing { reason: str }
 }
