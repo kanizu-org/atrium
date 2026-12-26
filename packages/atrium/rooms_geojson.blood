@@ -135,6 +135,8 @@ pub struct GeoJsonExport {
     pub map_crs_name: Option<str>
     /// Target geodetic datum from `IFCPROJECTEDCRS.GeodeticDatum` when `position_label == "map_conversion"`.
     pub map_crs_datum: Option<str>
+    /// What came of the property sets, or `.None` if the caller chose `PropertyChoice.Nothing`.
+    pub properties: Option<PropertyReport>
 }
 
 /// What went wrong when placing IFC rooms on the map or writing GeoJSON.
@@ -248,6 +250,7 @@ pub fn describe_available_positions(avail: AvailablePositions) -> str {
 /// - `position`: caller-selected positioning strategy (`MapConversion`, `Caller`, or `RoughSite`;
 ///   no default).
 /// - `decimals`: GeoJSON coordinate decimal places (`0..=15`; no default; `6` ≈ 10 cm, `9` ≈ 0.1 mm).
+/// - `properties`: which property sets and quantities each room and floor carries (no default).
 ///
 /// **Datum caveat:** `transfuse` never applies a datum shift; output coordinates on non-WGS84
 /// grids differ from WGS84 by the datum shift.
@@ -258,6 +261,7 @@ pub fn ifc_to_geojson(
     join_grid_m: f64,
     position: PositionSource,
     decimals: u8,
+    properties: PropertyChoice,
 ) -> GeoJsonExport fails { GeoJsonExportError } {
     let rooms = try {
         read_building_rooms(file, max_arc_sagitta_m, join_grid_m)?
@@ -269,7 +273,7 @@ pub fn ifc_to_geojson(
     } catch {
         e => fail GeoJsonExportError.MapPosition(e)
     }
-    write_rooms_geojson(file, rooms, map_pos, position, decimals)?
+    write_rooms_geojson(file, rooms, map_pos, position, decimals, properties)?
 }
 
 /// Places an already-extracted `BuildingRooms` onto WGS84 and writes an RFC 7946 GeoJSON
@@ -283,6 +287,10 @@ pub fn ifc_to_geojson(
 /// - `map_pos`: map-position records extracted by `plasma.read_ifc_map_position`.
 /// - `position`: caller-chosen positioning mode (no default).
 /// - `decimals`: coordinate decimal places (`0..=15`; no default).
+/// - `properties`: which property sets and quantities each room and floor carries (no default). They
+///   stand in `properties` as an object of sets, each an object of properties. Lengths, areas and
+///   volumes are in metres, square metres and cubic metres, all else in the unit of the file. A
+///   bounded value is an object of `lower`, `upper` and `set_point`.
 ///
 /// **Datum caveat:** `transfuse` never shifts datums; grids on non-WGS84 datums differ from WGS84
 /// by the datum shift.
@@ -292,9 +300,16 @@ pub fn write_rooms_geojson(
     map_pos: plasma.IfcMapPosition,
     position: PositionSource,
     decimals: u8,
+    properties: PropertyChoice,
 ) -> GeoJsonExport fails { GeoJsonExportError } {
     let avail = summarize_available_positions(map_pos)
     let resolved = geojson_resolve_projector(file, rooms, map_pos, move avail, position)?
+
+    let sets = try {
+        property_source(file, properties)?
+    } catch {
+        e => fail GeoJsonExportError.Rooms(.Ifc(e))
+    }
 
     let writer = try {
         plasma.GeoJsonCollectionWriter.new(decimals)?
@@ -312,7 +327,7 @@ pub fn write_rooms_geojson(
     let unused_shapes: Vec<UnusedShape> = []
 
     for floor in rooms.floors {
-        let floor_feat = geojson_make_floor_feature(floor, resolved, decimals)?
+        let floor_feat = geojson_make_floor_feature(file, floor, resolved, decimals, mut sets)?
         if floor_feat.geometry is .Some(_) {
             outlined_floor_count += 1u64
             if floor.shape is RoomShape.Outline(o) {
@@ -336,12 +351,14 @@ pub fn write_rooms_geojson(
         for room in floor.rooms {
             geojson_push_room(
                 mut writer,
+                file,
                 room,
                 resolved,
                 decimals,
                 mut room_count,
                 mut outlined_room_count,
                 mut missing_rooms,
+                mut sets,
             )?
         }
     }
@@ -349,12 +366,14 @@ pub fn write_rooms_geojson(
     for room in rooms.unfloored_rooms {
         geojson_push_room(
             mut writer,
+            file,
             room,
             resolved,
             decimals,
             mut room_count,
             mut outlined_room_count,
             mut missing_rooms,
+            mut sets,
         )?
     }
 
@@ -377,6 +396,7 @@ pub fn write_rooms_geojson(
         position_label: resolved.position_label,
         map_crs_name: resolved.map_crs_name,
         map_crs_datum: resolved.map_crs_datum,
+        properties: property_report(sets),
     }
 }
 
@@ -798,9 +818,11 @@ priv fn geojson_ring_survives(ring: [plasma.Coord], decimals: u8) -> bool {
 }
 
 priv fn geojson_make_floor_feature(
+    file: plasma.StepFile,
     floor: Floor,
     proj: ResolvedProjector,
     decimals: u8,
+    mut sets: PropertySource,
 ) -> plasma.GeoJsonFeature fails { GeoJsonExportError } {
     let geometry: Option<plasma.WkbGeometry> = .None
     let outline_label = ""
@@ -821,6 +843,7 @@ priv fn geojson_make_floor_feature(
         plasma.GeoJsonProperty { name: "outline", value: plasma.GeoJsonValue.Text(outline_label) },
         plasma.GeoJsonProperty { name: "position", value: plasma.GeoJsonValue.Text(proj.position_label.clone()) },
     ]
+    property_add(mut sets, file, floor.id, mut props)
     plasma.GeoJsonFeature {
         id: .Some(plasma.GeoJsonId.Text(floor.global_id.clone())),
         geometry,
@@ -841,12 +864,14 @@ priv fn geojson_outline_label(source: OutlineSource) -> str {
 
 priv fn geojson_push_room(
     mut writer: plasma.GeoJsonCollectionWriter,
+    file: plasma.StepFile,
     room: Room,
     proj: ResolvedProjector,
     decimals: u8,
     mut room_count: u64,
     mut outlined_room_count: u64,
     mut missing_rooms: Vec<MissingRoomReport>,
+    mut sets: PropertySource,
 ) -> () fails { GeoJsonExportError } {
     let geom: Option<plasma.WkbGeometry> = .None
     let elev_val = plasma.GeoJsonValue.Null
@@ -891,6 +916,7 @@ priv fn geojson_push_room(
         plasma.GeoJsonProperty { name: "outline", value: plasma.GeoJsonValue.Text(outline_label) },
         plasma.GeoJsonProperty { name: "position", value: plasma.GeoJsonValue.Text(proj.position_label.clone()) },
     ]
+    property_add(mut sets, file, room.id, mut props)
     let feat = plasma.GeoJsonFeature {
         id: .Some(plasma.GeoJsonId.Text(room.global_id.clone())),
         geometry: geom,

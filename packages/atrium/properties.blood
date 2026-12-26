@@ -1,0 +1,256 @@
+namespace atrium
+
+// Property sets and quantities of rooms and floors, as JSON.
+//
+// JSON has nowhere to say a unit, so lengths, areas and volumes are written in metres, square metres and
+// cubic metres. All other measures stay in the unit that the file has them in.
+
+/// Which property sets and sets of quantities go into the GeoJSON of rooms and floors. A file can hold
+/// tens of thousands of properties, so there is no default.
+@derive(Eq, Show)
+pub enum PropertyChoice {
+    /// None of them. The features then have no `properties` among their properties.
+    Nothing
+    /// All of them.
+    All
+    /// Only the sets with these names.
+    Named(Vec<str>)
+}
+
+/// What came of writing the property sets.
+@derive(Eq, Show)
+pub struct PropertyReport {
+    /// How many sets and properties were left out, because they are broken, of a kind that isn't read, or
+    /// a length, area or volume without a unit. One that several rooms share counts for each of them.
+    pub left_out: u64
+    /// How many properties were left out, because their set has one of that name before. Several sets of
+    /// one name count as one set.
+    pub repeated: u64
+    /// Names in `PropertyChoice.Named` that no set of a room or floor has.
+    pub unknown_sets: Vec<str>
+}
+
+// The sets of the file, ready to be written for one room or floor after the other.
+priv struct PropertySource {
+    // `.None` if no sets are wanted.
+    index: Option<plasma.IfcPropertyIndex>
+    units: plasma.IfcMeasureUnits
+    // Units that properties name for themselves. `.None` for one that can't be read.
+    own_units: Map<u64, Option<plasma.IfcUnitSize>>
+    all: bool
+    // The names that were asked for, if not all. With each, whether a set has it.
+    wanted: Vec<WantedSet>
+    left_out: u64
+    repeated: u64
+}
+
+priv struct WantedSet {
+    name: str
+    found: bool
+}
+
+priv fn property_source(file: plasma.StepFile, choice: PropertyChoice) -> PropertySource fails { plasma.IfcError } {
+    PropertySource {
+        index: if choice is .Nothing { .None } else { .Some(plasma.read_ifc_property_index(file)) },
+        units: plasma.read_ifc_measure_units(file)?,
+        own_units: Map.new<u64, Option<plasma.IfcUnitSize>>(),
+        all: choice is .All,
+        wanted: match choice {
+            .Named(names) => names.map({ name => WantedSet { name: name.clone(), found: false } }),
+            _ => [],
+        },
+        left_out: 0u64,
+        repeated: 0u64,
+    }
+}
+
+priv fn property_report(source: PropertySource) -> Option<PropertyReport> {
+    if source.index is .None {
+        return .None
+    }
+    let unknown_sets: Vec<str> = []
+    for set in source.wanted {
+        if !set.found {
+            unknown_sets.push(set.name.clone())
+        }
+    }
+    .Some(PropertyReport { left_out: source.left_out, repeated: source.repeated, unknown_sets })
+}
+
+// Adds the sets of a room or floor to its properties, as an object of objects.
+priv fn property_add(
+    mut source: PropertySource,
+    file: plasma.StepFile,
+    object_id: u64,
+    mut to: Vec<plasma.GeoJsonProperty>,
+) {
+    let read = match source.index {
+        .Some(index) => index.sets_of(file, object_id),
+        .None => return,
+    }
+    source.left_out += read.left_out
+    let names: Vec<str> = []
+    for set in read.sets {
+        // GeoJSON needs a name, and the empty one is as good as none.
+        names.push(set.name.clone() ?? "")
+    }
+    let out: Vec<plasma.GeoJsonProperty> = []
+    for group in property_same_names(names.view_of()) {
+        let name = names[group[0u64]].clone()
+        if !source.all && !property_wanted(mut source.wanted, name) {
+            continue
+        }
+        // Several sets of one name become one. Revit writes such sets for a storey and its type.
+        let members: Vec<plasma.IfcProperty> = []
+        for at in group {
+            for property in read.sets[at].properties {
+                members.push(property.clone())
+            }
+        }
+        let value = property_members(mut source, file, members.view_of())
+        out.push(plasma.GeoJsonProperty { name, value })
+    }
+    to.push(plasma.GeoJsonProperty { name: "properties", value: plasma.GeoJsonValue.Object(out) })
+}
+
+// The places of each name in rising order, and the groups in the order of their first place. Names come
+// from the file, so they are sorted and not put in a `Map`, where they could be chosen to fall together.
+priv fn property_same_names(names: [str]) -> Vec<Vec<u64>> {
+    let order = Vec.with_capacity<u64>(names.len())
+    for i in 0u64..names.len() {
+        order.push(i)
+    }
+    order.sort_by({ a, b => if names[a] == names[b] { a.cmp(b) } else { names[a].cmp(names[b]) } })
+    let groups: Vec<Vec<u64>> = []
+    for at in order {
+        let last = groups.len()
+        if last > 0u64 && names[groups[last - 1u64][0u64]] == names[at] {
+            groups[last - 1u64].push(at)
+        } else {
+            groups.push([at])
+        }
+    }
+    groups.sort_by({ a, b => a[0u64].cmp(b[0u64]) })
+    groups
+}
+
+priv fn property_wanted(mut wanted: Vec<WantedSet>, name: str) -> bool {
+    let hit = false
+    for set in mut wanted {
+        if set.name == name {
+            set.found = true
+            hit = true
+        }
+    }
+    hit
+}
+
+priv fn property_members(mut source: PropertySource, file: plasma.StepFile, properties: [plasma.IfcProperty]) -> plasma.GeoJsonValue {
+    let out: Vec<plasma.GeoJsonProperty> = []
+    for property in properties {
+        let value = match property.value {
+            .Complex(inner) => property_members(mut source, file, inner.properties.view_of()),
+            _ => {
+                let factor = property_factor(mut source, file, property) ?? {
+                    source.left_out += 1u64
+                    continue
+                }
+                property_value(property.value, factor) ?? {
+                    source.left_out += 1u64
+                    continue
+                }
+            }
+        }
+        out.push(plasma.GeoJsonProperty { name: property.name.clone(), value })
+    }
+    let names: Vec<str> = []
+    for property in out {
+        names.push(property.name.clone())
+    }
+    let groups = property_same_names(names.view_of())
+    if groups.len() < out.len() {
+        source.repeated += out.len() - groups.len()
+        let keep = Vec.filled<bool>(out.len(), false)
+        for group in groups {
+            keep[group[0u64]] = true
+        }
+        let at = 0u64
+        out.retain({ _ =>
+            at += 1u64
+            keep[at - 1u64]
+        })
+    }
+    plasma.GeoJsonValue.Object(out)
+}
+
+// What to multiply the numbers of a property with, or `.None` for a length, area or volume whose unit
+// isn't known.
+priv fn property_factor(mut source: PropertySource, file: plasma.StepFile, property: plasma.IfcProperty) -> Option<f64> {
+    let measure = property.measure ?? { return .Some(1.0) }
+    let kind = plasma.ifc_measure_unit_kind(measure) ?? { return .Some(1.0) }
+    if kind == plasma.IfcUnitKind.PlaneAngle {
+        return .Some(1.0)
+    }
+    if property.unit_id is .Some(id) {
+        if !source.own_units.contains(id) {
+            source.own_units.insert(id, (try plasma.ifc_unit_to_si(file, id)).ok())
+        }
+        let size = (source.own_units.lookup(id) ?? .None)?
+        return if size.kind == kind { .Some(size.si_per_unit) } else { .None }
+    }
+    match kind {
+        .Length => source.units.metres_per_length_unit,
+        .Area => source.units.square_metres_per_area_unit,
+        .Volume => source.units.cubic_metres_per_volume_unit,
+        .PlaneAngle => .Some(1.0),
+    }
+}
+
+// `.None` for a number that JSON can't hold.
+priv fn property_value(value: plasma.IfcPropertyValue, factor: f64) -> Option<plasma.GeoJsonValue> {
+    match value {
+        .Null => .Some(.Null),
+        .Bool(b) => .Some(.Bool(b)),
+        .Text(text) => .Some(.Text(text.clone())),
+        .Integer(i) => {
+            if factor != 1.0 {
+                return property_scaled(i.to_f64(), factor)
+            }
+            if i < plasma.GEOJSON_MIN_SAFE_INT || i > plasma.GEOJSON_MAX_SAFE_INT {
+                return .None
+            }
+            .Some(.Integer(i))
+        }
+        .Number(x) => property_scaled(x, factor),
+        .List(items) => {
+            let out = Vec.with_capacity<plasma.GeoJsonValue>(items.len())
+            for item in items {
+                out.push(property_value(item, factor)?)
+            }
+            .Some(.Array(out))
+        }
+        .Range(range) => .Some(.Object([
+            plasma.GeoJsonProperty { name: "lower", value: property_boxed(range.lower.view_of(), factor)? },
+            plasma.GeoJsonProperty { name: "upper", value: property_boxed(range.upper.view_of(), factor)? },
+            plasma.GeoJsonProperty { name: "set_point", value: property_boxed(range.set_point.view_of(), factor)? },
+        ])),
+        // `property_members` writes these.
+        .Complex(_) => .None,
+    }
+}
+
+priv fn property_boxed(value: [plasma.IfcPropertyValue], factor: f64) -> Option<plasma.GeoJsonValue> {
+    property_value(value[0u64], factor)
+}
+
+priv fn property_scaled(x: f64, factor: f64) -> Option<plasma.GeoJsonValue> {
+    let scaled = x * factor
+    if factor < 1.0 {
+        // 2700 mm are 2.7 m, but 2700 * 0.001 is 2.7000000000000002.
+        let inverse = (1.0 / factor).round()
+        if 1.0 / inverse == factor {
+            scaled = x / inverse
+        }
+    }
+    if scaled.is_finite() { .Some(.Number(scaled)) } else { .None }
+}

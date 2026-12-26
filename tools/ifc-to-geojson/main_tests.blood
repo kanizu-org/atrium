@@ -214,3 +214,19 @@ test "ifc-to-geojson says what the floors leave out" {
     assert both[0u64].contains("3 floor(s)") && both[0u64].contains("stairwells and shafts, stay covered")
     assert both[1u64].contains("1 floor(s)") && both[1u64].contains("walls are left out as gaps")
 }
+
+test "ifc-to-geojson takes names of property sets and says which ones no room has" {
+    assert cli_parse_args(["in.ifc"])?.properties == .Nothing
+    assert cli_parse_args(["--properties", "none", "in.ifc"])?.properties == .Nothing
+    assert cli_parse_args(["--properties", "all", "in.ifc"])?.properties == .All
+    assert cli_parse_args(["--properties", "Pset_SpaceCommon, GSA Space Areas", "in.ifc"])?.properties
+        == .Named(["Pset_SpaceCommon", "GSA Space Areas"])
+    assert (try cli_parse_args(["in.ifc", "--properties"])).is_err()
+    assert (try cli_parse_args(["--properties", ",", "in.ifc"])).is_err()
+
+    let quiet = atrium.PropertyReport { left_out: 0u64, repeated: 0u64, unknown_sets: [] }
+    assert cli_property_notes(quiet).is_empty()
+    let notes = cli_property_notes(atrium.PropertyReport { left_out: 2u64, repeated: 1u64, unknown_sets: ["Pset_X"] })
+    assert notes.len() == 3u64
+    assert notes[0u64] == "warning: no room or floor has a property set named 'Pset_X'"
+}

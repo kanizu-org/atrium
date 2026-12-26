@@ -1,0 +1,110 @@
+namespace atrium
+
+// Tests for the property sets in the GeoJSON, on made-up files.
+
+const PROPERTIES_TEST_FILE: str = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('SCHEMA'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('P',$,'P',$,$,$,$,(),#2);
+#2=IFCUNITASSIGNMENT((LENGTH,AREA,#5));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#4=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#5=IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.);
+#6=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#7=IFCCONVERSIONBASEDUNIT(*,.LENGTHUNIT.,'FOOT',#8);
+#8=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(0.3048),#6);
+#9=IFCCONVERSIONBASEDUNIT(*,.AREAUNIT.,'SQUARE FOOT',#10);
+#10=IFCMEASUREWITHUNIT(IFCAREAMEASURE(0.09290304),#4);
+#11=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);
+#20=IFCSITE('S',$,'S',$,$,$,$,$,.ELEMENT.,(48,51,24),(2,21,8),0.,$,$);
+#21=IFCBUILDINGSTOREY('F',$,'Ground',$,$,$,$,$,.ELEMENT.,0.);
+#22=IFCSPACE('R1',$,'1',$,$,$,$,$,.ELEMENT.,.INTERNAL.,$);
+#23=IFCSPACE('R2',$,'2',$,$,$,$,$,.ELEMENT.,.INTERNAL.,$);
+#30=IFCRELAGGREGATES('A',$,$,$,#1,(#20));
+#31=IFCRELAGGREGATES('B',$,$,$,#20,(#21));
+#32=IFCRELAGGREGATES('C',$,$,$,#21,(#22,#23));
+#40=IFCRELDEFINESBYPROPERTIES('D',$,$,$,(#22,#23),#50);
+#41=IFCRELDEFINESBYPROPERTIES('E',$,$,$,(#22),#60);
+#42=IFCRELDEFINESBYPROPERTIES('F',$,$,$,(#21),#70);
+#50=IFCPROPERTYSET('G',$,'Shared 部屋',$,(#51));
+#51=IFCPROPERTYSINGLEVALUE('Use',$,IFCLABEL('Küche'),$);
+#60=IFCELEMENTQUANTITY('H',$,'Sizes',$,$,(#61,#62,#63,#64,#65,#66,#67));
+#61=IFCQUANTITYLENGTH('Height',$,$,2700.);
+#62=IFCQUANTITYAREA('Area',$,$,100.);
+#63=IFCQUANTITYVOLUME('Volume',$,$,33.5);
+#64=IFCQUANTITYCOUNT('Doors',$,$,2.);
+#65=IFCQUANTITYAREA('Own unit',$,#9,100.);
+#66=IFCQUANTITYAREA('Wrong unit',$,#3,100.);
+#67=IFCQUANTITYLENGTH('Height',$,$,1.);
+#70=IFCPROPERTYSET('I',$,'Mixed',$,(#71,#72,#73,#74,#75));
+#71=IFCPROPERTYBOUNDEDVALUE('Heights',$,IFCLENGTHMEASURE(3000.),IFCLENGTHMEASURE(2000.),$);
+#72=IFCPROPERTYLISTVALUE('Widths',$,(IFCPOSITIVELENGTHMEASURE(900.),IFCPOSITIVELENGTHMEASURE(1000.)),$);
+#73=IFCCOMPLEXPROPERTY('Layers',$,'x',(#76,#77));
+#74=IFCPROPERTYSINGLEVALUE('Angle',$,IFCPLANEANGLEMEASURE(1.5),$);
+#75=IFCPROPERTYSINGLEVALUE('Too large',$,IFCINTEGER(9007199254740993),$);
+#76=IFCPROPERTYSINGLEVALUE('Thick',$,IFCLENGTHMEASURE(20.),$);
+#77=IFCPROPERTYSINGLEVALUE('Known',$,$,$);
+ENDSEC;
+END-ISO-10303-21;
+"#
+
+priv fn properties_test_export(schema: str, length: str, area: str, choice: PropertyChoice) -> GeoJsonExport fails { plasma.StepError, GeoJsonExportError } {
+    let text = PROPERTIES_TEST_FILE.replace("SCHEMA'", "${schema}'").replace("(LENGTH,AREA,", "(${length},${area},")
+    let file = plasma.read_step(std.bytes.of_str(text).view_of())?
+    let place = PositionSource.RoughSite { site_id: .None, ifc2x3_longitude: .Some(.EastPositive) }
+    ifc_to_geojson(file, 0.01, 0.001, place, 9u8, choice)?
+}
+
+test "property sets come out by set and name, in metres and square metres" {
+    for schema in ["IFC2X3", "IFC4", "IFC4X3_ADD2"] {
+        let out = properties_test_export(schema, "#3", "#4", .All)?
+        assert out.geojson.contains(
+            r#""properties":{"Shared 部屋":{"Use":"Küche"},"Sizes":{"Height":2.7,"Area":100.0,"Volume":33.5,"Doors":2.0,"Own unit":9.290304}}"#
+        )
+        assert out.geojson.contains(r#""floor_id":"F","outline":"no_representation","position":"rough","properties":{"Shared 部屋":{"Use":"Küche"}}"#)
+        assert out.geojson.contains(
+            r#""properties":{"Mixed":{"Heights":{"lower":2.0,"upper":3.0,"set_point":null},"Widths":[0.9,1.0],"Layers":{"Thick":0.02,"Known":null},"Angle":1.5}}"#
+        )
+        // An area in millimetres and a number that JSON readers would round, then the second height.
+        assert out.properties == .Some(PropertyReport { left_out: 2u64, repeated: 1u64, unknown_sets: [] })
+    }
+}
+
+test "property sets of a file in feet" {
+    let out = properties_test_export("IFC2X3", "#7", "#9", .All)?
+    assert out.geojson.contains(r#""Sizes":{"Height":822.96,"Area":9.290304,"#)
+}
+
+test "an area without a unit is left out" {
+    // The project names an angle instead of an area.
+    let out = properties_test_export("IFC4", "#3", "#11", .All)?
+    assert out.geojson.contains(r#""Sizes":{"Height":2.7,"Volume":33.5,"#)
+    assert out.properties == .Some(PropertyReport { left_out: 3u64, repeated: 1u64, unknown_sets: [] })
+}
+
+test "only the sets that were asked for come out, and none without asking" {
+    let named = properties_test_export("IFC4", "#3", "#4", .Named(["Sizes", "Nowhere"]))?
+    assert named.geojson.contains(r#""properties":{"Sizes":{"Height":2.7,"#)
+    assert !named.geojson.contains("Shared")
+    // A room or floor without the set has none of it, and still says so.
+    assert named.geojson.contains(r#""properties":{}"#)
+    assert named.properties == .Some(PropertyReport { left_out: 1u64, repeated: 1u64, unknown_sets: ["Nowhere"] })
+
+    let none = properties_test_export("IFC4", "#3", "#4", .Nothing)?
+    assert none.properties is .None
+    assert !none.geojson.contains(r#""properties":{}"#)
+    assert !none.geojson.contains("Sizes")
+}
+
+test "sets of one name in one room become one set" {
+    let groups = property_same_names(["b", "a", "b", "", "a", "b"])
+    assert groups == [[0u64, 2u64, 5u64], [1u64, 4u64], [3u64]]
+}
+
+test "lengths keep their short form when they are turned into metres" {
+    assert property_scaled(2700.0, 0.001) == .Some(.Number(2.7))
+    assert property_scaled(10.0, 0.3048) == .Some(.Number(3.048))
+    assert property_scaled(1.0e308, 1000.0) is .None
+}

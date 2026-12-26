@@ -59,7 +59,7 @@ test "atrium reference room 1 mm to EPSG:32633 matches to 2e-9 deg" {
 
     let step = plasma.read_step(std.bytes.of_str(ifc).view_of())?
     let utm33n = transfuse.UtmZone.from_wgs84_epsg(32633u32)?.projection()
-    let exp = ifc_to_geojson(step, 0.01, 0.001, PositionSource.MapConversion { projection: utm33n }, 11u8)?
+    let exp = ifc_to_geojson(step, 0.01, 0.001, PositionSource.MapConversion { projection: utm33n }, 11u8, .Nothing)?
 
     assert exp.floor_count == 1u64
     assert exp.room_count == 1u64
@@ -90,7 +90,7 @@ test "atrium reference room 2 feet to EPSG:32756 matches to 2e-9 deg" {
 
     let step = plasma.read_step(std.bytes.of_str(ifc).view_of())?
     let utm56s = transfuse.UtmZone.from_wgs84_epsg(32756u32)?.projection()
-    let exp = ifc_to_geojson(step, 0.01, 0.001, PositionSource.MapConversion { projection: utm56s }, 11u8)?
+    let exp = ifc_to_geojson(step, 0.01, 0.001, PositionSource.MapConversion { projection: utm56s }, 11u8, .Nothing)?
 
     let ring = atrium_test_parse_first_poly_ring(exp.geojson)
     assert ring.len() == 5u64
@@ -118,6 +118,7 @@ test "atrium reference room 3 feet rough site position matches to 2e-9 deg" {
         0.001,
         PositionSource.RoughSite { site_id: .None, ifc2x3_longitude: .None },
         11u8,
+        .Nothing,
     )?
     assert exp.position_label == "rough"
 
@@ -160,6 +161,7 @@ test "atrium caller similarity non-metre map unit and IFC2X3 IFC4 IFC4X3 hierarc
         0.001,
         PositionSource.Caller { transform: fit.transform, projection: utm33n },
         11u8,
+        .Nothing,
     )?
     assert exp_c.position_label == "caller"
     let ring_c = atrium_test_parse_first_poly_ring(exp_c.geojson)
@@ -173,7 +175,7 @@ test "atrium caller similarity non-metre map unit and IFC2X3 IFC4 IFC4X3 hierarc
 
     let step_ft = plasma.read_step(std.bytes.of_str(ifc_ft_map).view_of())?
     let utm56s = transfuse.UtmZone.from_wgs84_epsg(32756u32)?.projection()
-    let exp_ft = ifc_to_geojson(step_ft, 0.01, 0.001, PositionSource.MapConversion { projection: utm56s }, 11u8)?
+    let exp_ft = ifc_to_geojson(step_ft, 0.01, 0.001, PositionSource.MapConversion { projection: utm56s }, 11u8, .Nothing)?
     let ring_ft = atrium_test_parse_first_poly_ring(exp_ft.geojson)
     assert atrium_test_close(ring_ft[0u64].0, 151.194933017, 2.0e-9)
     assert atrium_test_close(ring_ft[0u64].1, -33.850034760, 2.0e-9)
@@ -203,6 +205,7 @@ test "atrium caller similarity non-metre map unit and IFC2X3 IFC4 IFC4X3 hierarc
         0.001,
         PositionSource.RoughSite { site_id: .None, ifc2x3_longitude: .Some(Ifc2x3LongitudeSign.WestPositive) },
         9u8,
+        .Nothing,
     )?
     let exp_e = ifc_to_geojson(
         step23,
@@ -210,6 +213,7 @@ test "atrium caller similarity non-metre map unit and IFC2X3 IFC4 IFC4X3 hierarc
         0.001,
         PositionSource.RoughSite { site_id: .None, ifc2x3_longitude: .Some(Ifc2x3LongitudeSign.EastPositive) },
         9u8,
+        .Nothing,
     )?
     let exp_w2 = ifc_to_geojson(
         step23,
@@ -217,6 +221,7 @@ test "atrium caller similarity non-metre map unit and IFC2X3 IFC4 IFC4X3 hierarc
         0.001,
         PositionSource.RoughSite { site_id: .None, ifc2x3_longitude: .Some(Ifc2x3LongitudeSign.WestPositive) },
         9u8,
+        .Nothing,
     )?
     // Determinism: identical byte-for-byte output on repeat run.
     assert exp_w.geojson == exp_w2.geojson
@@ -240,7 +245,7 @@ test "atrium stops cleanly on every error condition" {
     // 1. Missing map conversion (lists what the file DOES have: site lat/lon + TrueNorth).
     let ifc_no_mc = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n#2=IFCUNITASSIGNMENT((#1));\n#3=IFCCARTESIANPOINT((0.,0.,0.));\n#4=IFCAXIS2PLACEMENT3D(#3,$,$);\n#5=IFCDIRECTION((0.,1.));\n#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,#5);\n#10=IFCPROJECT('P1',$,'P',$,$,$,$,(#6),#2);\n#11=IFCSITE('S1',$,'S',$,$,$,$,$,.ELEMENT.,(35,40,0,0),(139,45,0,0),0.,$,$);\n#20=IFCRELAGGREGATES('A1',$,$,$,#10,(#11));\nENDSEC;\nEND-ISO-10303-21;\n"
     let step_no_mc = plasma.read_step(std.bytes.of_str(ifc_no_mc).view_of())?
-    let err_no_mc = (try ifc_to_geojson(step_no_mc, 0.01, 0.001, PositionSource.MapConversion { projection: utm33n.clone() }, 6u8)).err()
+    let err_no_mc = (try ifc_to_geojson(step_no_mc, 0.01, 0.001, PositionSource.MapConversion { projection: utm33n.clone() }, 6u8, .Nothing)).err()
     assert match err_no_mc {
         .Some(GeoJsonExportError.MissingMapConversion { available, detail }) => {
             !available.has_map_conversion && available.site_count == 1u64 && available.has_true_north && detail.contains("IFCSITE")
@@ -251,7 +256,7 @@ test "atrium stops cleanly on every error condition" {
     // 2. Wrong map conversion scale (mm file to m grid with scale 1.0 instead of 0.001).
     let ifc_bad_scale = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);\n#2=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n#3=IFCUNITASSIGNMENT((#1));\n#4=IFCCARTESIANPOINT((0.,0.,0.));\n#5=IFCAXIS2PLACEMENT3D(#4,$,$);\n#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#5,$);\n#7=IFCPROJECTEDCRS('EPSG:32633',$,'WGS84',$,$,$,#2);\n#8=IFCMAPCONVERSION(#6,#7,391000.,5817000.,0.,$,$,1.0);\n#10=IFCPROJECT('P1',$,'P',$,$,$,$,(#6),#3);\nENDSEC;\nEND-ISO-10303-21;\n"
     let step_bad_scale = plasma.read_step(std.bytes.of_str(ifc_bad_scale).view_of())?
-    let err_scale = (try ifc_to_geojson(step_bad_scale, 0.01, 0.001, PositionSource.MapConversion { projection: utm33n.clone() }, 6u8)).err()
+    let err_scale = (try ifc_to_geojson(step_bad_scale, 0.01, 0.001, PositionSource.MapConversion { projection: utm33n.clone() }, 6u8, .Nothing)).err()
     assert match err_scale {
         .Some(GeoJsonExportError.MapScaleMismatch { actual_scale, expected_scale, .. }) => {
             atrium_test_close(actual_scale, 1.0, 1.0e-12) && atrium_test_close(expected_scale, 0.001, 1.0e-12)
@@ -262,14 +267,14 @@ test "atrium stops cleanly on every error condition" {
     // 3. Non-plain WorldCoordinateSystem with map conversion.
     let ifc_shifted_wcs = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n#2=IFCUNITASSIGNMENT((#1));\n#3=IFCCARTESIANPOINT((100.,200.,0.));\n#4=IFCAXIS2PLACEMENT3D(#3,$,$);\n#5=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n#6=IFCPROJECTEDCRS('EPSG:32633',$,'WGS84',$,$,$,#1);\n#7=IFCMAPCONVERSION(#5,#6,391000.,5817000.,0.,$,$,1.0);\n#10=IFCPROJECT('P1',$,'P',$,$,$,$,(#5),#2);\nENDSEC;\nEND-ISO-10303-21;\n"
     let step_wcs = plasma.read_step(std.bytes.of_str(ifc_shifted_wcs).view_of())?
-    let err_wcs = (try ifc_to_geojson(step_wcs, 0.01, 0.001, PositionSource.MapConversion { projection: utm33n }, 6u8)).err()
+    let err_wcs = (try ifc_to_geojson(step_wcs, 0.01, 0.001, PositionSource.MapConversion { projection: utm33n }, 6u8, .Nothing)).err()
     assert match err_wcs {
         .Some(GeoJsonExportError.NonPlainWorldCoordinateSystem { context_id: 5u64, world_coordinate_system_id: 4u64 }) => true,
         _ => false,
     }
 
     // 4. Missing site position for RoughSite (lists available map conversion).
-    let err_no_site = (try ifc_to_geojson(step_bad_scale, 0.01, 0.001, PositionSource.RoughSite { site_id: .None, ifc2x3_longitude: .None }, 6u8)).err()
+    let err_no_site = (try ifc_to_geojson(step_bad_scale, 0.01, 0.001, PositionSource.RoughSite { site_id: .None, ifc2x3_longitude: .None }, 6u8, .Nothing)).err()
     assert match err_no_site {
         .Some(GeoJsonExportError.MissingSitePosition { available, detail }) => {
             available.has_map_conversion && available.site_count == 0u64 && detail.contains("EPSG:32633")
@@ -280,18 +285,18 @@ test "atrium stops cleanly on every error condition" {
     // 5. RoughSite on IFC2X3 without longitude sign.
     let ifc2x3_site = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC2X3'));\nENDSEC;\nDATA;\n#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n#2=IFCUNITASSIGNMENT((#1));\n#3=IFCCARTESIANPOINT((0.,0.,0.));\n#4=IFCAXIS2PLACEMENT3D(#3,$,$);\n#5=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n#10=IFCPROJECT('P1',$,'P',$,$,$,$,(#5),#2);\n#11=IFCSITE('S1',$,'S',$,$,$,$,$,.ELEMENT.,(35,40,0,0),(139,45,0,0),0.,$,$);\n#20=IFCRELAGGREGATES('A1',$,$,$,#10,(#11));\nENDSEC;\nEND-ISO-10303-21;\n"
     let step23_site = plasma.read_step(std.bytes.of_str(ifc2x3_site).view_of())?
-    let err_lon_sign = (try ifc_to_geojson(step23_site, 0.01, 0.001, PositionSource.RoughSite { site_id: .None, ifc2x3_longitude: .None }, 6u8)).err()
+    let err_lon_sign = (try ifc_to_geojson(step23_site, 0.01, 0.001, PositionSource.RoughSite { site_id: .None, ifc2x3_longitude: .None }, 6u8, .Nothing)).err()
     assert err_lon_sign == .Some(GeoJsonExportError.Ifc2x3LongitudeSignRequired)
 
     // 6. Ambiguous multiple sites & unknown site_id.
     let ifc_two_sites = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n#2=IFCUNITASSIGNMENT((#1));\n#3=IFCCARTESIANPOINT((0.,0.,0.));\n#4=IFCAXIS2PLACEMENT3D(#3,$,$);\n#5=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n#10=IFCPROJECT('P1',$,'P',$,$,$,$,(#5),#2);\n#11=IFCSITE('S1',$,'SiteA',$,$,$,$,$,.ELEMENT.,(35,40,0,0),(139,45,0,0),0.,$,$);\n#12=IFCSITE('S2',$,'SiteB',$,$,$,$,$,.ELEMENT.,(35,41,0,0),(139,46,0,0),0.,$,$);\n#20=IFCRELAGGREGATES('A1',$,$,$,#10,(#11,#12));\nENDSEC;\nEND-ISO-10303-21;\n"
     let step_two = plasma.read_step(std.bytes.of_str(ifc_two_sites).view_of())?
-    let err_ambig = (try ifc_to_geojson(step_two, 0.01, 0.001, PositionSource.RoughSite { site_id: .None, ifc2x3_longitude: .None }, 6u8)).err()
+    let err_ambig = (try ifc_to_geojson(step_two, 0.01, 0.001, PositionSource.RoughSite { site_id: .None, ifc2x3_longitude: .None }, 6u8, .Nothing)).err()
     assert match err_ambig {
         .Some(GeoJsonExportError.AmbiguousSites { site_ids }) => site_ids.len() == 2u64,
         _ => false,
     }
-    let err_missing_site = (try ifc_to_geojson(step_two, 0.01, 0.001, PositionSource.RoughSite { site_id: .Some(999u64), ifc2x3_longitude: .None }, 6u8)).err()
+    let err_missing_site = (try ifc_to_geojson(step_two, 0.01, 0.001, PositionSource.RoughSite { site_id: .Some(999u64), ifc2x3_longitude: .None }, 6u8, .Nothing)).err()
     assert err_missing_site == .Some(GeoJsonExportError.SiteNotFound { site_id: 999u64 })
 
     // 7. Invalid sagitta.
@@ -417,7 +422,7 @@ test "atrium 10000 rooms end to end" {
 
     let step = plasma.read_step(buf.view_of())?
     let utm33n = transfuse.UtmZone.from_wgs84_epsg(32633u32)?.projection()
-    let exp = ifc_to_geojson(step, 0.01, 0.001, PositionSource.MapConversion { projection: utm33n }, 7u8)?
+    let exp = ifc_to_geojson(step, 0.01, 0.001, PositionSource.MapConversion { projection: utm33n }, 7u8, .Nothing)?
     assert exp.floor_count == 10u64
     assert exp.room_count == 10000u64
     assert exp.outlined_room_count == 10000u64
