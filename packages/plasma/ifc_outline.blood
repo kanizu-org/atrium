@@ -1704,7 +1704,15 @@ priv fn ifc_outline_read_upright_solid(
     mut acc: IfcOutlineBodyAcc,
 ) -> () fails { IfcOutlineError } {
     let profile = ifc_outline_read_profile_curves(file, profile_id, id, ifc_outline_xy_scale(to_project), options)?
+    let count = profile.outer.len()
+    if count < 3u64 {
+        fail ifc_outline_err(.DegenerateShape, profile.outer_id, "closed curve has fewer than 3 points")
+    }
     let first = to_project.apply_point(profile.outer[0u64])
+    // What is missing from an open curve may reach further than the rest.
+    if ifc_outline_dist3(first, to_project.apply_point(profile.outer[count - 1u64])) > options.max_arc_sagitta {
+        fail ifc_outline_err(.OpenCurve, profile.outer_id, "curve is not closed")
+    }
     let from = first
     let to = first
     let low = first.z

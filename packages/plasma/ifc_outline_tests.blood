@@ -604,6 +604,7 @@ test "ifc_outline gives an upright profile pushed sideways its shadow on the flo
     // Its plane has x = east and y = up. Lowest point 0.5 over the room's own zero.
     // Shape 200: pushed north. Shape 201: pushed north and down at 45 degrees, from the end that
     // lies higher. Shape 202: pushed within its own plane, so it covers nothing.
+    // Shape 203: as 200, but its boundary is a composite curve that lacks its second half.
     let text = r#"ISO-10303-21;
 HEADER;
 FILE_SCHEMA(('IFC2X3'));
@@ -634,6 +635,13 @@ DATA;
 #200=IFCPRODUCTDEFINITIONSHAPE($,$,(#30));
 #201=IFCPRODUCTDEFINITIONSHAPE($,$,(#31));
 #202=IFCPRODUCTDEFINITIONSHAPE($,$,(#32));
+#40=IFCPOLYLINE((#10,#11,#12,#13));
+#41=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#40);
+#42=IFCCOMPOSITECURVE((#41),.F.);
+#43=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#42);
+#44=IFCEXTRUDEDAREASOLID(#43,#4,#5,1.2);
+#45=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#44));
+#203=IFCPRODUCTDEFINITIONSHAPE($,$,(#45));
 ENDSEC;
 END-ISO-10303-21;
 "#
@@ -660,4 +668,7 @@ END-ISO-10303-21;
 
     let flat = try read_ifc_room_outline(file, 202u64, IfcTransform.identity(), opts)
     assert flat.err() is .Some(e) && e.kind == .DegenerateShape
+
+    let half = try read_ifc_room_outline(file, 203u64, IfcTransform.identity(), opts)
+    assert half.err() is .Some(e) && e.kind == .OpenCurve && e.record_id == 42u64
 }
