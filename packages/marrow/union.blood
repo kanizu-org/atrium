@@ -1633,6 +1633,10 @@ priv fn union_build_joined_areas(move boundary: Vec<UnionDirEdge>, grid_size: f6
     let outer_boxes: Vec<Box2> = []
     let holes: Vec<Vec<UnionPt>> = []
     let hole_areas: Vec<UnionU128> = []
+    // Doubled midpoint of one edge of each hole, taken before collinear corners are removed.
+    // Those edges meet other rings only at their ends, so the midpoint is never on an outer ring.
+    // The middle of a cleaned side can be: an outline may touch it there with a corner.
+    let hole_probes: Vec<UnionPt> = []
 
     for lp in simple_loops {
         let clean = union_clean_and_canonicalize_ring(lp.view_of())
@@ -1647,6 +1651,7 @@ priv fn union_build_joined_areas(move boundary: Vec<UnionDirEdge>, grid_size: f6
             outers.push(move clean)
         } else if sign < 0i64 {
             hole_areas.push(union_i128_abs_u128(area2))
+            hole_probes.push(UnionPt { x: lp[0u64].x + lp[1u64].x, y: lp[0u64].y + lp[1u64].y })
             holes.push(move clean)
         }
     }
@@ -1664,10 +1669,8 @@ priv fn union_build_joined_areas(move boundary: Vec<UnionDirEdge>, grid_size: f6
     if holes.len() > 0u64 {
         if (try BoxIndex.build(outer_boxes.view_of())).ok() is .Some(bidx) {
             for h_idx in 0u64..holes.len() {
-                let h = holes[h_idx]
-                // Edge midpoint doubled: guaranteed strictly inside enclosing outer ring (no shared edges).
-                let mx2 = h[0u64].x + h[1u64].x
-                let my2 = h[0u64].y + h[1u64].y
+                let mx2 = hole_probes[h_idx].x
+                let my2 = hole_probes[h_idx].y
                 let qx = mx2.to_f64() * 0.5
                 let qy = my2.to_f64() * 0.5
                 let cands = bidx.search(Box2 { min_x: qx, min_y: qy, max_x: qx, max_y: qy })

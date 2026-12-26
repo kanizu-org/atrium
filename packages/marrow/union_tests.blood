@@ -177,6 +177,19 @@ test "union ring of squares leaving hole partly shared sides corner touch and fi
     assert j4.area_ends.len() == 1u64
     assert j4.ring_ends.len() == 2u64
     assert union_test_close(union_test_total_area(j4), 14.0, 1.0e-9)
+
+    // 6. The outline has a corner at (10, 10), in the middle of the hole's side from (0, 20)
+    //    to (20, 0). The hole must stay: 2700 for the outline minus 150 for the hole.
+    let p5: Vec<Point2> = [
+        Point2 { x: -20.0, y: -20.0 }, Point2 { x: 40.0, y: -20.0 },
+        Point2 { x: 40.0, y: 5.0 }, Point2 { x: 10.0, y: 10.0 },
+        Point2 { x: 15.0, y: 40.0 }, Point2 { x: -20.0, y: 40.0 },
+        Point2 { x: 0.0, y: 20.0 }, Point2 { x: 20.0, y: 0.0 }, Point2 { x: 5.0, y: 0.0 },
+    ]
+    let j5 = union_areas(p5.view_of(), [6u64, 9u64], [2u64], 0.01)?
+    assert j5.area_ends.len() == 1u64
+    assert j5.ring_ends.len() == 2u64
+    assert union_test_close(union_test_total_area(j5), 2550.0, 1.0e-6)
 }
 
 test "union metres degrees and millimetres far from zero plus self-crossing and quirks" {
