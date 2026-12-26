@@ -1,0 +1,10 @@
+Package {
+    name: "ifc_to_geojson"
+    version: "0.1.0"
+    entry: "ifc_to_geojson.main"
+    deps: [
+        Dep { name: "atrium", source: .Path { path: "../../packages/atrium" } }
+        Dep { name: "plasma", source: .Path { path: "../../packages/plasma" } }
+        Dep { name: "transfuse", source: .Path { path: "../../packages/transfuse" } }
+    ]
+}

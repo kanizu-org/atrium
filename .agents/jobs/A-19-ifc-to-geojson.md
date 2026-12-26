@@ -1,9 +1,9 @@
 ---
 id: A-19
 title: atrium turns the floors and rooms of an IFC file into GeoJSON
-status: waiting
+status: done
 waits_on: A-14, A-15, A-16, A-17, A-18
-agent:
+agent: Antigravity, 2026-12-26T05:46:43Z
 ---
 
 # A-19: From IFC to GeoJSON
