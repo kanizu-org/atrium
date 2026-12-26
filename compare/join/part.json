@@ -5,7 +5,7 @@
     "package": "packages/marrow",
     "source": "index.blood",
     "tests": "index_tests.blood",
-    "leave_out": ["label*.blood"],
+    "keep": ["lib.blood", "index*.blood"],
     "words": {
       "signature": "AreaIndex.locate_near(index: AreaIndex, points: [Point2], reach: f64, workers: u64) -> Vec<Option<u64>> needs { std.tasks.Tasks } fails { IndexError }"
     },

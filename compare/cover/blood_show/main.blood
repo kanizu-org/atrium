@@ -1,0 +1,127 @@
+// Cleans every set of areas in a text file and prints what comes out, to compare versions. The
+// form of the file is in `../rust/examples/show.rs`.
+namespace atrium_cover_show
+
+pub fn main() fails { std.sys.IoError, marrow.CoverError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let numbers = read_numbers(std.sys.Fs.read(args[0])?)
+        let out = std.bytes.Bytes.new()
+        let time = 0u64
+        let case = 0u64
+        let at = 0u64
+        while at < numbers.len() {
+            let rule: marrow.OverlapRule = match numbers[at + 1] {
+                0 => .First,
+                1 => .Smallest,
+                _ => .Largest,
+            }
+            let options = marrow.CoverOptions { max_gap: numbers[at], overlaps: rule }
+            let points_end = at + 5 + 2 * numbers[at + 2].to_u64()
+            let rings_end = points_end + numbers[at + 3].to_u64()
+            let areas_end = rings_end + numbers[at + 4].to_u64()
+            let points: Vec<fibrin.GridPoint> = []
+            let i = at + 5
+            while i < points_end {
+                points.push(fibrin.GridPoint { x: numbers[i].to_i32(), y: numbers[i + 1].to_i32() })
+                i += 2
+            }
+            let ring_ends: Vec<u64> = [n.to_u64() for n in numbers[points_end..rings_end]]
+            let area_ends: Vec<u64> = [n.to_u64() for n in numbers[rings_end..areas_end]]
+            at = areas_end
+
+            out.push_str("set $case\n")
+            case += 1
+            let start = std.perf.now_ns()
+            let result = try marrow.cover_clean(points, ring_ends, area_ends, options)
+            time += std.perf.now_ns() - start
+            match move result {
+                .Ok(clean) => {
+                    show(mut out, clean)
+                    let found = marrow.cover_check(points, ring_ends, area_ends, options.max_gap)?
+                    out.push_str("check ${is_as_checked(found, clean.problems)}\n")
+                    show_again(mut out, clean, options)?
+                }
+                .Err(error) => out.push_str("error ${name_of(error)}\n"),
+            }
+        }
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.eprintln("$case sets, ${time / 1000000} ms")
+    }
+}
+
+priv fn name_of(error: marrow.CoverError) -> str {
+    match error {
+        .InvalidRings => "InvalidRings",
+        .CoordinateOutOfRange => "CoordinateOutOfRange",
+        .InvalidOption => "InvalidOption",
+    }
+}
+
+priv fn read_numbers(text: Vec<u8>) -> Vec<i64> {
+    let numbers: Vec<i64> = []
+    let value = 0i64
+    let is_open = false
+    let is_negative = false
+    for byte in text {
+        if byte >= 48u8 && byte <= 57u8 {
+            value = 10 * value + (byte - 48u8).to_i64()
+            is_open = true
+        } else if byte == 45u8 {
+            is_negative = true
+        } else if is_open {
+            numbers.push(if is_negative { -value } else { value })
+            value = 0
+            is_open = false
+            is_negative = false
+        }
+    }
+    if is_open { numbers.push(if is_negative { -value } else { value }) }
+    numbers
+}
+
+priv fn show(mut out: std.bytes.Bytes, clean: marrow.CleanCover) {
+    for p in clean.problems {
+        out.push_str(match p.kind { .Overlap => "Overlap ", .Gap => "Gap " })
+        out.push_str("${p.double_area} ${p.at.x} ${p.at.y}:")
+        push_numbers(mut out, p.areas)
+        out.push_str(" to")
+        push_numbers(mut out, p.given_to)
+        out.push_str("\n")
+    }
+    out.push_str("points")
+    for p in clean.points { out.push_str(" ${p.x} ${p.y}") }
+    out.push_str("\nring_ends")
+    push_numbers(mut out, clean.ring_ends)
+    out.push_str("\narea_ends")
+    push_numbers(mut out, clean.area_ends)
+    out.push_str("\n")
+}
+
+priv fn push_numbers(mut out: std.bytes.Bytes, numbers: Vec<u64>) {
+    for n in numbers { out.push_str(" $n") }
+}
+
+priv fn is_as_checked(found: Vec<marrow.CoverProblem>, solved: Vec<marrow.CoverProblem>) -> bool {
+    if found.len() != solved.len() { return false }
+    for i in 0..found.len() {
+        let a = found[i]
+        let b = solved[i]
+        if a.given_to.len() > 0 || a.kind != b.kind || a.areas != b.areas || a.double_area != b.double_area || a.at != b.at {
+            return false
+        }
+    }
+    true
+}
+
+// Cleans the areas that came out once more. Those that lost everything are left out.
+priv fn show_again(mut out: std.bytes.Bytes, clean: marrow.CleanCover, options: marrow.CoverOptions)
+    fails { marrow.CoverError }
+{
+    let area_ends = clean.area_ends.clone()
+    area_ends.dedup()
+    area_ends.retain({ end => end > 0 })
+    let again = marrow.cover_clean(clean.points, clean.ring_ends, area_ends, options)?
+    let same = again.points == clean.points && again.ring_ends == clean.ring_ends && again.area_ends == area_ends
+    out.push_str("again $same ${again.problems.len()}\n")
+}

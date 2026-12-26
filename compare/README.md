@@ -10,6 +10,8 @@ Each part is scored in up to three versions:
 | **Plain Rust** | The same written spec, with Rust's standard library only | The language. Same job, same method, same tests |
 | **Kanizu** | [Kanizu](https://github.com/kanizu-org/kanizu)'s own code for the job, compiled unchanged from a fixed commit | Whether the part is any use beside real code |
 
+A part can also stand beside a library that many people use, such as GEOS.
+
 Kanizu is compared on results, speed and size only. Its code is older, does more and leans on large libraries, so timing its build or counting its lines beside a small package would say nothing about Blood. Plain Rust carries the ease-of-use scores.
 
 ## Parts so far
@@ -23,6 +25,10 @@ Kanizu is compared on results, speed and size only. Its code is older, does more
 | `plasma` STEP text | Read the text format of IFC into records, with any mistake located to the byte | [`step/`](step/README.md) |
 | `capillary` shortest paths | Shortest paths, nearest targets and closed links in a weighted network | [`route/`](route/README.md) |
 | `fibrin` triangles | Cut a floor slab, roof or lake with holes into triangles | [`mesh/`](mesh/README.md) |
+| `marrow` areas that fit together | Close narrow gaps and settle overlaps between parcels, zones or rooms | [`cover/`](cover/README.md), with GEOS beside it |
+| `platelet` safe saving | Replace a group of files, such as a Shapefile, so that a crash can't leave half of it | [`save/`](save/README.md) |
+
+[`blind/`](blind/README.md) is a test of its own: agents write the first six parts again without ever running their code.
 
 ## All parts side by side
 
@@ -37,20 +43,33 @@ How Blood compares with plain Rust. 1 means the same, and below 1 means that Blo
 | STEP text | 0.75–0.96 | 0.54 | 2.2 | 1.1 | 6, 3, 3 and 0, 0, 0 | 12 of 12 |
 | Points in areas | 0.86–1.06 | 1.29 | 2.4 | 1.4 | 7, 1, 7 and 0, 2, 0 | 12 of 12 |
 | Triangles | 1.06–1.14 | 0.41 | 1.7 | 1.5 | 2, 6, 1 and 1, 1, 0 | 18 of 18 |
+| Areas that fit together | 1.06–1.21 | 0.64 (program) | not scored | 1.2 | not scored | 18 of 18 |
+| Safe saving | not timed | not measured | 2.0 | not scored | 7, 3, 5, 5, 8, 7 and 2, 1, 2, 0, 1, 1 | 12 of 12 |
 
-**Where Blood keeps up.** Of the 57 jobs timed, 20 were faster in Blood and 51 took at most a quarter longer than in Rust. It is ahead where a job makes many small texts and lists, such as reading STEP, and level where memory sets the pace, such as indexes, networks and threads.
+The last two rows were measured later the same day, on a machine at 2.10 GHz.
+
+**Where Blood keeps up.** Of the 57 jobs timed in the first seven parts, 20 were faster in Blood and 51 took at most a quarter longer than in Rust. It is ahead where a job makes many small texts and lists, such as reading STEP, and level where memory sets the pace, such as indexes, networks and threads.
 
 **Where it falls behind.** Long loops over floats: conversion between coordinate systems, and label points in polygons with hundreds of corners or more. The first versions were also less even. Before tuning, single jobs took up to 2.5 times (boxes), 4.1 times (label points) and 2.0 times (triangles) as long. Three causes explain most of that, and each was a small thing to fix once found: `.min` and `.max` on floats, sorting with a comparison of floats, and a list of small structs that is filled and emptied all the time. The same code cost Rust far less or nothing.
 
-**How agents did.** All 78 tries were right, and nearly all of their tests caught every planted bug. What differs is the way there. Writing a part in Blood took about twice the tokens, with 12 to 40 looks at the documentation where Rust had none, and more stops by the compiler. Changing code that is already there cost 1.1 to 1.5 times as much. In four parts the agents' own tests found faults in the versions that were written first for this repository.
+**How agents did.** All 120 tries were right. In 42 of them the task was made harder on purpose:
+
+| Harder task | Tries | Right | Tokens, Blood ÷ Rust |
+|---|---:|---:|---:|
+| [Write six parts without ever running the code](blind/README.md) | 12 | 12 | 2.5 |
+| [Save files so that a power cut can't break them](save/README.md), judged in about 12,000 made-up power cuts or more for each try | 12 | 12 | 2.0 |
+| [Find a hidden fault in five files](cover/README.md) from a user's complaint | 12 | 12 | 1.2 |
+| [Make a change that runs through five files](cover/README.md) | 6 | 6 | 1.2 |
+
+So nothing here shows that this model makes more mistakes in one of the two that get through. What differs is the way there. Writing a part in Blood took about twice the tokens, with 12 to 99 looks at the documentation where Rust had none, and more stops by the compiler. Changing or repairing code that is already there cost 1.1 to 1.5 times as much. Nearly all of the agents' own tests caught every planted bug. In four parts the agents' own tests found faults in the versions that were written first for this repository.
 
 **What this can't tell yet.**
 
-- **Which language leads to fewer mistakes.** Nobody has made one that got through, so the parts are too small or too well specified to show it.
-- **Large code.** Every part is one file of a few hundred lines. Nothing here shows how either language does with many packages, many people or years of changes.
+- **A small difference in mistakes.** Nobody has made one that got through, and each harder task had only 3 to 6 tries in each language. A difference of one try in ten could still be there. All tasks had a careful spec, too.
+- **Large code.** The largest part has five files and about 1,400 lines. Nothing here shows how either language does with many packages, many people or years of changes.
 - **Other models, and later ones.** Models know Rust well and Blood hardly at all. The gap in tokens may be mostly that.
-- **Real data and other machines.** Nearly all data is made up, and all timing was on Linux on Intel processors. No Windows, Mac, phone or browser.
-- **Kanizu.** Only label points, WKB and shortest paths have code in Kanizu that could be timed.
+- **Real data and other machines.** Only areas that fit together were tried on real maps, and all timing was on Linux on Intel processors. No Windows, Mac, phone or browser.
+- **Kanizu.** Only label points, WKB and shortest paths have code in Kanizu that could be timed. Their `run.sh` need access to its repository.
 
 ## What gets scored
 
@@ -79,10 +98,11 @@ Counted scores come out of a script. Judged ones are someone's opinion and are m
 
 ## Score a new part
 
-1. Write `compare/PART/SPEC.md` and `part.json` ([`label/`](label/) is the pattern). In `part.json`, `leave_out` names files of the same package that have nothing to do with the part, and `words` fills `{name}` in the pages for the change.
-2. Write the acceptance cases and check them against an independent library.
+1. Write `compare/PART/SPEC.md` and `part.json` ([`label/`](label/) is the pattern). In `part.json`, `keep` names the files of a shared package that belong to the part, and `words` fills `{name}` in the pages for the change.
+2. Write the acceptance cases and check them against an independent library. If ordinary tests can't show the mistakes, write a program that looks for them, name it as `judge` in `part.json`, and leave `acceptance` out. `ease/trial.py` runs it with the language and the code, and says what it has to print ([`save/`](save/) is the pattern).
 3. Write both versions. Plant 10 or more small bugs, the same in both, in `mutants.py`. The acceptance cases must catch all of them.
 4. Write `starter/`, and `change/` with a change, questions and their answers.
+   A part can also have the task `hunt`: find a fault from a user's complaint. Its faults are in `hunt/faults.py`, and `trial.py new PART hunt LANGUAGE FOLDER --fault NAME` plants one. A part of several files lists them in `source`, and the packages it depends on in `needs`. [`cover/`](cover/) is the pattern for both.
 5. Run the speed and build scores with nothing else running:
 
    ```sh

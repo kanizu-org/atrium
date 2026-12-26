@@ -5,6 +5,7 @@
     "package": "packages/fibrin",
     "source": "triangulate.blood",
     "tests": "triangulate_tests.blood",
+    "keep": ["triangulate*.blood"],
     "words": {
       "signature": "triangulate_with(points: [GridPoint], ring_ends: [u64], spots: [GridPoint]) -> Vec<Triangle> fails { MeshError }"
     },

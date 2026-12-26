@@ -1,0 +1,23 @@
+{
+  "target": "`replace_set` and `open_set`",
+  "summary": "replaces a group of files so that a power cut leaves all of the old ones or all of the new ones",
+  "judge": "compare/save/judge.py",
+  "blood": {
+    "package": "packages/platelet",
+    "source": "save.blood",
+    "tests": "save_tests.blood",
+    "edit": [
+      "for i in 0u64..files.len() {\n",
+      "for i in 0u64 + 0u64..files.len() {\n"
+    ]
+  },
+  "rust": {
+    "package": "compare/save/rust",
+    "source": "src/lib.rs",
+    "tests": "tests/save.rs",
+    "edit": [
+      "    let mut number = 0u64;\n",
+      "    let mut number = 0u64 + 0;\n"
+    ]
+  }
+}

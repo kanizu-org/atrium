@@ -1,0 +1,396 @@
+// Small cases, worked out by hand. `compare/cover/rust/tests/cover.rs` has the same ones.
+namespace marrow
+
+priv fn cover_rect(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
+    [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+}
+
+// Areas in the form that the functions take. In the tests, an area is a list of rings, and each
+// ring a list of corners.
+priv struct CoverInput {
+    points: Vec<fibrin.GridPoint>
+    ring_ends: Vec<u64>
+    area_ends: Vec<u64>
+}
+
+priv fn cover_flat(areas: [Vec<Vec<(i32, i32)>>]) -> CoverInput {
+    let input = CoverInput { points: [], ring_ends: [], area_ends: [] }
+    for area in areas {
+        for ring in area {
+            for (x, y) in ring { input.points.push(fibrin.GridPoint { x, y }) }
+            input.ring_ends.push(input.points.len())
+        }
+        input.area_ends.push(input.ring_ends.len())
+    }
+    input
+}
+
+priv fn cover_nested(clean: CleanCover) -> Vec<Vec<Vec<(i32, i32)>>> {
+    let point = 0u64
+    let ring = 0u64
+    let areas: Vec<Vec<Vec<(i32, i32)>>> = []
+    for area_end in clean.area_ends {
+        let rings: Vec<Vec<(i32, i32)>> = []
+        while ring < area_end {
+            let corners: Vec<(i32, i32)> = [(p.x, p.y) for p in clean.points[point..clean.ring_ends[ring]]]
+            rings.push(corners)
+            point = clean.ring_ends[ring]
+            ring += 1
+        }
+        areas.push(rings)
+    }
+    assert point == clean.points.len() && ring == clean.ring_ends.len()
+    areas
+}
+
+priv struct CoverResult {
+    areas: Vec<Vec<Vec<(i32, i32)>>>
+    problems: Vec<CoverProblem>
+}
+
+// Cleans the areas, and checks that `cover_check` finds the same.
+priv fn cover_test_once(
+    areas: [Vec<Vec<(i32, i32)>>],
+    max_gap: i64,
+    overlaps: OverlapRule,
+) -> CoverResult fails { CoverError } {
+    let options = CoverOptions { max_gap, overlaps }
+    let input = cover_flat(areas)
+    let clean = cover_clean(input.points, input.ring_ends, input.area_ends, options)?
+    let found = clean.problems.clone()
+    for problem in mut found { problem.given_to = [] }
+    assert cover_check(input.points, input.ring_ends, input.area_ends, max_gap)? == found
+
+    CoverResult { areas: cover_nested(clean), problems: clean.problems.clone() }
+}
+
+// Cleans the areas, and checks that cleaning once more changes nothing.
+priv fn cover_test(
+    areas: [Vec<Vec<(i32, i32)>>],
+    max_gap: i64,
+    overlaps: OverlapRule,
+) -> CoverResult fails { CoverError } {
+    let result = cover_test_once(areas, max_gap, overlaps)?
+    let kept: Vec<Vec<Vec<(i32, i32)>>> = [area.clone() for area in result.areas if area.len() > 0]
+    let again = cover_test_once(kept, max_gap, overlaps)?
+    assert again.areas == kept
+    assert again.problems.len() == 0
+    result
+}
+
+priv fn cover_problem(
+    kind: ProblemKind,
+    double_area: i64,
+    at: (i32, i32),
+    areas: [u64],
+    given_to: [u64],
+) -> CoverProblem {
+    CoverProblem {
+        kind,
+        areas: areas.to_vec(),
+        double_area,
+        at: fibrin.GridPoint { x: at.0, y: at.1 },
+        given_to: given_to.to_vec(),
+    }
+}
+
+test "neighbours get each other's corners" {
+    let right: Vec<(i32, i32)> = [(10, 0), (20, 0), (20, 10), (10, 10), (10, 5)]
+    let got = cover_test([[cover_rect(0, 0, 10, 10)], [right.clone()]], 5, .First)?
+    assert got.areas == [[[(0, 0), (10, 0), (10, 5), (10, 10), (0, 10)]], [right.clone()]]
+    assert got.problems.len() == 0
+}
+
+test "what fits comes back the same" {
+    let areas: Vec<Vec<Vec<(i32, i32)>>> = [[cover_rect(0, 0, 10, 10)], [cover_rect(10, 0, 20, 10)], [cover_rect(50, 50, 60, 60)]]
+    let got = cover_test(areas, 5, .First)?
+    assert got.areas == areas
+    assert got.problems.len() == 0
+}
+
+test "rings are turned and start at their lowest corner" {
+    let got = cover_test([[[(10, 10), (10, 0), (0, 0), (0, 10)]]], 0, .First)?
+    assert got.areas == [[cover_rect(0, 0, 10, 10)]]
+}
+
+test "an overlap goes to the first" {
+    let got = cover_test([[cover_rect(0, 0, 10, 10)], [cover_rect(5, 5, 15, 15)]], 0, .First)?
+    assert got.areas == [
+        [[(0, 0), (10, 0), (10, 5), (10, 10), (5, 10), (0, 10)]],
+        [[(5, 10), (10, 10), (10, 5), (15, 5), (15, 15), (5, 15)]],
+    ]
+    assert got.problems == [cover_problem(.Overlap, 50, (5, 5), [0, 1], [0])]
+}
+
+test "an overlap goes to the smallest or the largest" {
+    let input: Vec<Vec<Vec<(i32, i32)>>> = [[cover_rect(0, 0, 20, 10)], [cover_rect(5, 5, 15, 15)]]
+    let smallest = cover_test(input, 0, .Smallest)?
+    assert smallest.areas == [
+        [[(0, 0), (20, 0), (20, 10), (15, 10), (15, 5), (5, 5), (5, 10), (0, 10)]],
+        [[(5, 5), (15, 5), (15, 10), (15, 15), (5, 15), (5, 10)]],
+    ]
+    assert smallest.problems == [cover_problem(.Overlap, 100, (5, 5), [0, 1], [1])]
+
+    let largest = cover_test(input, 0, .Largest)?
+    assert largest.areas == [
+        [[(0, 0), (20, 0), (20, 10), (15, 10), (5, 10), (0, 10)]],
+        [[(5, 10), (15, 10), (15, 15), (5, 15)]],
+    ]
+    assert largest.problems == [cover_problem(.Overlap, 100, (5, 5), [0, 1], [0])]
+}
+
+test "equal surfaces go by number" {
+    for rule in [OverlapRule.Smallest, OverlapRule.Largest] {
+        let got = cover_test([[cover_rect(0, 0, 10, 10)], [cover_rect(5, 5, 15, 15)]], 0, rule)?
+        assert got.problems[0].given_to == [0]
+    }
+}
+
+test "shops stay on top of a hall" {
+    let areas: Vec<Vec<Vec<(i32, i32)>>> = [[cover_rect(0, 0, 30, 30)]]
+    for x in [0i32, 10, 20] {
+        for y in [0i32, 10, 20] { areas.push([cover_rect(x + 1, y + 1, x + 9, y + 9)]) }
+    }
+    let got = cover_test(areas, 0, .Smallest)?
+    for i in 1..areas.len() { assert got.areas[i] == areas[i] }
+    assert got.areas[0].len() == 10
+    assert got.areas[0][0] == cover_rect(0, 0, 30, 30)
+    assert got.areas[0][1] == [(1, 1), (1, 9), (9, 9), (9, 1)]
+    assert got.problems.len() == 9
+    assert got.problems[1] == cover_problem(.Overlap, 128, (1, 11), [0, 2], [2])
+}
+
+test "an area can be lost" {
+    let input: Vec<Vec<Vec<(i32, i32)>>> = [[cover_rect(0, 0, 10, 10)], [cover_rect(0, 0, 20, 10)], [cover_rect(10, 0, 20, 10)]]
+    let got = cover_test(input, 0, .Smallest)?
+    assert got.areas == [input[0].clone(), [], input[2].clone()]
+    assert got.problems == [
+        cover_problem(.Overlap, 200, (0, 0), [0, 1], [0]),
+        cover_problem(.Overlap, 200, (10, 0), [1, 2], [2]),
+    ]
+}
+
+// Two parcels whose shared border was drawn twice, up to 4 apart.
+priv fn cover_drawn_twice() -> Vec<Vec<Vec<(i32, i32)>>> {
+    [
+        [[(0, 0), (100, 0), (98, 50), (100, 100), (0, 100)]],
+        [[(100, 0), (200, 0), (200, 100), (100, 100), (102, 50)]],
+    ]
+}
+
+test "a thin gap is given away" {
+    // It is cut from (98, 50) to (102, 50). All sides are as long, and the one from (98, 50) to
+    // (100, 0) comes first. The left area has it. The next one is its own too.
+    let got = cover_test(cover_drawn_twice(), 4, .First)?
+    assert got.areas == [[[(0, 0), (100, 0), (102, 50), (100, 100), (0, 100)]], cover_drawn_twice()[1].clone()]
+    assert got.problems == [cover_problem(.Gap, 400, (98, 50), [0, 1], [0])]
+}
+
+test "a wider gap stays" {
+    // The largest circle is 3.997 wide.
+    let got = cover_test(cover_drawn_twice(), 3, .First)?
+    assert got.areas == cover_drawn_twice()
+    assert got.problems.len() == 0
+}
+
+test "a gap may be just as wide as allowed" {
+    let input: Vec<Vec<Vec<(i32, i32)>>> = [[cover_rect(0, 0, 200, 100), cover_rect(50, 20, 60, 90)]]
+    let filled = cover_test(input, 10, .First)?
+    assert filled.areas == [[cover_rect(0, 0, 200, 100)]]
+    assert filled.problems == [cover_problem(.Gap, 1400, (50, 20), [0], [0])]
+    let kept = cover_test(input, 9, .First)?
+    assert kept.areas == [[cover_rect(0, 0, 200, 100), [(50, 20), (50, 90), (60, 90), (60, 20)]]]
+    assert kept.problems.len() == 0
+}
+
+priv fn cover_upper(x: i32, from: i32, to: i32) -> Vec<Vec<(i32, i32)>> {
+    [[(x, from), (x + 100, to), (x + 100, 100), (x, 100)]]
+}
+
+test "a long gap goes to the long side along it" {
+    let input: Vec<Vec<Vec<(i32, i32)>>> = [
+        [cover_rect(0, 0, 400, 50)],
+        cover_upper(0, 50, 52),
+        cover_upper(100, 52, 52),
+        cover_upper(200, 52, 52),
+        cover_upper(300, 52, 50),
+    ]
+    let got = cover_test(input, 5, .First)?
+    assert got.areas[0] == [[(0, 0), (400, 0), (400, 50), (300, 52), (200, 52), (100, 52), (0, 50)]]
+    for i in 1..input.len() { assert got.areas[i] == input[i] }
+    assert got.problems == [cover_problem(.Gap, 1200, (0, 50), [0, 1, 2, 3, 4], [0])]
+}
+
+test "a long gap is shared out along it" {
+    // Two parcels below, two above, and one at each end. Each half of the gap has its corners on
+    // a circle, so it is cut from its lowest corner. No part of it is closer to one side than to
+    // the other, and the lower one comes first.
+    let input: Vec<Vec<Vec<(i32, i32)>>> = [
+        [cover_rect(0, 0, 100, 50)],
+        [cover_rect(100, 0, 200, 50)],
+        [cover_rect(0, 52, 100, 102)],
+        [cover_rect(100, 52, 200, 102)],
+        [cover_rect(-10, 0, 0, 102)],
+        [cover_rect(200, 0, 210, 102)],
+    ]
+    let got = cover_test(input, 5, .First)?
+    assert got.areas[0] == [[(0, 0), (100, 0), (100, 50), (100, 52), (0, 52), (0, 50)]]
+    assert got.areas[1] == [[(100, 0), (200, 0), (200, 50), (200, 52), (100, 52), (100, 50)]]
+    assert got.areas[2] == input[2]
+    assert got.areas[3] == input[3]
+    assert got.areas[4] == [[(-10, 0), (0, 0), (0, 50), (0, 52), (0, 102), (-10, 102)]]
+    assert got.problems == [cover_problem(.Gap, 800, (0, 50), [0, 1, 2, 3, 4, 5], [0, 1])]
+}
+
+test "a gap may touch itself" {
+    // The gap runs around the second area, except in the corner (30, 30).
+    let inner: Vec<(i32, i32)> = [(12, 12), (28, 12), (30, 30), (12, 28)]
+    let input: Vec<Vec<Vec<(i32, i32)>>> = [[cover_rect(0, 0, 40, 40), cover_rect(10, 10, 30, 30)], [inner.clone()]]
+    let got = cover_test(input, 10, .First)?
+    assert got.areas == [[cover_rect(0, 0, 40, 40), [(12, 12), (12, 28), (30, 30), (28, 12)]], [inner.clone()]]
+    assert got.problems == [cover_problem(.Gap, 224, (10, 10), [0, 1], [0])]
+}
+
+test "a lake keeps its island" {
+    let hole: Vec<(i32, i32)> = [(20, 20), (20, 80), (80, 80), (80, 20)]
+    let input: Vec<Vec<Vec<(i32, i32)>>> = [[cover_rect(0, 0, 100, 100), move hole], [cover_rect(40, 40, 60, 60)]]
+    let kept = cover_test(input, 10, .First)?
+    assert kept.areas == input
+    assert kept.problems.len() == 0
+    let filled = cover_test(input, 100, .First)?
+    assert filled.problems[0].double_area == 6400
+    assert filled.problems[0].areas == [0, 1]
+}
+
+test "a ring may cross itself" {
+    let got = cover_test([[[(0, 0), (10, 10), (10, 0), (0, 10)]]], 0, .First)?
+    assert got.areas == [[[(0, 0), (5, 5), (0, 10)], [(5, 5), (10, 0), (10, 10)]]]
+    assert got.problems.len() == 0
+}
+
+test "rings touch in corners only" {
+    let two = cover_test([[cover_rect(0, 0, 10, 10), cover_rect(10, 10, 20, 20)]], 0, .First)?
+    assert two.areas == [[cover_rect(0, 0, 10, 10), cover_rect(10, 10, 20, 20)]]
+    // A hole in a corner of its outline comes before it, going by their second corners.
+    let hole: Vec<(i32, i32)> = [(0, 0), (2, 6), (6, 2)]
+    let got = cover_test([[cover_rect(0, 0, 10, 10), hole.clone()]], 0, .First)?
+    assert got.areas == [[hole.clone(), cover_rect(0, 0, 10, 10)]]
+}
+
+test "doubled borders are none" {
+    // The same ring twice, a flat ring, a square with a spike, and a single place.
+    let input: Vec<Vec<Vec<(i32, i32)>>> = [
+        [cover_rect(0, 0, 10, 10), cover_rect(0, 0, 10, 10)],
+        [[(3, 3), (7, 3), (5, 3)]],
+        [[(0, 0), (10, 0), (15, 0), (10, 0), (10, 10), (0, 10)]],
+        [[(4, 4), (4, 4), (4, 4)]],
+    ]
+    let got = cover_test(input, 5, .First)?
+    assert got.areas == [[], [], [cover_rect(0, 0, 10, 10)], []]
+    assert got.problems.len() == 0
+}
+
+test "crossings move to the nearest node" {
+    // Halves go up: the crossing at (0.5, 0.5) goes to (1, 1), and takes both edges along.
+    let got = cover_test([[[(0, 0), (1, 1), (1, 0), (0, 1)]]], 0, .First)?
+    assert got.areas == [[[(0, 0), (1, 1), (0, 1)]]]
+}
+
+test "a part of an edge stays beside a node" {
+    // The long edge passes the pixels of (0, 1) and (1, 0), but not that of (1, 1). The part
+    // between those two does, and stays. The same edge of the small area goes there and gets flat.
+    let got = cover_test_once([[[(-3, 2), (3, -1), (3, 5)]], [[(0, 1), (1, 0), (1, 1)]]], 0, .First)?
+    assert got.areas == [[[(-3, 2), (0, 1), (1, 0), (3, -1), (3, 5)]], []]
+    assert got.problems.len() == 0
+}
+
+test "coordinates may reach the limits" {
+    let m = fibrin.MAX_GRID
+    let input: Vec<Vec<Vec<(i32, i32)>>> = [[cover_rect(-m, -m, m, m)], [[(-m, -m), (m, -m), (m, m)]]]
+    let got = cover_test(input, MAX_GAP, .Smallest)?
+    assert got.areas == [[[(-m, -m), (m, m), (-m, m)]], [[(-m, -m), (m, -m), (m, m)]]]
+    assert got.problems == [cover_problem(.Overlap, 1000000000000000000, (-m, -m), [0, 1], [1])]
+}
+
+test "the order does not matter by surface" {
+    let a: Vec<Vec<(i32, i32)>> = [cover_rect(0, 0, 10, 10)]
+    let b: Vec<Vec<(i32, i32)>> = [cover_rect(5, 5, 12, 12)]
+    let c: Vec<Vec<(i32, i32)>> = [cover_rect(8, 0, 20, 9)]
+    let got = cover_test([a.clone(), b.clone(), c.clone()], 3, .Smallest)?
+    let turned = cover_test([c.clone(), a.clone(), b.clone()], 3, .Smallest)?
+    assert turned.areas == [got.areas[2].clone(), got.areas[0].clone(), got.areas[1].clone()]
+}
+
+test "problems come from left to right" {
+    let input: Vec<Vec<Vec<(i32, i32)>>> = [
+        [cover_rect(0, 0, 100, 10)],
+        [cover_rect(50, 5, 60, 8)],
+        [cover_rect(20, 2, 30, 6), cover_rect(20, 7, 30, 9)],
+    ]
+    let at: Vec<(i32, i32)> = [(p.at.x, p.at.y) for p in cover_test(input, 0, .First)?.problems]
+    assert at == [(20, 2), (20, 7), (50, 5)]
+}
+
+test "nothing gives nothing" {
+    let got = cover_test([], 0, .First)?
+    assert got.areas.len() == 0 && got.problems.len() == 0
+}
+
+// The error that both functions give, or `.None`.
+priv fn cover_error(
+    corners: [(i32, i32)],
+    ring_ends: [u64],
+    area_ends: [u64],
+    max_gap: i64,
+) -> Option<CoverError> {
+    let points: Vec<fibrin.GridPoint> = [fibrin.GridPoint { x, y } for (x, y) in corners]
+    let checked = (try cover_check(points, ring_ends, area_ends, max_gap)).err()
+    let options = CoverOptions { max_gap, overlaps: .First }
+    let cleaned = (try cover_clean(points, ring_ends, area_ends, options)).err()
+    assert checked == cleaned
+    checked
+}
+
+test "bad input is an error" {
+    let three: Vec<(i32, i32)> = [(0, 0), (5, 0), (0, 5)]
+    assert cover_error(three, [3], [1], MAX_GAP) == .None
+    let lists: Vec<(Vec<u64>, Vec<u64>)> = [
+        ([2], [1]),
+        ([4], [1]),
+        ([], []),
+        ([3], []),
+        ([3], [2]),
+        ([3], [1, 1]),
+        ([3, 3], [2]),
+        ([3, 2], [2]),
+    ]
+    for (ring_ends, area_ends) in lists {
+        assert cover_error(three, ring_ends, area_ends, 0) == .Some(CoverError.InvalidRings)
+    }
+    assert cover_error(three, [3], [1], -1) == .Some(CoverError.InvalidOption)
+    assert cover_error(three, [3], [1], MAX_GAP + 1) == .Some(CoverError.InvalidOption)
+    // The first one in the list of errors is the answer.
+    let far: Vec<(i32, i32)> = [(0, 0), (fibrin.MAX_GRID + 1, 0), (0, -2147483648)]
+    assert cover_error(far, [3], [1], -1) == .Some(CoverError.CoordinateOutOfRange)
+    assert cover_error(far, [2], [1], -1) == .Some(CoverError.InvalidRings)
+}
+
+priv fn cover_grid_error(x: f64, y: f64, cell: f64) -> Option<CoverError> {
+    (try to_grid([Point2 { x, y }], Point2 { x: 100.0, y: -4.0 }, cell)).err()
+}
+
+test "floats go to the nearest step" {
+    let origin = Point2 { x: 100.0, y: -4.0 }
+    assert to_grid([Point2 { x: 101.0, y: -4.75 }], origin, 0.5)? == [fibrin.GridPoint { x: 2, y: -1 }]
+    assert to_grid([Point2 { x: 100.25, y: -3.0 }], origin, 0.5)? == [fibrin.GridPoint { x: 1, y: 2 }]
+    let far = to_grid([Point2 { x: 500000100.0, y: 0.0 }], origin, 1.0)?
+    assert far == [fibrin.GridPoint { x: fibrin.MAX_GRID, y: 4 }]
+    assert cover_grid_error(500000101.0, 0.0, 1.0) == .Some(CoverError.CoordinateOutOfRange)
+    assert cover_grid_error(0.0, std.f64.NAN, 1.0) == .Some(CoverError.CoordinateOutOfRange)
+    assert cover_grid_error(0.0, std.f64.NAN, 0.0) == .Some(CoverError.CoordinateOutOfRange)
+    for cell in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] {
+        assert cover_grid_error(100.0, 0.0, cell) == .Some(CoverError.InvalidOption)
+    }
+    let nowhere = Point2 { x: std.f64.INFINITY, y: 0.0 }
+    assert (try to_grid([], nowhere, 1.0)).err() == .Some(CoverError.InvalidOption)
+}

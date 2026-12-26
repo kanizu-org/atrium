@@ -1,0 +1,234 @@
+namespace marrow
+
+/// The largest `max_gap`.
+pub const MAX_GAP: i64 = 1000000000
+
+/// How to clean areas.
+@derive(Copy, Eq, Show)
+pub struct CoverOptions {
+    /// A gap is filled when the largest circle in it is at most this wide, in steps of the grid.
+    pub max_gap: i64
+    pub overlaps: OverlapRule
+}
+
+/// Who gets a place that several areas claim.
+@derive(Copy, Eq, Show)
+pub enum OverlapRule {
+    /// The area with the lowest number.
+    First
+    /// The one with the smallest surface as it came in, then the one with the lowest number.
+    Smallest
+    /// The one with the largest surface as it came in, then the one with the lowest number.
+    Largest
+}
+
+/// A place where areas don't fit together.
+@derive(Eq, Show)
+pub struct CoverProblem {
+    pub kind: ProblemKind
+    /// The areas that overlap here, or those along the border of the gap. Rising.
+    pub areas: Vec<u64>
+    /// Twice its surface.
+    pub double_area: i64
+    /// Its lowest corner: the leftmost one, then the lowest of those.
+    pub at: fibrin.GridPoint
+    /// The areas that got a part of it. Rising, and empty when nothing was changed.
+    pub given_to: Vec<u64>
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub enum ProblemKind {
+    Overlap
+    Gap
+}
+
+/// Areas that fit together, in the form and with the numbers of those that came in.
+@derive(Eq, Show)
+pub struct CleanCover {
+    pub points: Vec<fibrin.GridPoint>
+    pub ring_ends: Vec<u64>
+    /// An area that lost everything ends where the one before it does.
+    pub area_ends: Vec<u64>
+    /// What was wrong before.
+    pub problems: Vec<CoverProblem>
+}
+
+/// What is wrong with the input. When several apply, the first one here is the answer.
+@derive(Copy, Eq, Show)
+pub enum CoverError {
+    /// A ring with fewer than 3 points, an area without rings, or lists that don't fit together.
+    InvalidRings
+    /// A coordinate is beyond `fibrin.MAX_GRID` on either side of zero, or isn't a number.
+    CoordinateOutOfRange
+    /// `max_gap` is below 0 or above `MAX_GAP`, `cell` isn't above zero and finite, or `origin`
+    /// isn't finite.
+    InvalidOption
+}
+
+/// Moves points to a grid with steps of `cell`, which has `origin` at zero: to the nearest whole
+/// step, halves up.
+pub fn to_grid(points: [Point2], origin: Point2, cell: f64) -> Vec<fibrin.GridPoint> fails { CoverError } {
+    for p in points {
+        if !p.x.is_finite() || !p.y.is_finite() { fail CoverError.CoordinateOutOfRange }
+    }
+    if !cell.is_finite() || cell <= 0.0 || !origin.x.is_finite() || !origin.y.is_finite() {
+        fail CoverError.InvalidOption
+    }
+    let moved: Vec<fibrin.GridPoint> = Vec.with_capacity(points.len())
+    for p in points {
+        let x = cover_step(p.x, origin.x, cell)?
+        let y = cover_step(p.y, origin.y, cell)?
+        moved.push(fibrin.GridPoint { x, y })
+    }
+    moved
+}
+
+priv fn cover_step(v: f64, zero: f64, cell: f64) -> i32 fails { CoverError } {
+    let steps = ((v - zero) / cell + 0.5).floor()
+    if !(steps.abs() <= fibrin.MAX_GRID.to_f64()) { fail CoverError.CoordinateOutOfRange }
+    steps.to_i32()
+}
+
+/// Finds the overlaps between areas, and the gaps between them that are at most `max_gap` wide.
+///
+/// - `points`: the corners of all rings. A ring closes by itself and may turn either way.
+/// - `ring_ends`: for each ring, the position in `points` just after its last corner.
+/// - `area_ends`: for each area, the position in `ring_ends` just after its last ring.
+///
+/// A place is inside an area when an odd number of its rings go around it.
+pub fn cover_check(
+    points: [fibrin.GridPoint],
+    ring_ends: [u64],
+    area_ends: [u64],
+    max_gap: i64,
+) -> Vec<CoverProblem> fails { CoverError } {
+    cover_check_input(points, ring_ends, area_ends, max_gap)?
+    let net = cover_build_net(points, ring_ends, area_ends)
+    let faces = cover_find_faces(net)
+    let problems = cover_find_overlaps(net, faces, { _ => .None })
+    for gap in cover_find_gaps(net, faces, max_gap) {
+        problems.push(cover_describe_gap(net, faces, gap, []))
+    }
+    cover_sort_problems(mut problems)
+    problems
+}
+
+/// Gives every overlap to one area, and every gap that is at most `options.max_gap` wide to the
+/// areas around it.
+///
+/// Takes areas as `cover_check` does. Neighbours have the same corners along the side that they
+/// share afterwards. Borders that were there move by less than one step of the grid.
+pub fn cover_clean(
+    points: [fibrin.GridPoint],
+    ring_ends: [u64],
+    area_ends: [u64],
+    options: CoverOptions,
+) -> CleanCover fails { CoverError } {
+    cover_check_input(points, ring_ends, area_ends, options.max_gap)?
+    let net = cover_build_net(points, ring_ends, area_ends)
+    let faces = cover_find_faces(net)
+    let face_owners = cover_find_owners(faces, area_ends.len(), options.overlaps)
+    let problems = cover_find_overlaps(net, faces, { face => .Some(face_owners[face]) })
+
+    let arrows = 2 * net.borders.sides.len()
+    let owners: Vec<u64> = Vec.from_fn(arrows, { arrow => face_owners[cover_face_of(faces, arrow)] })
+    let borders = cover_no_borders()
+    for gap in cover_find_gaps(net, faces, options.max_gap) {
+        let given_to = cover_share_out(net, gap, mut owners, mut borders)
+        problems.push(cover_describe_gap(net, faces, gap, move given_to))
+    }
+    cover_sort_problems(mut problems)
+
+    // The other new borders are those between two owners, or between one and nothing.
+    let both: Vec<u64> = []
+    for number in 0..net.borders.sides.len() {
+        let left = owners[2 * number]
+        let right = owners[2 * number + 1]
+        if left != right {
+            both.clear()
+            if left != COVER_NONE { both.push(left) }
+            if right != COVER_NONE { both.push(right) }
+            cover_push_side(mut borders, net.borders.sides[number], mut both)
+        }
+    }
+    let clean = CoverNet { nodes: net.nodes.clone(), borders }
+    let outlines = cover_trace_outlines(clean, cover_find_faces(clean), area_ends.len())
+    let CoverOutlines { nodes, ring_ends: new_ring_ends, area_ends: new_area_ends } = move outlines
+    CleanCover {
+        points: nodes.map({ node => cover_grid_point(clean, node) }),
+        ring_ends: new_ring_ends,
+        area_ends: new_area_ends,
+        problems,
+    }
+}
+
+priv fn cover_check_input(points: [fibrin.GridPoint], ring_ends: [u64], area_ends: [u64], max_gap: i64)
+    fails { CoverError }
+{
+    if !ends_fit(ring_ends, 3, points.len()) || !ends_fit(area_ends, 1, ring_ends.len()) {
+        fail CoverError.InvalidRings
+    }
+    let most = fibrin.MAX_GRID
+    for p in points {
+        if p.x < -most || p.x > most || p.y < -most || p.y > most { fail CoverError.CoordinateOutOfRange }
+    }
+    if max_gap < 0 || max_gap > MAX_GAP { fail CoverError.InvalidOption }
+}
+
+// `owner_of` tells who gets a face.
+priv fn cover_find_overlaps(
+    net: CoverNet,
+    faces: CoverFaces,
+    owner_of: |u64| -> Option<u64>,
+) -> Vec<CoverProblem> {
+    let problems: Vec<CoverProblem> = []
+    for face in (COVER_OUTSIDE + 1)..faces.faces.len() {
+        let areas = cover_list(faces.inside, face)
+        if areas.len() > 1 {
+            let given_to: Vec<u64> = []
+            if owner_of(face) is .Some(owner) { given_to.push(owner) }
+            problems.push(CoverProblem {
+                kind: .Overlap,
+                areas: areas.to_vec(),
+                double_area: faces.faces[face].double_area,
+                at: cover_lowest_corner(net, faces, face),
+                given_to,
+            })
+        }
+    }
+    problems
+}
+
+priv fn cover_describe_gap(
+    net: CoverNet,
+    faces: CoverFaces,
+    gap: CoverGap,
+    move given_to: Vec<u64>,
+) -> CoverProblem {
+    CoverProblem {
+        kind: .Gap,
+        areas: cover_neighbours(net, gap),
+        double_area: faces.faces[gap.face].double_area,
+        at: cover_lowest_corner(net, faces, gap.face),
+        given_to: move given_to,
+    }
+}
+
+priv fn cover_lowest_corner(net: CoverNet, faces: CoverFaces, face: u64) -> fibrin.GridPoint {
+    cover_grid_point(net, cover_tail(net, faces.loops[faces.faces[face].outline].first))
+}
+
+priv fn cover_grid_point(net: CoverNet, node: u64) -> fibrin.GridPoint {
+    let spot = net.nodes[node]
+    fibrin.GridPoint { x: spot.x.to_i32(), y: spot.y.to_i32() }
+}
+
+priv fn cover_sort_problems(mut problems: Vec<CoverProblem>) {
+    problems.sort_unstable_by({ a, b =>
+        Ord.cmp(cover_spot(a.at), cover_spot(b.at))
+            .then_with({ => Ord.cmp(a.double_area, b.double_area) })
+            .then_with({ => Ord.cmp(a.areas, b.areas) })
+            .then_with({ => Ord.cmp(a.kind, b.kind) })
+            .then_with({ => Ord.cmp(a.given_to, b.given_to) })
+    })
+}
