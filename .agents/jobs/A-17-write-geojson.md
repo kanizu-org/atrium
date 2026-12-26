@@ -1,7 +1,7 @@
 ---
 id: A-17
 title: plasma writes GeoJSON
-status: claimed
+status: done
 waits_on:
 agent: Antigravity, 2026-12-26T04:31:29Z
 ---
