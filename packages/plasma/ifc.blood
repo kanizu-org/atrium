@@ -634,17 +634,16 @@ priv fn ifc_resolve_unit_to_si(
     unit_id: u64,
     referrer: Option<u64>,
 ) -> IfcUnitSize fails { IfcError } {
-    let visited: Vec<u64> = []
+    let visited = Set.new<u64>()
     let scale: f64 = 1.0
     let expected_kind: Option<IfcUnitKind> = .None
     let cur_id = unit_id
     let prev_id = referrer
 
     loop () {
-        if visited.contains(cur_id) {
+        if !visited.insert(cur_id) {
             fail ifc_ref_err(.Cycle, prev_id ?? cur_id, cur_id, "unit conversion cycle")
         }
-        visited.push(cur_id)
 
         let entity = file.find(cur_id) ?? {
             fail ifc_ref_err(.MissingRef, prev_id ?? cur_id, cur_id, "missing unit record")
