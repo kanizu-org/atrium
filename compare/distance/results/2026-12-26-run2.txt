@@ -1,0 +1,16 @@
+ok: built atrium_distance_cabi -> /home/box/atrium/compare/distance/build/libatrium_distance.so
+date:   2026-12-26T14:05:58Z
+cpu:    Intel(R) Xeon(R) Processor, 8 threads
+system: Linux 6.12.115+ x86_64
+blood:  blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)
+rust:   rustc 1.100.0 (0ef1bc386 2026-11-09)
+cpu target for both: x86-64-v3, release builds, overflow checks on
+libatrium_distance.so, stripped: 116760 bytes
+
+seed 0xd1520261226, radius 6371008.8 m, fastest of 15 timed runs after 2 warm-ups, one thread, versions take turns
+time is nanoseconds per vertex for one batched call over the whole group
+group               lines  vertices  B plain  B tuned  R plain  R tuned    B t/p    R t/p   B/R pl   B/R tu   B-R rel err/bound
+two-point links    500000   1000000    25.90    26.67    24.45    26.14     1.03     1.07     1.06     1.02   1.0e-10    5.4e-2
+street links       200000   1000307    37.85    31.54    35.66    30.83     0.83     0.86     1.06     1.02   1.8e-10    5.6e-2
+GPS tracks             20   1000000    44.82    33.27    41.84    32.93     0.74     0.79     1.07     1.01   9.3e-14    2.5e-5
+flight tracks         200   1000000    60.22    41.79    43.61    35.36     0.69     0.81     1.38     1.18   3.8e-16    1.4e-4

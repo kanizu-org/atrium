@@ -1,0 +1,130 @@
+namespace transfuse
+
+// Great-circle lengths of polylines on a sphere of any radius.
+//
+// Each segment's central angle comes from the spherical case of Vincenty's formula,
+// atan2(sqrt(x^2 + y^2), z), which keeps its precision from a millimetre to opposite sides of
+// the sphere. A polyline's angles are added in vertex order with Neumaier's compensated sum, so
+// that a short step after a long way isn't lost, and the sum is multiplied by the radius once.
+
+const SPHERE_RAD_PER_DEG: f64 = std.f64.PI / 180.0
+
+/// Errors returned by `great_circle_length` and `great_circle_lengths`, in the order they are
+/// checked.
+@derive(Copy, Eq, Show)
+pub enum GreatCircleError {
+    /// `radius_m` is NaN, infinite, zero or below zero.
+    InvalidRadius
+    /// `lengths` doesn't have one entry for each entry of `ends`.
+    BufferLengthMismatch { input_len: u64, output_len: u64 }
+    /// An end is below the one before it, or the last end isn't the number of points. With no
+    /// ends there must be no points.
+    BadEnds
+    /// The point at `index` has a latitude outside `[-90, 90]` or a longitude outside
+    /// `[-540, 540]`, NaN or infinite. `index` is the lowest such index.
+    InvalidCoordinate { index: u64 }
+    /// A length is too large for `f64`. Only a radius near `f64` MAX can cause it.
+    LengthOverflow
+}
+
+priv fn sphere_check_radius(radius_m: f64) fails { GreatCircleError } {
+    if !(radius_m > 0.0 && radius_m.is_finite()) {
+        fail GreatCircleError.InvalidRadius
+    }
+}
+
+// False for NaN too, because every comparison with NaN is false.
+priv fn sphere_valid(p: GeoCoord) -> bool {
+    p.lat_deg >= -90.0 && p.lat_deg <= 90.0 && p.lon_deg >= -540.0 && p.lon_deg <= 540.0
+}
+
+// Sum of the central angles, in radians, of the polyline `points[start..end]`. Each vertex's
+// latitude goes through `sin_cos` once, and is checked as the loop reaches it.
+priv fn sphere_angle(points: [GeoCoord], start: u64, end: u64) -> f64 fails { GreatCircleError } {
+    if start == end {
+        return 0.0
+    }
+    let first = points[start]
+    if !sphere_valid(first) {
+        fail GreatCircleError.InvalidCoordinate { index: start }
+    }
+    let (sin1, cos1) = (first.lat_deg * SPHERE_RAD_PER_DEG).sin_cos()
+    let lon1 = first.lon_deg
+    let sum = 0.0
+    let carry = 0.0
+    for i in start + 1u64..end {
+        let p = points[i]
+        if !sphere_valid(p) {
+            fail GreatCircleError.InvalidCoordinate { index: i }
+        }
+        let (sin2, cos2) = (p.lat_deg * SPHERE_RAD_PER_DEG).sin_cos()
+        let (sin_dl, cos_dl) = ((p.lon_deg - lon1) * SPHERE_RAD_PER_DEG).sin_cos()
+        let x = cos2 * sin_dl
+        let y = cos1 * sin2 - sin1 * cos2 * cos_dl
+        let z = sin1 * sin2 + cos1 * cos2 * cos_dl
+        let angle = (x * x + y * y).sqrt().atan2(z)
+        let next = sum + angle
+        carry = carry + if sum.abs() >= angle.abs() { (sum - next) + angle } else { (angle - next) + sum }
+        sum = next
+        sin1 = sin2
+        cos1 = cos2
+        lon1 = p.lon_deg
+    }
+    sum + carry
+}
+
+/// Length in metres of the polyline `points` over the surface of a sphere of radius `radius_m`
+/// metres: the sum of the shortest distances between neighbouring vertices.
+///
+/// Each point is `lat_deg`, `lon_deg` in decimal degrees, latitude first, positive to the north
+/// and the east, on any datum. `height_m` is ignored. Latitude must be in `[-90, 90]` and
+/// longitude in `[-540, 540]`, so that both the `[-180, 180]` and `[0, 360]` conventions, and a
+/// track unwrapped across either seam, work. No or one point gives 0, and two equal neighbours
+/// add exactly 0.
+pub fn great_circle_length(points: [GeoCoord], radius_m: f64) -> f64 fails { GreatCircleError } {
+    sphere_check_radius(radius_m)?
+    let length = sphere_angle(points, 0u64, points.len())? * radius_m
+    if !length.is_finite() {
+        fail GreatCircleError.LengthOverflow
+    }
+    length
+}
+
+/// Lengths in metres of many polylines at once, as `great_circle_length` gives them.
+///
+/// Polyline `i` is `points[ends[i - 1]..ends[i]]`, with the first starting at 0, and its length
+/// goes to `lengths[i]`. A polyline may be empty. When this fails, `lengths` holds no useful
+/// values.
+pub fn great_circle_lengths(
+    points: [GeoCoord],
+    ends: [u64],
+    radius_m: f64,
+    mut lengths: [f64],
+) fails { GreatCircleError } {
+    sphere_check_radius(radius_m)?
+    if ends.len() != lengths.len() {
+        fail GreatCircleError.BufferLengthMismatch { input_len: ends.len(), output_len: lengths.len() }
+    }
+    let start = 0u64
+    for end in ends {
+        if end < start {
+            fail GreatCircleError.BadEnds
+        }
+        start = end
+    }
+    if start != points.len() {
+        fail GreatCircleError.BadEnds
+    }
+    // An overflow waits until every point has been checked, as bad points come first.
+    let overflow = false
+    start = 0u64
+    for i in 0u64..ends.len() {
+        let length = sphere_angle(points, start, ends[i])? * radius_m
+        overflow = overflow || !length.is_finite()
+        lengths[i] = length
+        start = ends[i]
+    }
+    if overflow {
+        fail GreatCircleError.LengthOverflow
+    }
+}

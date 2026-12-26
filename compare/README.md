@@ -27,6 +27,7 @@ Kanizu is compared on results, speed and size only. Its code is older, does more
 | `fibrin` triangles | Cut a floor slab, roof or lake with holes into triangles | [`mesh/`](mesh/README.md) |
 | `marrow` areas that fit together | Close narrow gaps and settle overlaps between parcels, zones or rooms | [`cover/`](cover/README.md), with GEOS beside it |
 | `platelet` safe saving | Replace a group of files, such as a Shapefile, so that a crash can't leave half of it | [`save/`](save/README.md) |
+| `transfuse` lengths on a sphere | Great-circle length of tracks and network links, for any radius | [`distance/`](distance/README.md), speed and results only |
 
 [`blind/`](blind/README.md) is a test of its own: agents write the first six parts again without ever running their code.
 
