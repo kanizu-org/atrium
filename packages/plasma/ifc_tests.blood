@@ -848,3 +848,85 @@ test "ifc deeply nested spaces do not overflow the stack" {
     assert model.elements[depth - 1u64].id == 10u64 + depth - 1u64
     assert model.elements[depth - 1u64].parent_id == 10u64 + depth - 2u64
 }
+
+// A storey and rooms that are tied together in the ways of `rels`, after #20 project, #21 building
+// and #22 and #23 storeys.
+priv fn ifc_test_contained(rels: str) -> StepFile fails { StepError } {
+    let text = "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC2X3'));ENDSEC;DATA;
+#2=IFCSIUNIT(*,.LENGTHUNIT.,$$,.METRE.);
+#9=IFCUNITASSIGNMENT((#2));
+#20=IFCPROJECT('P',$$,'P',$$,$$,$$,$$,$$,#9);
+#21=IFCBUILDING('B',$$,'B',$$,$$,$$,$$,$$,.ELEMENT.,$$,$$,$$);
+#22=IFCBUILDINGSTOREY('F1',$$,'F1',$$,$$,$$,$$,$$,.ELEMENT.,0.);
+#23=IFCBUILDINGSTOREY('F2',$$,'F2',$$,$$,$$,$$,$$,.ELEMENT.,3.);
+#31=IFCSPACE('R1',$$,'R1',$$,$$,$$,$$,$$,.ELEMENT.,.INTERNAL.,$$);
+#32=IFCSPACE('R2',$$,'R2',$$,$$,$$,$$,$$,.ELEMENT.,.INTERNAL.,$$);
+#33=IFCSPACE('R3',$$,'R3',$$,$$,$$,$$,$$,.ELEMENT.,.INTERNAL.,$$);
+#40=IFCWALL('W',$$,$$,$$,$$,$$,$$,$$);
+#50=IFCRELAGGREGATES('A',$$,$$,$$,#20,(#21));
+#51=IFCRELAGGREGATES('A',$$,$$,$$,#21,(#22,#23));
+${rels}ENDSEC;END-ISO-10303-21;"
+    read_step(std.bytes.of_str(text))?
+}
+
+// Each element after the building, as `name<parent`.
+priv fn ifc_test_contained_names(s: IfcStructure) -> str {
+    let out: Vec<str> = []
+    for e in s.elements {
+        out.push("${e.global_id}<${e.parent_id}")
+    }
+    std.text.join(out, " ")
+}
+
+test "ifc rooms that are only contained in a storey belong to it" {
+    // The relation comes before the one of the storeys' own rooms, and has a wall between them.
+    let s = read_ifc_structure(ifc_test_contained("#60=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$,(#31,#40,#32),#22);
+#61=IFCRELAGGREGATES('A',$$,$$,$$,#22,(#33));
+")?)?
+    assert ifc_test_contained_names(s) == "B<20 F1<21 R3<22 R1<22 R2<22 F2<21"
+
+    // Aggregation wins, also when it comes later in the file.
+    let both = read_ifc_structure(ifc_test_contained("#60=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$,(#31,#32),#22);
+#61=IFCRELAGGREGATES('A',$$,$$,$$,#23,(#31));
+")?)?
+    assert ifc_test_contained_names(both) == "B<20 F1<21 R2<22 F2<21 R1<23"
+
+    // Said twice is fine. A room in a room works too.
+    let twice = read_ifc_structure(ifc_test_contained("#60=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$,(#31),#22);
+#61=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$,(#31),#22);
+#62=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$,(#32),#31);
+")?)?
+    assert ifc_test_contained_names(twice) == "B<20 F1<21 R1<22 R2<31 F2<21"
+}
+
+test "ifc odd containment records do no harm, and two storeys for a room are an error" {
+    let s = read_ifc_structure(ifc_test_contained("#60=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$);
+#61=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$,$$,#22);
+#62=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$,(#31),$$);
+#63=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$,(#31),#999);
+#64=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$,(#31),#40);
+#65=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$,(#999,'x',#20,#22,#31),#31);
+")?)?
+    assert ifc_test_contained_names(s) == "B<20 F1<21 F2<21"
+
+    let two = try read_ifc_structure(ifc_test_contained("#60=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$,(#31),#22);
+#61=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$,(#31),#23);
+")?)
+    match two {
+        .Err(IfcError { kind, record_id, target_id, .. }) => {
+            assert kind == .MultipleParents
+            assert record_id == .Some(31u64)
+            assert target_id == .Some(23u64)
+        }
+        _ => assert false,
+    }
+
+    // Two rooms in each other hang on nothing.
+    let ring = try read_ifc_structure(ifc_test_contained("#60=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$,(#31),#32);
+#61=IFCRELCONTAINEDINSPATIALSTRUCTURE('C',$$,$$,$$,(#32),#31);
+")?)
+    match ring {
+        .Err(IfcError { kind, .. }) => assert kind == .Cycle,
+        _ => assert false,
+    }
+}

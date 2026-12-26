@@ -1,0 +1,205 @@
+namespace plasma
+
+// Making the texts of a damaged STEP file readable, so that one bad name doesn't cost the whole file.
+//
+// `read_step` refuses a file with a text that breaks the rules, and says where. Real files have
+// such texts: names in the code page of the author's computer, written without an escape, and
+// escapes that some program cut in the wrong place. This doesn't guess the code page. It keeps
+// what can be read and puts a mark where something can't.
+
+/// What `repair_step_texts` made of a file.
+@derive(Eq, Show)
+pub struct StepRepair {
+    /// The file, with every text readable by `read_step`. Everything outside texts is as it was.
+    pub bytes: Vec<u8>
+    /// How many texts were damaged.
+    pub damaged_texts: u64
+    /// Position in the input of the first damage, or `.None`. Counted in bytes from 0.
+    pub first_at: Option<u64>
+}
+
+/// Replaces what `read_step` can't read inside the texts of a STEP file with U+FFFD, the character
+/// that stands for an unreadable one.
+///
+/// Use it after `read_step` failed with `StepErrorKind.InvalidText`, and tell the reader how many
+/// texts are affected: their names are incomplete. One mark stands for each byte that isn't UTF-8,
+/// each control character, and each escape or rest of an escape that is wrong. A file that is
+/// damaged outside its texts is still refused by `read_step`.
+pub fn repair_step_texts(bytes: [u8]) -> StepRepair {
+    let out = Vec.with_capacity<u8>(bytes.len())
+    let damaged_texts = 0u64
+    let first_at: Option<u64> = .None
+    let at = 0u64
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b == '/' && at + 1u64 < bytes.len() && bytes[at + 1u64] == '*' {
+            // A `'` in a comment starts no text.
+            let close = std.bytes.find(bytes, at + 2u64, bytes.len(), b"*/")
+            let end = if close + 2u64 < bytes.len() { close + 2u64 } else { bytes.len() }
+            repair_push(mut out, bytes[at..end])
+            at = end
+            continue
+        }
+        out.push(b)
+        at += 1u64
+        if b == '\'' {
+            if repair_text(bytes, mut at, mut out) is .Some(bad) {
+                damaged_texts += 1u64
+                if first_at is .None {
+                    first_at = .Some(bad)
+                }
+            }
+        }
+    }
+    StepRepair { bytes: out, damaged_texts, first_at }
+}
+
+// Copies a text from after its opening `'` past its closing one. Answers where its first damage is.
+priv fn repair_text(bytes: [u8], mut at: u64, mut out: Vec<u8>) -> Option<u64> {
+    let bad: Option<u64> = .None
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b == '\'' {
+            out.push(b)
+            at += 1u64
+            if at < bytes.len() && bytes[at] == '\'' {
+                out.push(b)
+                at += 1u64
+                continue
+            }
+            return bad
+        }
+        let from = at
+        if b == '\\' {
+            if repair_escape(bytes, mut at, mut out) {
+                continue
+            }
+        } else if b == '\r' || b == '\n' || (b >= ' ' && b < 128u8) {
+            out.push(b)
+            at += 1u64
+            continue
+        } else {
+            let step = if b < 128u8 { 0u64 } else { std.bytes.utf8_step(bytes, at) ?? 0u64 }
+            if step > 0u64 {
+                at += step
+                repair_push(mut out, bytes[from..at])
+                continue
+            }
+            at += 1u64
+        }
+        repair_push(mut out, REPAIR_MARK)
+        if bad is .None {
+            bad = .Some(from)
+        }
+    }
+    bad
+}
+
+priv fn repair_push(mut out: Vec<u8>, bytes: [u8]) {
+    for b in bytes {
+        out.push(b)
+    }
+}
+
+// U+FFFD in UTF-8.
+const REPAIR_MARK: [u8] = b"\xEF\xBF\xBD"
+
+// Copies one of the forms that start with `\`. Answers `false` if it is damaged. Then what can be
+// read of it is copied, and `at` is past the rest.
+priv fn repair_escape(bytes: [u8], mut at: u64, mut out: Vec<u8>) -> bool {
+    let from = at
+    let form = repair_byte(bytes, from + 1u64)
+    if form == '\\' {
+        at = from + 2u64
+        repair_push(mut out, bytes[from..at])
+        return true
+    }
+    if form == 'S' && repair_byte(bytes, from + 2u64) == '\\' {
+        let letter = repair_byte(bytes, from + 3u64)
+        if letter >= ' ' && letter <= '~' {
+            at = from + 4u64
+            repair_push(mut out, bytes[from..at])
+            return true
+        }
+    }
+    if form == 'P' && repair_byte(bytes, from + 2u64) == 'A' && repair_byte(bytes, from + 3u64) == '\\' {
+        at = from + 4u64
+        repair_push(mut out, bytes[from..at])
+        return true
+    }
+    if form == 'X' {
+        let kind = repair_byte(bytes, from + 2u64)
+        if kind == '\\' && repair_hex(bytes, from + 3u64, 2u64) is .Some(_) {
+            at = from + 5u64
+            repair_push_hex(bytes[from..at], mut out)
+            return true
+        }
+        if (kind == '2' || kind == '4') && repair_byte(bytes, from + 3u64) == '\\' {
+            return repair_long_escape(bytes, mut at, mut out, if kind == '2' { 4u64 } else { 8u64 })
+        }
+    }
+    at = from + 1u64
+    false
+}
+
+// `\X2\` or `\X4\`, characters of `digits` digits each, and `\X0\`.
+priv fn repair_long_escape(bytes: [u8], mut at: u64, mut out: Vec<u8>, digits: u64) -> bool {
+    let start = at
+    let from = start + 4u64
+    // Everything from `from` to `to` is good.
+    let to = from
+    loop () {
+        let size = digits
+        let code = repair_hex(bytes, to, digits) ?? { break }
+        if digits == 4u64 && code >= 0xD800u32 && code <= 0xDBFFu32 {
+            let low = repair_hex(bytes, to + digits, digits) ?? { break }
+            if low < 0xDC00u32 || low > 0xDFFFu32 {
+                break
+            }
+            size = 2u64 * digits
+        } else if code > 0x10FFFFu32 || (code >= 0xD800u32 && code <= 0xDFFFu32) {
+            break
+        }
+        to += size
+        continue()
+    }
+    if to > from {
+        repair_push_hex(bytes[start..to], mut out)
+        repair_push(mut out, b"\\X0\\")
+    }
+    // What is left of it, up to its end.
+    let end = to
+    while repair_hex(bytes, end, 1u64) is .Some(_) {
+        end += 1u64
+    }
+    let closed = end + 4u64 <= bytes.len() && bytes[end..end + 4u64] == b"\\X0\\"
+    at = if closed { end + 4u64 } else { end }
+    closed && end == to && to > from
+}
+
+// The byte at `at`, or 0 past the end. A 0 is wrong in every escape.
+priv fn repair_byte(bytes: [u8], at: u64) -> u8 {
+    if at < bytes.len() { bytes[at] } else { 0u8 }
+}
+
+// The number that `digits` hexadecimal digits make, small letters allowed.
+priv fn repair_hex(bytes: [u8], at: u64, digits: u64) -> Option<u32> {
+    let code = 0u32
+    for i in 0u64..digits {
+        let digit = hex_digit(repair_upper(repair_byte(bytes, at + i))) ?? { return .None }
+        // Eight digits always fit.
+        code = code * 16u32 + digit
+    }
+    .Some(code)
+}
+
+priv fn repair_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'f' { b - 32u8 } else { b }
+}
+
+// The standard has capital letters in its digits, and so has `read_step`.
+priv fn repair_push_hex(escape: [u8], mut out: Vec<u8>) {
+    for b in escape {
+        out.push(repair_upper(b))
+    }
+}

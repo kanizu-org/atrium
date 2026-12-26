@@ -98,8 +98,9 @@ pub struct IfcStructure {
     pub project: IfcProject
     /// Project length unit (metres per unit) and optional plane-angle unit (radians per unit).
     pub units: IfcProjectUnits
-    /// Spatial elements reachable from `IFCPROJECT` via `IFCRELAGGREGATES`, in pre-order depth-first
-    /// order (every parent appears before its children; siblings stay in file and list order).
+    /// Spatial elements reachable from `IFCPROJECT` via `IFCRELAGGREGATES` (or, for want of that,
+    /// `IFCRELCONTAINEDINSPATIALSTRUCTURE`), in pre-order depth-first order (every parent appears
+    /// before its children; siblings stay in file and list order).
     pub elements: Vec<IfcSpatialElement>
 }
 
@@ -186,6 +187,10 @@ pub fn read_ifc_units(file: StepFile) -> IfcProjectUnits fails { IfcError } {
 /// `IFCRAILWAYPART`, `IFCMARINEPART`, and `IFCFACILITYPARTCOMMON`. Non-spatial aggregates (such as
 /// roofs to slabs or stairs to flights) are skipped.
 ///
+/// Some files tie their rooms to a storey with `IFCRELCONTAINEDINSPATIALSTRUCTURE`, as if they were
+/// furniture. The standard doesn't allow it, but the storey is just as clear, so a spatial element
+/// without a parent in `IFCRELAGGREGATES` gets that one. It comes after its aggregated siblings.
+///
 /// All lengths (such as storey `elevation`) remain in the file's own project length unit; multiply
 /// by `units.metres_per_length_unit` to convert to metres. Runs in linear time in the size of `file`
 /// for dense record numbering and O(N log N) for sparse record numbers.
@@ -195,6 +200,7 @@ pub fn read_ifc_structure(file: StepFile) -> IfcStructure fails { IfcError } {
 
     let project_idx: Option<u64> = .None
     let rel_indices: Vec<u64> = []
+    let contained_indices: Vec<u64> = []
     let is_spatial = Vec.filled<u8>(n, 0u8)
     let max_id: u64 = 0u64
 
@@ -212,6 +218,8 @@ pub fn read_ifc_structure(file: StepFile) -> IfcStructure fails { IfcError } {
                 project_idx = .Some(i)
             } else if name == "IFCRELAGGREGATES" {
                 rel_indices.push(i)
+            } else if name == "IFCRELCONTAINEDINSPATIALSTRUCTURE" {
+                contained_indices.push(i)
             } else if ifc_is_spatial_name(schema.version, name) {
                 is_spatial[i] = 1u8
             }
@@ -240,11 +248,13 @@ pub fn read_ifc_structure(file: StepFile) -> IfcStructure fails { IfcError } {
     // preserve exact file/list order with zero per-node heap allocations.
     let no_idx = u32.MAX
     let proj_u32 = proj_i.to_u32()
-    let parent_idx = Vec.filled<u32>(n, no_idx)
-    let first_child = Vec.filled<u32>(n, no_idx)
-    let last_child = Vec.filled<u32>(n, no_idx)
-    let next_sibling = Vec.filled<u32>(n, no_idx)
-    let spatial_count: u64 = 0u64
+    let links = IfcLinks {
+        parent: Vec.filled<u32>(n, no_idx),
+        first_child: Vec.filled<u32>(n, no_idx),
+        last_child: Vec.filled<u32>(n, no_idx),
+        next_sibling: Vec.filled<u32>(n, no_idx),
+        count: 0u64,
+    }
 
     for rel_i in rel_indices {
         let rel_entity = file.entities[rel_i]
@@ -289,33 +299,61 @@ pub fn read_ifc_structure(file: StepFile) -> IfcStructure fails { IfcError } {
                         fail ifc_ref_err(.Cycle, rel_id, child_id, "self-aggregating spatial element")
                     }
 
-                    if parent_idx[child_i] != no_idx {
+                    if links.parent[child_i] != no_idx {
                         fail ifc_ref_err(.MultipleParents, child_id, relating_id, "spatial element has more than one parent")
                     }
 
-                    parent_idx[child_i] = relating_u32
-                    spatial_count += 1u64
-                    if first_child[relating_i] == no_idx {
-                        first_child[relating_i] = child_u32
-                        last_child[relating_i] = child_u32
-                    } else {
-                        let prev_last = last_child[relating_i].to_u64()
-                        next_sibling[prev_last] = child_u32
-                        last_child[relating_i] = child_u32
-                    }
+                    links.add(child_u32, relating_u32)
                 }
             }
             _ => fail ifc_err(.UnexpectedValue, .Some(rel_id), "RelatedObjects"),
         }
     }
 
+    // What IFCRELAGGREGATES leaves without a parent. Anything odd in these records is passed over,
+    // because they are mostly about walls and furniture.
+    let has_parent = Vec.with_capacity<bool>(if contained_indices.is_empty() { 0u64 } else { n })
+    if !contained_indices.is_empty() {
+        for p in links.parent {
+            has_parent.push(p != no_idx)
+        }
+    }
+    for rel_i in contained_indices {
+        let rel_rec = file.entities[rel_i].records[0u64]
+        if rel_rec.values.len() < 6u64 {
+            continue
+        }
+        if rel_rec.values[4u64] is .List(items) && rel_rec.values[5u64] is .Ref(relating_id) {
+            let relating_u32 = ifc_lookup_idx(lookup, relating_id)
+            if relating_u32 == no_idx || is_spatial[relating_u32.to_u64()] == 0u8 {
+                continue
+            }
+            for item in items {
+                if item is .Ref(child_id) {
+                    let child_u32 = ifc_lookup_idx(lookup, child_id)
+                    if child_u32 == no_idx || child_u32 == relating_u32 {
+                        continue
+                    }
+                    let child_i = child_u32.to_u64()
+                    if is_spatial[child_i] == 0u8 || has_parent[child_i] || links.parent[child_i] == relating_u32 {
+                        continue
+                    }
+                    if links.parent[child_i] != no_idx {
+                        fail ifc_ref_err(.MultipleParents, child_id, relating_id, "spatial element has more than one parent")
+                    }
+                    links.add(child_u32, relating_u32)
+                }
+            }
+        }
+    }
+
     // Iterative pre-order DFS starting from `IFCPROJECT`.
     // Because `proj_i` has in-degree 0 and every other node has in-degree <= 1,
     // any node reachable from `proj_i` lies on a unique acyclic path.
-    let elements = Vec.with_capacity<IfcSpatialElement>(spatial_count)
+    let elements = Vec.with_capacity<IfcSpatialElement>(links.count)
     let stack: Vec<IfcDfsFrame> = []
-    if first_child[proj_i] != no_idx {
-        stack.push(IfcDfsFrame { idx: first_child[proj_i], parent_id: project.id })
+    if links.first_child[proj_i] != no_idx {
+        stack.push(IfcDfsFrame { idx: links.first_child[proj_i], parent_id: project.id })
     }
     while !stack.is_empty() {
         let frame = stack.pop() ?? IfcDfsFrame { idx: no_idx, parent_id: 0u64 }
@@ -323,14 +361,14 @@ pub fn read_ifc_structure(file: StepFile) -> IfcStructure fails { IfcError } {
             break
         }
         let cur = frame.idx.to_u64()
-        let sib = next_sibling[cur]
+        let sib = links.next_sibling[cur]
         if sib != no_idx {
             stack.push(IfcDfsFrame { idx: sib, parent_id: frame.parent_id })
         }
         let elem = ifc_parse_spatial_element(file, lookup, cur, frame.parent_id)?
         let elem_id = elem.id
         elements.push(move elem)
-        let child = first_child[cur]
+        let child = links.first_child[cur]
         if child != no_idx {
             stack.push(IfcDfsFrame { idx: child, parent_id: elem_id })
         }
@@ -338,11 +376,11 @@ pub fn read_ifc_structure(file: StepFile) -> IfcStructure fails { IfcError } {
 
     // If every linked spatial element was visited from `IFCPROJECT`, the graph is a tree
     // and cannot contain a cycle. Only check for detached cycles when unvisited links remain.
-    if elements.len() < spatial_count {
+    if elements.len() < links.count {
         let visit = Vec.filled<u8>(n, 0u8)
         let trail: Vec<u32> = []
         for i in 0u64..n {
-            if parent_idx[i] == no_idx || visit[i] != 0u8 {
+            if links.parent[i] == no_idx || visit[i] != 0u8 {
                 continue
             }
             trail.clear()
@@ -350,7 +388,7 @@ pub fn read_ifc_structure(file: StepFile) -> IfcStructure fails { IfcError } {
             while cur_u32 != no_idx && cur_u32 != proj_u32 && visit[cur_u32.to_u64()] == 0u8 {
                 visit[cur_u32.to_u64()] = 1u8
                 trail.push(cur_u32)
-                cur_u32 = parent_idx[cur_u32.to_u64()]
+                cur_u32 = links.parent[cur_u32.to_u64()]
             }
             if cur_u32 != no_idx && cur_u32 != proj_u32 && visit[cur_u32.to_u64()] == 1u8 {
                 let last_node = trail[trail.len() - 1u64].to_u64()
@@ -376,6 +414,29 @@ pub fn read_ifc_structure(file: StepFile) -> IfcStructure fails { IfcError } {
 priv struct IfcParsedSchema {
     version: IfcVersion
     name: str
+}
+
+// The spatial tree by position in `StepFile.entities`, with `u32.MAX` for none.
+priv struct IfcLinks {
+    parent: Vec<u32>
+    first_child: Vec<u32>
+    last_child: Vec<u32>
+    next_sibling: Vec<u32>
+    // How many elements have a parent.
+    count: u64
+}
+
+// Puts `child` after the other children of `parent`.
+priv fn IfcLinks.add(mut links: IfcLinks, child: u32, parent: u32) {
+    let at = parent.to_u64()
+    links.parent[child.to_u64()] = parent
+    links.count += 1u64
+    if links.first_child[at] == u32.MAX {
+        links.first_child[at] = child
+    } else {
+        links.next_sibling[links.last_child[at].to_u64()] = child
+    }
+    links.last_child[at] = child
 }
 
 @derive(Copy)

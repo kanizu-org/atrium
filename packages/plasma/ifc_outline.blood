@@ -77,7 +77,8 @@ pub enum IfcOutlineErrorKind {
     InvalidOptions
     /// `IFCPRODUCTDEFINITIONSHAPE` has no usable `'FootPrint'` or `'Body'` representation.
     NoUsableRepresentation
-    /// An `IFCEXTRUDEDAREASOLID` does not have a horizontal profile or does not extrude along project Z.
+    /// An `IFCEXTRUDEDAREASOLID` has a horizontal profile that isn't pushed along project Z, or a
+    /// profile that is neither horizontal nor upright.
     TiltedShape
     /// A parameter-trimmed `IFCCIRCLE` needed `radians_per_angle_unit`, which was `.None`.
     MissingAngleUnit
@@ -121,6 +122,9 @@ pub struct IfcOutlineError {
 /// - Prefers `'FootPrint'` if one is present and usable, otherwise falls back to `'Body'`.
 /// - Every returned polygon has a counter-clockwise `outer` ring and clockwise `holes`.
 /// - Multiple items produce multiple polygons (not joined, may overlap).
+/// - An upright profile that is pushed sideways gives the parallelogram that it covers from above.
+/// - A polyline or indexed curve around a profile that leaves out its last side is closed with a
+///   straight one. Any other gap is an `OpenCurve` error.
 /// - Unsupported meshes (`IFCFACETEDBREP`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, etc.),
 ///   profiles, and curves fail with `IfcOutlineErrorKind.UnsupportedEntity` naming the record and entity type.
 pub fn read_ifc_room_outline(
@@ -1508,7 +1512,7 @@ priv fn ifc_outline_read_extruded_solid(
 
     let to_project = solid_pos.then(cur_t)
 
-    // 1. Check that the profile plane (local XY) lies flat in project XY.
+    // 1. Check that the profile plane (local XY) lies flat in project XY, or stands upright.
     let ux = to_project.x_axis
     let uy = to_project.y_axis
     let u_len = (ux.x * ux.x + ux.y * ux.y + ux.z * ux.z).sqrt()
@@ -1516,11 +1520,6 @@ priv fn ifc_outline_read_extruded_solid(
     if !u_len.is_finite() || u_len <= IFC_OUTLINE_EPS || !v_len.is_finite() || v_len <= IFC_OUTLINE_EPS {
         fail ifc_outline_err(.DegenerateShape, id, "degenerate solid transform")
     }
-    if ifc_outline_abs(ux.z) / u_len > IFC_OUTLINE_TILT_TOL || ifc_outline_abs(uy.z) / v_len > IFC_OUTLINE_TILT_TOL {
-        fail ifc_outline_err(.TiltedShape, id, "IFCEXTRUDEDAREASOLID profile is not horizontal")
-    }
-
-    // 2. Check that ExtrudedDirection (in solid's Position) runs along project Z.
     let offset_local = IfcVec3 {
         x: ext_dir_local.x * depth,
         y: ext_dir_local.y * depth,
@@ -1531,6 +1530,21 @@ priv fn ifc_outline_read_extruded_solid(
     if !olen.is_finite() || olen <= IFC_OUTLINE_EPS {
         fail ifc_outline_err(.DegenerateShape, id, "extrusion offset has zero length")
     }
+
+    if ifc_outline_abs(ux.z) / u_len > IFC_OUTLINE_TILT_TOL || ifc_outline_abs(uy.z) / v_len > IFC_OUTLINE_TILT_TOL {
+        // An upright profile has a normal that lies flat.
+        let normal = IfcVec3 {
+            x: ux.y * uy.z - ux.z * uy.y,
+            y: ux.z * uy.x - ux.x * uy.z,
+            z: ux.x * uy.y - ux.y * uy.x,
+        }
+        if ifc_outline_abs(normal.z) / (u_len * v_len) <= IFC_OUTLINE_TILT_TOL {
+            return ifc_outline_read_upright_solid(file, id, profile_id, to_project, normal, offset_proj, options, mut acc)?
+        }
+        fail ifc_outline_err(.TiltedShape, id, "IFCEXTRUDEDAREASOLID profile is neither horizontal nor upright")
+    }
+
+    // 2. Check that ExtrudedDirection (in solid's Position) runs along project Z.
     let xy_off = (offset_proj.x * offset_proj.x + offset_proj.y * offset_proj.y).sqrt()
     if xy_off / olen > IFC_OUTLINE_TILT_TOL {
         fail ifc_outline_err(.TiltedShape, id, "IFCEXTRUDEDAREASOLID extrusion is tilted")
@@ -1550,6 +1564,14 @@ priv fn ifc_outline_read_extruded_solid(
     acc.polygons.push(move poly)
 }
 
+// A profile's boundary in its own plane, before the solid's transform.
+priv struct IfcOutlineProfile {
+    outer_id: u64
+    outer: Vec<IfcVec3>
+    inner_ids: Vec<u64>
+    inner: Vec<Vec<IfcVec3>>
+}
+
 priv fn ifc_outline_read_profile(
     file: StepFile,
     profile_id: u64,
@@ -1557,6 +1579,30 @@ priv fn ifc_outline_read_profile(
     to_project: IfcTransform,
     options: IfcOutlineOptions,
 ) -> IfcPolygon2D fails { IfcOutlineError } {
+    let profile = ifc_outline_read_profile_curves(file, profile_id, referrer_id, ifc_outline_xy_scale(to_project), options)?
+    let dummy_z = 0.0
+    let dummy_has = false
+    let outer = ifc_outline_project_closed_ring(
+        profile.outer.view_of(), to_project, options, profile.outer_id, mut dummy_z, mut dummy_has)?
+    let holes = Vec.with_capacity<Vec<IfcPoint2D>>(profile.inner.len())
+    for i in 0u64..profile.inner.len() {
+        let hole = ifc_outline_project_closed_ring(
+            profile.inner[i].view_of(), to_project, options, profile.inner_ids[i], mut dummy_z, mut dummy_has)?
+        holes.push(ifc_outline_orient_ring(move hole, false))
+    }
+    IfcPolygon2D {
+        outer: ifc_outline_orient_ring(move outer, true),
+        holes: move holes,
+    }
+}
+
+priv fn ifc_outline_read_profile_curves(
+    file: StepFile,
+    profile_id: u64,
+    referrer_id: u64,
+    xy_scale: f64,
+    options: IfcOutlineOptions,
+) -> IfcOutlineProfile fails { IfcOutlineError } {
     let ent = file.find(profile_id) ?? {
         fail ifc_outline_ref_err(.MissingRef, referrer_id, profile_id, "SweptArea")
     }
@@ -1564,9 +1610,6 @@ priv fn ifc_outline_read_profile(
         fail ifc_outline_ref_err(.WrongEntity, referrer_id, profile_id, "complex profile entity")
     }
     let rec = ent.records[0u64]
-    let xy_scale = ifc_outline_xy_scale(to_project)
-    let dummy_z = 0.0
-    let dummy_has = false
 
     if rec.name == "IFCRECTANGLEPROFILEDEF" {
         if rec.values.len() < 5u64 {
@@ -1577,19 +1620,14 @@ priv fn ifc_outline_read_profile(
         let ydim = ifc_outline_expect_positive_number(rec.values[4u64], profile_id, "YDim")?
         let hx = xdim * 0.5
         let hy = ydim * 0.5
-        let pts: Vec<IfcVec3> = [
-            IfcVec3 { x: -hx, y: -hy, z: 0.0 },
-            IfcVec3 { x: hx, y: -hy, z: 0.0 },
-            IfcVec3 { x: hx, y: hy, z: 0.0 },
-            IfcVec3 { x: -hx, y: hy, z: 0.0 },
-            IfcVec3 { x: -hx, y: -hy, z: 0.0 },
+        let outer: Vec<IfcVec3> = [
+            ppos.apply_point(IfcVec3 { x: -hx, y: -hy, z: 0.0 }),
+            ppos.apply_point(IfcVec3 { x: hx, y: -hy, z: 0.0 }),
+            ppos.apply_point(IfcVec3 { x: hx, y: hy, z: 0.0 }),
+            ppos.apply_point(IfcVec3 { x: -hx, y: hy, z: 0.0 }),
+            ppos.apply_point(IfcVec3 { x: -hx, y: -hy, z: 0.0 }),
         ]
-        let full_t = ppos.then(to_project)
-        let ring = ifc_outline_project_closed_ring(pts.view_of(), full_t, options, profile_id, mut dummy_z, mut dummy_has)?
-        return IfcPolygon2D {
-            outer: ifc_outline_orient_ring(move ring, true),
-            holes: [],
-        }
+        return IfcOutlineProfile { outer_id: profile_id, outer: move outer, inner_ids: [], inner: [] }
     }
 
     if rec.name == "IFCCIRCLEPROFILEDEF" {
@@ -1598,12 +1636,8 @@ priv fn ifc_outline_read_profile(
         }
         let ppos = ifc_outline_read_opt_axis_placement(file, rec.values[2u64], profile_id, "Position")?
         let radius = ifc_outline_expect_positive_number(rec.values[3u64], profile_id, "Radius")?
-        let pts = ifc_outline_sample_arc(ppos, radius, 0.0, 2.0 * std.f64.PI, true, xy_scale, options.max_arc_sagitta)
-        let ring = ifc_outline_project_closed_ring(pts.view_of(), to_project, options, profile_id, mut dummy_z, mut dummy_has)?
-        return IfcPolygon2D {
-            outer: ifc_outline_orient_ring(move ring, true),
-            holes: [],
-        }
+        let outer = ifc_outline_sample_arc(ppos, radius, 0.0, 2.0 * std.f64.PI, true, xy_scale, options.max_arc_sagitta)
+        return IfcOutlineProfile { outer_id: profile_id, outer: move outer, inner_ids: [], inner: [] }
     }
 
     if rec.name == "IFCARBITRARYCLOSEDPROFILEDEF" {
@@ -1611,13 +1645,8 @@ priv fn ifc_outline_read_profile(
             fail ifc_outline_err(.RecordTooShort, profile_id, "IFCARBITRARYCLOSEDPROFILEDEF")
         }
         let outer_id = ifc_outline_expect_ref(rec.values[2u64], profile_id, "OuterCurve")?
-        let curve_vis = Set.new<u64>()
-        let pts = ifc_outline_sample_curve(file, outer_id, profile_id, xy_scale, options, mut curve_vis, 0u64)?
-        let ring = ifc_outline_project_closed_ring(pts.view_of(), to_project, options, outer_id, mut dummy_z, mut dummy_has)?
-        return IfcPolygon2D {
-            outer: ifc_outline_orient_ring(move ring, true),
-            holes: [],
-        }
+        let outer = ifc_outline_sample_profile_curve(file, outer_id, profile_id, xy_scale, options)?
+        return IfcOutlineProfile { outer_id, outer: move outer, inner_ids: [], inner: [] }
     }
 
     if rec.name == "IFCARBITRARYPROFILEDEFWITHVOIDS" {
@@ -1626,23 +1655,95 @@ priv fn ifc_outline_read_profile(
         }
         let outer_id = ifc_outline_expect_ref(rec.values[2u64], profile_id, "OuterCurve")?
         let inner_ids = ifc_outline_expect_ref_list(rec.values[3u64], profile_id, "InnerCurves")?
-
-        let curve_vis = Set.new<u64>()
-        let outer_pts = ifc_outline_sample_curve(file, outer_id, profile_id, xy_scale, options, mut curve_vis, 0u64)?
-        let outer_ring = ifc_outline_project_closed_ring(outer_pts.view_of(), to_project, options, outer_id, mut dummy_z, mut dummy_has)?
-
-        let holes = Vec.with_capacity<Vec<IfcPoint2D>>(inner_ids.len())
+        let outer = ifc_outline_sample_profile_curve(file, outer_id, profile_id, xy_scale, options)?
+        let inner = Vec.with_capacity<Vec<IfcVec3>>(inner_ids.len())
         for iid in inner_ids {
-            let hvis = Set.new<u64>()
-            let hpts = ifc_outline_sample_curve(file, iid, profile_id, xy_scale, options, mut hvis, 0u64)?
-            let hring = ifc_outline_project_closed_ring(hpts.view_of(), to_project, options, iid, mut dummy_z, mut dummy_has)?
-            holes.push(ifc_outline_orient_ring(move hring, false))
+            inner.push(ifc_outline_sample_profile_curve(file, iid, profile_id, xy_scale, options)?)
         }
-        return IfcPolygon2D {
-            outer: ifc_outline_orient_ring(move outer_ring, true),
-            holes: move holes,
-        }
+        return IfcOutlineProfile { outer_id, outer: move outer, inner_ids: move inner_ids, inner: move inner }
     }
 
     fail ifc_outline_err(.UnsupportedEntity, profile_id, rec.name)
+}
+
+// The boundary curve of a closed profile. The standard wants its last point to be its first, but
+// some programs leave the last side out. The profile says that it is closed, so a curve given by
+// its corners is closed here with a straight side. A gap in a composite curve stays an error,
+// because the piece that is missing may be an arc.
+priv fn ifc_outline_sample_profile_curve(
+    file: StepFile,
+    curve_id: u64,
+    profile_id: u64,
+    xy_scale: f64,
+    options: IfcOutlineOptions,
+) -> Vec<IfcVec3> fails { IfcOutlineError } {
+    let visiting = Set.new<u64>()
+    let pts = ifc_outline_sample_curve(file, curve_id, profile_id, xy_scale, options, mut visiting, 0u64)?
+    if pts.len() >= 3u64 && ifc_outline_dist3(pts[0u64], pts[pts.len() - 1u64]) > options.max_arc_sagitta / xy_scale {
+        if file.find(curve_id) is .Some(curve) {
+            let name = curve.records[0u64].name
+            if name == "IFCPOLYLINE" || name == "IFCINDEXEDPOLYCURVE" {
+                pts.push(pts[0u64])
+            }
+        }
+    }
+    pts
+}
+
+// The outline of a solid whose profile stands upright and is pushed sideways, such as the space
+// over a stair drawn from the side. From above, the profile is one straight piece, because its
+// boundary is in one piece, and the push sweeps that piece over a parallelogram.
+priv fn ifc_outline_read_upright_solid(
+    file: StepFile,
+    id: u64,
+    profile_id: u64,
+    to_project: IfcTransform,
+    normal: IfcVec3,
+    offset: IfcVec3,
+    options: IfcOutlineOptions,
+    mut acc: IfcOutlineBodyAcc,
+) -> () fails { IfcOutlineError } {
+    let profile = ifc_outline_read_profile_curves(file, profile_id, id, ifc_outline_xy_scale(to_project), options)?
+    let count = profile.outer.len()
+    if count < 3u64 {
+        fail ifc_outline_err(.DegenerateShape, profile.outer_id, "closed curve has fewer than 3 points")
+    }
+    let first = to_project.apply_point(profile.outer[0u64])
+    // What is missing from an open curve may reach further than the rest.
+    if ifc_outline_dist3(first, to_project.apply_point(profile.outer[count - 1u64])) > options.max_arc_sagitta {
+        fail ifc_outline_err(.OpenCurve, profile.outer_id, "curve is not closed")
+    }
+    let from = first
+    let to = first
+    let low = first.z
+    for local in profile.outer {
+        let p = to_project.apply_point(local)
+        // How far along the line that the profile's plane makes on the ground.
+        let along = (p.y - first.y) * normal.x - (p.x - first.x) * normal.y
+        if along < (from.y - first.y) * normal.x - (from.x - first.x) * normal.y {
+            from = p
+        }
+        if along > (to.y - first.y) * normal.x - (to.x - first.x) * normal.y {
+            to = p
+        }
+        if p.z < low {
+            low = p.z
+        }
+    }
+    let ring: Vec<IfcPoint2D> = [
+        IfcPoint2D { x: from.x, y: from.y },
+        IfcPoint2D { x: to.x, y: to.y },
+        IfcPoint2D { x: to.x + offset.x, y: to.y + offset.y },
+        IfcPoint2D { x: from.x + offset.x, y: from.y + offset.y },
+        IfcPoint2D { x: from.x, y: from.y },
+    ]
+    if ifc_outline_abs(ifc_outline_signed_twice_area(ring.view_of())) <= IFC_OUTLINE_EPS {
+        fail ifc_outline_err(.DegenerateShape, id, "upright profile covers no area from above")
+    }
+    let solid_min_z = if offset.z < 0.0 { low + offset.z } else { low }
+    if !acc.has_z || solid_min_z < acc.min_z {
+        acc.min_z = solid_min_z
+        acc.has_z = true
+    }
+    acc.polygons.push(IfcPolygon2D { outer: ifc_outline_orient_ring(move ring, true), holes: [] })
 }

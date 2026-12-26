@@ -250,6 +250,33 @@ priv fn cli_build_explicit_projection(
     .None
 }
 
+/// What to do about a map conversion to a grid that the program doesn't know.
+priv fn cli_other_grid_text(crs_label: str, map_pos: plasma.IfcMapPosition) -> str {
+    let datum_label = "<unspecified>"
+    if map_pos.map_conversion is .Some(mc) && mc.target_crs.geodetic_datum is .Some(d) {
+        datum_label = d.clone()
+    }
+    let text = "the file's grid '${crs_label}' (datum: ${datum_label}) is not WGS84 UTM (EPSG:32601..32660 / 32701..32760). If it is another transverse Mercator grid, pass its numbers with --tmerc."
+    if cli_never_placed(map_pos) {
+        text = "${text} ${CLI_NEVER_PLACED}"
+    }
+    if map_pos.sites.len() > 0u64 {
+        text = "${text} The file also has a site latitude and longitude, which --rough uses."
+    }
+    text
+}
+
+const CLI_NEVER_PLACED: str = "Its map conversion has eastings and northings of 0, so the building was probably never placed on that grid."
+
+/// Whether the map conversion puts the file's origin on the grid's own zero. Programs write that
+/// when the user picks a grid but gives the building no position on it.
+priv fn cli_never_placed(map_pos: plasma.IfcMapPosition) -> bool {
+    match map_pos.map_conversion {
+        .Some(mc) => mc.eastings == 0.0 && mc.northings == 0.0,
+        .None => false,
+    }
+}
+
 priv fn cli_resolve_position(
     args: CliArgs,
     map_pos: plasma.IfcMapPosition,
@@ -294,25 +321,41 @@ priv fn cli_resolve_position(
                 } catch {
                     _ => {
                         let crs_label = mc.target_crs.name ?? "EPSG:${code}"
-                        let datum_label = mc.target_crs.geodetic_datum ?? "<unspecified>"
-                        fail CliError.Projection(
-                            "map conversion CRS '${crs_label}' (datum: ${datum_label}) is not WGS84 UTM (EPSG:32601..32660 / 32701..32760); pass --tmerc parameters"
-                        )
+                        fail CliError.Projection(cli_other_grid_text(crs_label, map_pos))
                     }
                 }
                 u.projection()
             }
             .None => {
                 let crs_label = mc.target_crs.name ?? "<unnamed>"
-                let datum_label = mc.target_crs.geodetic_datum ?? "<unspecified>"
-                fail CliError.Projection(
-                    "map conversion CRS '${crs_label}' (datum: ${datum_label}) has no WGS84 UTM EPSG code; pass --tmerc parameters"
-                )
+                fail CliError.Projection(cli_other_grid_text(crs_label, map_pos))
             }
         },
     }
 
     atrium.PositionSource.MapConversion { projection: proj }
+}
+
+/// Reads the file. If a text in it is damaged, reads what can be read and warns about the rest.
+priv fn cli_read_step(bytes: [u8]) -> plasma.StepFile needs { std.sys.Stdio } fails { CliError } {
+    match try plasma.read_step(bytes) {
+        .Ok(file) => return file,
+        .Err(e) => {
+            if e.kind != plasma.StepErrorKind.InvalidText {
+                fail CliError.Step(e)
+            }
+        }
+    }
+    let repair = plasma.repair_step_texts(bytes)
+    let file = try {
+        plasma.read_step(repair.bytes.view_of())?
+    } catch {
+        e => fail CliError.Step(e)
+    }
+    std.sys.Stdio.eprintln(
+        "warning: ${repair.damaged_texts} text(s) in the file are damaged, the first at byte ${repair.first_at ?? 0u64}; \u{FFFD} stands for what can't be read"
+    )
+    file
 }
 
 priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
@@ -333,11 +376,7 @@ priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { C
         e => fail CliError.Io("failed to read '${path}': ${std.text.show(e)}")
     }
 
-    let step = try {
-        plasma.read_step(bytes.view_of())?
-    } catch {
-        e => fail CliError.Step(e)
-    }
+    let step = cli_read_step(bytes.view_of())?
 
     let map_pos = try {
         plasma.read_ifc_map_position(step)?
@@ -376,12 +415,21 @@ priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { C
         let crs_text = result.map_crs_name ?? "<unnamed>"
         let datum_text = result.map_crs_datum ?? "<unspecified>"
         std.sys.Stdio.eprintln("grid: ${crs_text} | datum: ${datum_text}")
+        if cli_never_placed(map_pos) {
+            std.sys.Stdio.eprintln("warning: ${CLI_NEVER_PLACED}")
+        }
     } else {
         std.sys.Stdio.eprintln("position: ${result.position_label}")
     }
     std.sys.Stdio.eprintln(
         "floors: ${result.floor_count}, rooms: ${result.room_count}, outlined: ${result.outlined_room_count}, without_outline: ${result.missing_rooms.len()}"
     )
+    let all_rooms = step.ids_of_type("IFCSPACE").len()
+    if all_rooms > result.room_count {
+        std.sys.Stdio.eprintln(
+            "warning: ${all_rooms - result.room_count} more IFCSPACE record(s) are tied to no site, building or floor, and were left out"
+        )
+    }
     for m in result.missing_rooms {
         let rname = m.name ?? "<unnamed>"
         std.sys.Stdio.eprintln("  no outline: #${m.id} ${m.global_id} (${rname}): ${m.reason}")
@@ -394,9 +442,35 @@ priv fn cli_error_text(error: CliError) -> str {
         CliError.Usage(detail) => detail.clone(),
         CliError.Io(detail) => detail.clone(),
         CliError.Projection(detail) => detail.clone(),
-        CliError.Step(e) => "the input is not a readable IFC (STEP) file: ${std.text.show(e)}",
+        CliError.Step(e) => cli_step_error_text(e),
         CliError.MapPos(e) => "failed to read the file's map position: ${std.text.show(e)}",
         CliError.Export(e) => cli_export_error_text(e),
+    }
+}
+
+priv fn cli_step_error_text(e: plasma.StepError) -> str {
+    let what = match e.kind {
+        plasma.StepErrorKind.UnexpectedEnd => "it ends too soon",
+        plasma.StepErrorKind.UnexpectedCharacter => "a character is out of place",
+        plasma.StepErrorKind.InvalidNumber => "a number is too large",
+        plasma.StepErrorKind.InvalidText => "a text is damaged",
+        plasma.StepErrorKind.DuplicateId => "a record number is used twice",
+        plasma.StepErrorKind.TooDeep => "its lists are nested too deep",
+    }
+    "the input is not a readable IFC (STEP) file: ${what}, at byte ${e.at}"
+}
+
+/// An error in the file's units or its tree of sites, buildings, floors and rooms.
+priv fn cli_ifc_error_text(e: plasma.IfcError) -> str {
+    let place = match e.record_id {
+        .Some(id) => " (record #${id})",
+        .None => "",
+    }
+    match e.kind {
+        plasma.IfcErrorKind.UnsupportedSchema => "the file is in the schema ${e.detail}; this program reads IFC2X3, IFC4 and IFC4X3",
+        plasma.IfcErrorKind.MissingProject => "the file has no IFCPROJECT, so it holds no building",
+        plasma.IfcErrorKind.MissingLengthUnit => "the file doesn't say its length unit${place}",
+        _ => "the file's units or building structure can't be read: ${std.text.show(e.kind)}, ${e.detail}${place}",
     }
 }
 
@@ -423,6 +497,10 @@ priv fn cli_export_error_text(error: atrium.GeoJsonExportError) -> str {
         }
         atrium.GeoJsonExportError.SiteNotFound { site_id } => {
             "#${site_id} is not a site with a latitude and longitude"
+        }
+        atrium.GeoJsonExportError.Rooms(atrium.RoomsError.Ifc(e)) => cli_ifc_error_text(e),
+        atrium.GeoJsonExportError.GeoJson(plasma.GeoJsonError { kind: plasma.GeoJsonErrorKind.DegenerateRing, .. }) => {
+            "a room shrinks to a line or a point at this rounding; pass a larger --decimals"
         }
         other => std.text.show(other),
     }
