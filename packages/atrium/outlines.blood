@@ -283,6 +283,10 @@ priv fn add_slab(
         return
     }
     let shape = read_product_shape(file, id, options, mut placements)
+    if shape is RoomShape.Outline(o) && !fits_grid(o.polygons, options.grid_m) {
+        // One slab like this would cost the floor all the others.
+        shape = RoomShape.Missing { reason: "coordinates_out_of_range" }
+    }
     if shape is RoomShape.Outline(o) {
         sum.lowest_height_m = std.num.min(sum.lowest_height_m, o.lowest_height_m)
         for polygon in o.polygons {
@@ -300,6 +304,32 @@ priv fn add_slab(
         }
         sum.unused.push(unused_shape(file, id, reason))
     }
+}
+
+// Whether `join_polygons` can take all corners, with room for rounding.
+priv fn fits_grid(polygons: [RoomPolygon2D], grid_m: f64) -> bool {
+    let limit = (marrow.UNION_MAX_GRID - 1i64).to_f64()
+    for polygon in polygons {
+        if !ring_fits_grid(polygon.outer, grid_m, limit) {
+            return false
+        }
+        for hole in polygon.holes {
+            if !ring_fits_grid(hole, grid_m, limit) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn ring_fits_grid(ring: [RoomPoint2D], grid_m: f64, limit: f64) -> bool {
+    for p in ring {
+        // A coordinate that isn't a number fails both comparisons.
+        if !((p.x_m / grid_m).abs() <= limit && (p.y_m / grid_m).abs() <= limit) {
+            return false
+        }
+    }
+    true
 }
 
 // Reads the shape of anything that has a place and a shape, without joining it.

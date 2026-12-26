@@ -133,6 +133,13 @@ test "outline of a floor leaves out slabs that it can't read, and lists them" {
         UnusedShape { id: 402u64, entity_name: "IFCSLAB", global_id: "S402", name: .Some("Slab 402"), reason: "no_representation" },
     ]
 
+    // A slab too far away for the grid doesn't cost the floor its other slabs.
+    let far = "${outline_test_solid(500u64, "9.E20,0. 9.1E20,0. 9.1E20,1.E20 9.E20,1.E20")}${outline_test_slab(403u64, "#590", ".FLOOR.")}"
+    let near = outline_test_floor("IFC4", OUTLINE_TEST_MILLIMETRES, "$$", "${shapes}${far}${outline_test_slab(400u64, "#190", ".FLOOR.")}${outline_test_contained("#403,#400")}")?
+    assert outline_test_show(near.shape) == "OutlineSource.Slabs: 0,0 4000,0 4000,3000 0,3000"
+    assert near.unused_shapes.len() == 1u64
+    assert near.unused_shapes[0u64].id == 403u64 && near.unused_shapes[0u64].reason == "coordinates_out_of_range"
+
     // With none left, the rooms take over.
     let rooms = "${outline_test_room(410u64, 190u64)}${outline_test_rooms("#410")}"
     let second = outline_test_floor("IFC4", OUTLINE_TEST_MILLIMETRES, "$$", "${shapes}${bad}${rooms}${outline_test_contained("#401,#402")}")?
