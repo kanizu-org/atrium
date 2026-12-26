@@ -1,0 +1,233 @@
+namespace fibrin
+
+priv const GRAY: Color = Color { red: 188, green: 188, blue: 188 }
+
+// A box with this corner, 4 m along x, 6 m along y and 2 m high.
+priv fn box_mesh(x: f64, y: f64, z: f64) -> Mesh fails { ExtrudeError } {
+    let points = grid([(0, 0), (4, 0), (4, 6), (0, 6)])
+    let mesh = extrude(points, [4], .{ bottom_m: 0.0, top_m: 2.0, step_m: 1.0 })?
+    for p in mut mesh.positions { p = Point3 { x: p.x + x, y: p.y + y, z: p.z + z } }
+    mesh
+}
+
+priv fn box_part(name: str, x: f64, color: Color) -> GlbPart fails { ExtrudeError } {
+    GlbPart { name: name.clone(), mesh: box_mesh(x, 0.0, 0.0)?, color, properties: [] }
+}
+
+priv fn glb_error(parts: [GlbPart]) -> Option<GlbError> {
+    try {
+        let _ = write_glb(parts)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+}
+
+priv fn json_of(glb: Glb) -> str fails { std.Malformed } {
+    let end = 20 + std.bytes.load_u32_le(glb.bytes, 12).to_u64()
+    std.text.from_utf8_slice(glb.bytes[20..end])?
+}
+
+test "the file of a box, byte for byte" {
+    let part = GlbPart {
+        name: "Box",
+        mesh: box_mesh(100.0, 200.0, 9.0)?,
+        color: Color { red: 255, green: 0, blue: 188, alpha: 51 },
+        properties: [
+            GlbProperty { name: "use", value: .Text("shed") },
+            GlbProperty { name: "level", value: .Integer(-1) },
+            GlbProperty { name: "height", value: .Number(2.0) },
+            GlbProperty { name: "heated", value: .Bool(false) },
+        ],
+    }
+    let glb = write_glb([part])?
+    assert glb.origin == Point3 { x: 102.0, y: 203.0, z: 10.0 }
+
+    let json = std.text.join([
+        r#"{"asset":{"version":"2.0","generator":"Atrium fibrin","extras":{"origin":{"x":102.0,"y":203.0,"height":10.0}}},"#,
+        r#""scene":0,"scenes":[{"nodes":[0]}],"#,
+        r#""nodes":[{"name":"Box","mesh":0,"extras":{"use":"shed","level":-1,"height":2.0,"heated":false}}],"#,
+        r#""meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1},"indices":2,"material":0}]}],"#,
+        r#""materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1.0,0.0,0.5028865,0.2],"metallicFactor":0},"alphaMode":"BLEND"}],"#,
+        r#""accessors":[{"bufferView":0,"byteOffset":0,"componentType":5126,"count":24,"type":"VEC3","min":[-2.0,-1.0,-3.0],"max":[2.0,1.0,3.0]},"#,
+        r#"{"bufferView":1,"byteOffset":0,"componentType":5126,"count":24,"type":"VEC3"},"#,
+        r#"{"bufferView":2,"byteOffset":0,"componentType":5125,"count":36,"type":"SCALAR"}],"#,
+        r#""bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":288,"byteStride":12,"target":34962},"#,
+        r#"{"buffer":0,"byteOffset":288,"byteLength":288,"byteStride":12,"target":34962},"#,
+        r#"{"buffer":0,"byteOffset":576,"byteLength":144,"target":34963}],"#,
+        r#""buffers":[{"byteLength":720}]}"#,
+    ], "")
+    // x, height, and minus y, all from the origin.
+    let positions: [[f32; 3]; 24] = [
+        [-2.0, -1.0, 3.0], [2.0, -1.0, 3.0], [2.0, -1.0, -3.0], [-2.0, -1.0, -3.0],
+        [-2.0, 1.0, 3.0], [2.0, 1.0, 3.0], [2.0, 1.0, -3.0], [-2.0, 1.0, -3.0],
+        [-2.0, -1.0, 3.0], [2.0, -1.0, 3.0], [2.0, 1.0, 3.0], [-2.0, 1.0, 3.0],
+        [2.0, -1.0, 3.0], [2.0, -1.0, -3.0], [2.0, 1.0, -3.0], [2.0, 1.0, 3.0],
+        [2.0, -1.0, -3.0], [-2.0, -1.0, -3.0], [-2.0, 1.0, -3.0], [2.0, 1.0, -3.0],
+        [-2.0, -1.0, -3.0], [-2.0, -1.0, 3.0], [-2.0, 1.0, 3.0], [-2.0, 1.0, -3.0],
+    ]
+    // One for each four corners.
+    let normals: [[f32; 3]; 6] = [
+        [0.0, -1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0],
+    ]
+    let triangles: [u32; 36] = [
+        0, 3, 1, 3, 2, 1, 4, 5, 7, 7, 5, 6,
+        8, 9, 10, 8, 10, 11, 12, 13, 14, 12, 14, 15,
+        16, 17, 18, 16, 18, 19, 20, 21, 22, 20, 22, 23,
+    ]
+
+    let expected = std.bytes.Bytes.new()
+    let padding = (4 - json.len() % 4) % 4
+    let json_length = json.len() + padding
+    expected.push_str("glTF")
+    for n in [2u64, 12 + 8 + json_length + 8 + 720, json_length] { expected.push_u32_le(n.to_u32()) }
+    expected.push_str("JSON")
+    expected.push_str(json)
+    for _ in 0..padding { expected.push_byte(' ') }
+    expected.push_u32_le(720)
+    expected.push_str("BIN\0")
+    for p in positions { for v in p { expected.push_u32_le(v.to_bits()) } }
+    for n in normals { for _ in 0..4 { for v in n { expected.push_u32_le(v.to_bits()) } } }
+    for corner in triangles { expected.push_u32_le(corner) }
+    assert json_of(glb)?.trim() == json
+    assert glb.bytes == expected.into_vec()
+}
+
+test "far from zero, positions keep their millimetres" {
+    // A 32-bit float has steps of 0.5 m and 0.03 m here.
+    let points = grid([(0, 0), (1001, 0), (1001, 2003), (0, 2003)])
+    let mesh = extrude(points, [4], .{ bottom_m: -3.007, top_m: -0.002, step_m: 0.001 })?
+    for p in mut mesh.positions { p = Point3 { x: p.x - 499999.9, y: p.y + 6123456.7, z: p.z } }
+    let glb = write_glb([GlbPart { name: "", mesh: mesh.clone(), color: GRAY, properties: [] }])?
+    let binary = glb.bytes.len() - 720
+    for i in 0..mesh.positions.len() {
+        let read: [f64; 3] = [0.0; 3]
+        for axis in 0..3 {
+            read[axis] = std.f32.from_bits(std.bytes.load_u32_le(glb.bytes, binary + 12 * i + 4 * axis)).to_f64()
+        }
+        let p = mesh.positions[i]
+        assert (glb.origin.x + read[0] - p.x).abs() < 1.0e-6
+        assert (glb.origin.y - read[2] - p.y).abs() < 1.0e-6
+        assert (glb.origin.z + read[1] - p.z).abs() < 1.0e-6
+    }
+}
+
+test "parts lie one after the other, and the same colour is written once" {
+    let red = Color { red: 255, green: 0, blue: 0 }
+    let glb = write_glb([box_part("a", 0.0, red)?, box_part("b", 10.0, GRAY)?, box_part("c", 21.0, red)?])?
+    assert glb.origin == Point3 { x: 13.0, y: 3.0, z: 1.0 }
+    let json = json_of(glb)?
+    assert json.contains(r#""nodes":[0,1,2]"#)
+    assert json.contains(r#""POSITION":3,"NORMAL":4},"indices":5,"material":1}"#)
+    assert json.contains(r#""POSITION":6,"NORMAL":7},"indices":8,"material":0}"#)
+    assert json.contains(
+        r#""materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1.0,0.0,0.0,1.0],"metallicFactor":0}},{"pbr"#,
+    )
+    assert json.contains(r#"{"bufferView":0,"byteOffset":576,"componentType":5126,"count":24,"type":"VEC3","min":[8.0,"#)
+    assert json.contains(r#"{"bufferView":1,"byteOffset":576,"#)
+    assert json.contains(r#"{"bufferView":2,"byteOffset":288,"#)
+    assert json.contains(r#""buffers":[{"byteLength":2160}]"#)
+    assert glb.bytes.len() % 4 == 0
+}
+
+test "names and texts with any character" {
+    let part = box_part("a \"b\" \\ \u{0}\u{1F}\n </script> \u{5EE1}\u{1F3E0}", 0.0, GRAY)?
+    part.properties = [
+        GlbProperty { name: "\"", value: .Text("\t\\") },
+        GlbProperty { name: "", value: .Text("") },
+    ]
+    let json = json_of(write_glb([part])?)?
+    assert json.contains(
+        "{\"name\":\"a \\\"b\\\" \\\\ \\u0000\\u001f\\n </script> \u{5EE1}\u{1F3E0}\",\"mesh\":0,"
+    )
+    assert json.contains(r#""extras":{"\"":"\t\\","":""}}"#)
+}
+
+test "the origin is in the middle of parts that lie anywhere" {
+    let part = box_part("", 0.0, GRAY)?
+    let second = GlbPart { name: "", mesh: box_mesh(-30.0, -50.0, -70.0)?, color: GRAY, properties: [] }
+    // From -30 to 4, from -50 to 6 and from -70 to 2.
+    assert write_glb([part, second])?.origin == Point3 { x: -13.0, y: -22.0, z: -34.0 }
+}
+
+test "a middle just below zero is zero" {
+    let part = box_part("", -2.3, GRAY)?
+    let glb = write_glb([part])?
+    assert glb.origin.x.to_bits() == 0
+}
+
+// What `write_glb` says about a good part followed by one like this.
+priv fn second_part_error(move mesh: Mesh, move properties: Vec<GlbProperty>) -> Option<GlbError> fails { ExtrudeError } {
+    let second = GlbPart { name: "second", mesh, color: GRAY, properties }
+    glb_error([box_part("first", 0.0, GRAY)?, second])
+}
+
+test "nothing to write" {
+    assert glb_error([]) == .Some(.NoParts)
+}
+
+test "meshes that don't fit together" {
+    let mesh = box_mesh(0.0, 0.0, 0.0)?
+    assert second_part_error(mesh.clone(), [])? == .None
+    let empty = Mesh { positions: [], normals: [], triangles: [] }
+    assert second_part_error(empty, [])? == .Some(.BadMesh { part: 1 })
+    let no_triangles = Mesh { triangles: [], ..mesh.clone() }
+    assert second_part_error(no_triangles, [])? == .Some(.BadMesh { part: 1 })
+    let few_normals = mesh.clone()
+    let _ = few_normals.normals.pop()?
+    assert second_part_error(few_normals, [])? == .Some(.BadMesh { part: 1 })
+    for wrong in [Triangle { a: 24, b: 1, c: 2 }, Triangle { a: 0, b: 24, c: 2 }, Triangle { a: 0, b: 1, c: 24 }, Triangle { a: 0, b: 1, c: 4294967296 }] {
+        let beyond = mesh.clone()
+        beyond.triangles[5] = wrong
+        assert second_part_error(beyond, [])? == .Some(.BadMesh { part: 1 })
+    }
+}
+
+test "numbers that glTF can't hold" {
+    let mesh = box_mesh(0.0, 0.0, 0.0)?
+    for wrong in [std.f64.NAN, std.f64.INFINITY, 1.0e39, -1.7e308] {
+        for axis in 0u64..3 {
+            let far = mesh.clone()
+            let p = far.positions[7]
+            far.positions[7] = Point3 {
+                x: if axis == 0 { wrong } else { p.x },
+                y: if axis == 1 { wrong } else { p.y },
+                z: if axis == 2 { wrong } else { p.z },
+            }
+            let error = second_part_error(far, [])?
+            // When the origin is halfway to a point far away, the first part is too far from it too.
+            assert error == .Some(.BadPosition { part: if wrong.is_finite() { 0 } else { 1 } })
+        }
+    }
+    for wrong in [Point3 { x: 0.0, y: 0.0, z: 0.0 }, Point3 { x: 0.0, y: 0.9, z: 0.0 }, Point3 { x: 0.0, y: 0.0, z: -1.1 }, Point3 { x: 0.0, y: std.f64.NAN, z: 1.0 }] {
+        let bent = mesh.clone()
+        bent.normals[7] = wrong
+        assert second_part_error(bent, [])? == .Some(.BadNormal { part: 1 })
+    }
+}
+
+test "properties that glTF can't hold" {
+    let mesh = box_mesh(0.0, 0.0, 0.0)?
+    let most: i64 = 9007199254740991
+    for (value, fits) in [
+        (GlbValue.Number(std.f64.NAN), false),
+        (GlbValue.Number(std.f64.NEG_INFINITY), false),
+        (GlbValue.Number(1.0e300), true),
+        (GlbValue.Integer(most + 1), false),
+        (GlbValue.Integer(-most - 1), false),
+        (GlbValue.Integer(-most), true),
+    ] {
+        let error = second_part_error(mesh.clone(), [GlbProperty { name: "n", value: value.clone() }])?
+        assert error == if fits { .None } else { .Some(.BadProperty { part: 1 }) }
+    }
+    let twice = [GlbProperty { name: name.clone(), value: .Bool(true) } for name in ["use", "level", "use"]]
+    assert second_part_error(mesh.clone(), twice)? == .Some(.DuplicateProperty { part: 1 })
+}
+
+test "the header can state 4 GiB and no more" {
+    let most: u64 = 4294967295
+    assert glb_length(400, most - 28 - 400)? == 4294967295
+    let error: Option<GlbError> = .None
+    try { let _ = glb_length(400, most - 28 - 399)? } catch { e => error = .Some(e) }
+    assert error == .Some(.TooLarge)
+}

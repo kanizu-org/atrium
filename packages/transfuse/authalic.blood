@@ -1,0 +1,134 @@
+namespace transfuse
+
+// The authalic latitude `beta`, which the equal-area projections share: the latitude on a sphere
+// with the ellipsoid's area below which the same part of the surface lies.
+//
+// Formulas: IOGP Publication 373-7-2 (EPSG Guidance Note 7-2), "Lambert Azimuthal Equal Area" and
+// "Albers Equal Area". They have `sin(beta) = q / qp`, where `q` measures the area from the equator
+// to a latitude and `qp` is its value at the pole. EPSG's term `ln((1 - e sin) / (1 + e sin)) / 2e`
+// loses its digits near the equator and on a nearly round ellipsoid. It is `-atanh(e sin) / e`, and
+// `atanh` keeps them. The difference of two `q` has a form with the difference of the two sines as
+// a factor, so parallels that are close together, and the last metres to a pole, keep theirs too.
+
+// A Newton step this small leaves an error far below the last digit of a latitude.
+const AUTHALIC_SETTLED_DEG: f64 = 1.0e-7
+// On the Earth two steps are enough. The flattest ellipsoid that `Ellipsoid.new` takes needs 5.
+const AUTHALIC_MAX_STEPS: u64 = 12
+// How far past the edge of an equal-area map rounding may put a point, as a part of the
+// ellipsoid's semi-major axis: 6 micrometres on the Earth.
+const EQUAL_AREA_EDGE: f64 = 1.0e-12
+
+/// Meridian convergence and the two point scale factors on an equal-area grid.
+///
+/// Such a map isn't conformal: at one point the scale depends on the direction. Areas have scale 1
+/// everywhere.
+@derive(Copy)
+pub struct EqualAreaFactors {
+    /// Meridian convergence in decimal degrees: the direction of true north on the grid, counted
+    /// anticlockwise from grid north, so positive where grid north is east of true north (matching
+    /// PROJ's `meridian_convergence`).
+    pub convergence_deg: f64
+    /// Scale factor along the meridian, EPSG's `h` and PROJ's `meridional_scale`.
+    pub meridian_scale: f64
+    /// Scale factor along the parallel, EPSG's `k` and PROJ's `parallel_scale`.
+    pub parallel_scale: f64
+}
+
+/// What the authalic latitude needs of an ellipsoid.
+@derive(Copy)
+priv struct Authalic {
+    e: f64
+    /// `q` at the north pole. The authalic sphere has the radius `a sqrt(q_pole / 2)`.
+    q_pole: f64
+}
+
+/// What the equal-area formulas need of one parallel.
+@derive(Copy)
+priv struct AuthalicParallel {
+    sin_lat: f64
+    /// The parallel's radius over the semi-major axis, EPSG's `m`.
+    m: f64
+    sin_beta: f64
+    /// Exactly 0 at the poles.
+    cos_beta: f64
+}
+
+priv fn authalic_of(ellipsoid: Ellipsoid) -> Authalic {
+    let e = lcc_eccentricity(ellipsoid)
+    Authalic { e, q_pole: authalic_q_slope(e, 0.0, 1.0, 1.0) }
+}
+
+priv fn authalic_radius_m(authalic: Authalic, ellipsoid: Ellipsoid) -> f64 {
+    ellipsoid.a_m * (0.5 * authalic.q_pole).sqrt()
+}
+
+priv fn authalic_parallel(authalic: Authalic, lat_deg: f64) -> AuthalicParallel {
+    let e = authalic.e
+    if lat_deg.abs() <= 45.0 {
+        let (sin_lat, cos_lat) = (lat_deg * DEG_TO_RAD).sin_cos()
+        let sin_beta = sin_lat * authalic_q_slope(e, 0.0, sin_lat, sin_lat) / authalic.q_pole
+        return AuthalicParallel {
+            sin_lat,
+            m: cos_lat / authalic_w(e, sin_lat).sqrt(),
+            sin_beta,
+            cos_beta: ((1.0 - sin_beta) * (1.0 + sin_beta)).sqrt(),
+        }
+    }
+    // From the distance to the pole, which keeps the digits close to it.
+    let (cos_lat, sin_abs) = ((90.0 - lat_deg.abs()) * DEG_TO_RAD).sin_cos()
+    let to_one = cos_lat * cos_lat / (1.0 + sin_abs)
+    let beta_to_one = to_one * authalic_q_slope(e, sin_abs, 1.0, to_one) / authalic.q_pole
+    AuthalicParallel {
+        sin_lat: sin_abs.copysign(lat_deg),
+        m: cos_lat / authalic_w(e, sin_abs).sqrt(),
+        sin_beta: (1.0 - beta_to_one).copysign(lat_deg),
+        cos_beta: (beta_to_one * (2.0 - beta_to_one)).sqrt(),
+    }
+}
+
+/// The scale along the meridian from the ellipsoid to its authalic sphere. Along the parallel it is
+/// one over this. At the poles both are 1.
+priv fn authalic_stretch(authalic: Authalic, p: AuthalicParallel) -> f64 {
+    if p.cos_beta == 0.0 {
+        return 1.0
+    }
+    p.m / p.cos_beta * (2.0 / authalic.q_pole).sqrt()
+}
+
+/// The latitude in degrees whose authalic latitude has this sine and cosine.
+///
+/// Newton's method on `beta` itself. From the equator to a pole `beta` grows ever faster, so at most
+/// the first step passes the answer, and the others close in on it from one side.
+priv fn authalic_latitude_deg(authalic: Authalic, sin_beta: f64, cos_beta: f64) -> f64 {
+    let e2 = authalic.e * authalic.e
+    let beta = sin_beta.atan2(cos_beta)
+    let lat_deg = ((beta + 2.0 * e2 / 3.0 * sin_beta * cos_beta) * RAD_TO_DEG).clamp(-90.0, 90.0)
+    for _ in 0u64..AUTHALIC_MAX_STEPS {
+        let p = authalic_parallel(authalic, lat_deg)
+        let w = authalic_w(authalic.e, p.sin_lat)
+        let slope = authalic_stretch(authalic, p) * (2.0 / authalic.q_pole).sqrt() * (1.0 - e2) / (w * w.sqrt())
+        let step_deg = (beta - p.sin_beta.atan2(p.cos_beta)) / slope * RAD_TO_DEG
+        lat_deg = (lat_deg + step_deg).clamp(-90.0, 90.0)
+        if step_deg.abs() <= AUTHALIC_SETTLED_DEG {
+            break
+        }
+    }
+    lat_deg
+}
+
+/// `(q2 - q1) / (sin2 - sin1)` for two latitudes, or `dq / d(sin)` where both are the same.
+///
+/// `sin_diff` is `sin2 - sin1`, which the caller often knows better than the two sines tell.
+priv fn authalic_q_slope(e: f64, sin1: f64, sin2: f64, sin_diff: f64) -> f64 {
+    let e2 = e * e
+    let cross = 1.0 - e2 * sin1 * sin2
+    // atanh(e sin2) - atanh(e sin1) is atanh(x).
+    let x = e * sin_diff / cross
+    let atanh_over_x = if x == 0.0 { 1.0 } else { atanh(x) / x }
+    let algebraic = (1.0 + e2 * sin1 * sin2) / (authalic_w(e, sin1) * authalic_w(e, sin2))
+    (1.0 - e2) * (algebraic + atanh_over_x / cross)
+}
+
+priv fn authalic_w(e: f64, sin_lat: f64) -> f64 {
+    1.0 - e * sin_lat * (e * sin_lat)
+}
