@@ -1,0 +1,384 @@
+namespace plasma
+
+const OGC: WktWriteOptions = WktWriteOptions { flavor: .Ogc, numbers: .Shortest }
+const POSTGIS: WktWriteOptions = WktWriteOptions { flavor: .PostGis, numbers: .Shortest }
+
+priv fn wkt_geom(dims: Dimensions, move shape: WkbShape) -> WkbGeometry {
+    WkbGeometry { dims, srid: .None, shape }
+}
+
+// Reads `text`, which has to be `geom`, bit for bit and with zeros in the unused values.
+priv fn wkt_reads_as(text: str, geom: WkbGeometry) -> bool {
+    let back = read_wkt(text) ?? { return false }
+    geom_bits_eq(geom, back)
+}
+
+priv fn wkt_read_error(text: str) -> Option<WktReadError> {
+    (try read_wkt(text)).err()
+}
+
+priv fn wkt_write_error(geom: WkbGeometry, options: WktWriteOptions) -> Option<WktWriteError> {
+    (try write_wkt(geom, options)).err()
+}
+
+// A point as WKT or WKB would give it: values without a place in `dims` are 0.
+priv fn wkt_coord(dims: Dimensions, x: f64, y: f64, z: f64, m: f64) -> Coord {
+    match dims {
+        .Xy => coord_xy(x, y),
+        .Xyz => coord_xyz(x, y, z),
+        .Xym => coord_xym(x, y, m),
+        .Xyzm => coord_xyzm(x, y, z, m),
+    }
+}
+
+test "wkt reads and writes every type with every set of dimensions" {
+    // `#` stands for the dimensions, and a to d for the points below.
+    let texts: [(str, str); 7] = [
+        ("POINT# (a)", "POINT#(a)"),
+        ("LINESTRING# (a, b)", "LINESTRING#(a,b)"),
+        ("POLYGON# ((a, b, c, a), (b, c, d, b))", "POLYGON#((a,b,c,a),(b,c,d,b))"),
+        ("MULTIPOINT# ((a), (b))", "MULTIPOINT#((a),(b))"),
+        ("MULTILINESTRING# ((a, b), (c, d, a))", "MULTILINESTRING#((a,b),(c,d,a))"),
+        ("MULTIPOLYGON# (((a, b, c, a)), ((b, c, d, b)))", "MULTIPOLYGON#(((a,b,c,a)),((b,c,d,b)))"),
+        (
+            "GEOMETRYCOLLECTION# (POINT# (a), GEOMETRYCOLLECTION# (LINESTRING# (b, c)))",
+            "GEOMETRYCOLLECTION#(POINT#(a),GEOMETRYCOLLECTION#(LINESTRING#(b,c)))",
+        ),
+    ]
+    let sets: [(Dimensions, str, str, [str; 4]); 4] = [
+        (.Xy, "", "", ["1 2", "0.1 -2.5", "1e-7 1e20", "-0 7"]),
+        (.Xyz, " Z", "", ["1 2 3", "0.1 -2.5 4.25", "1e-7 1e20 5", "-0 7 6"]),
+        (.Xym, " M", "M", ["1 2 9", "0.1 -2.5 8", "1e-7 1e20 -7.5", "-0 7 6000"]),
+        (.Xyzm, " ZM", "", ["1 2 3 9", "0.1 -2.5 4.25 8", "1e-7 1e20 5 -7.5", "-0 7 6 6000"]),
+    ]
+    for (dims, ogc_tag, postgis_tag, points) in sets {
+        let a = wkt_coord(dims, 1.0, 2.0, 3.0, 9.0)
+        let b = wkt_coord(dims, 0.1, -2.5, 4.25, 8.0)
+        let c = wkt_coord(dims, 0.0000001, 1.0e20, 5.0, -7.5)
+        let d = wkt_coord(dims, -0.0, 7.0, 6.0, 6000.0)
+        let geoms: Vec<WkbGeometry> = [
+            wkt_geom(dims, .Point(.Some(a))),
+            wkt_geom(dims, .LineString([a, b])),
+            wkt_geom(dims, .Polygon([[a, b, c, a], [b, c, d, b]])),
+            wkt_geom(dims, .MultiPoint([.Some(a), .Some(b)])),
+            wkt_geom(dims, .MultiLineString([[a, b], [c, d, a]])),
+            wkt_geom(dims, .MultiPolygon([[[a, b, c, a]], [[b, c, d, b]]])),
+            wkt_geom(dims, .GeometryCollection([
+                wkt_geom(dims, .Point(.Some(a))),
+                wkt_geom(dims, .GeometryCollection([wkt_geom(dims, .LineString([b, c]))])),
+            ])),
+        ]
+        for i in 0u64..texts.len() {
+            let (ogc, postgis) = texts[i].clone()
+            for (letter, k) in [("a", 0u64), ("b", 1u64), ("c", 2u64), ("d", 3u64)] {
+                ogc = ogc.replace(letter, points[k])
+                postgis = postgis.replace(letter, points[k])
+            }
+            ogc = ogc.replace("#", ogc_tag)
+            postgis = postgis.replace("#", postgis_tag)
+            assert write_wkt(geoms[i], OGC)? == ogc
+            assert write_wkt(geoms[i], POSTGIS)? == postgis
+            assert wkt_reads_as(ogc, geoms[i])
+            assert wkt_reads_as(postgis, geoms[i])
+        }
+    }
+}
+
+test "wkt keeps empty parts at every level" {
+    let corners: Vec<Coord> = [coord_xy(0.0, 0.0), coord_xy(1.0, 0.0), coord_xy(1.0, 1.0), coord_xy(0.0, 0.0)]
+    let empties: [(str, WkbShape); 7] = [
+        ("POINT", .Point(.None)),
+        ("LINESTRING", .LineString([])),
+        ("POLYGON", .Polygon([])),
+        ("MULTIPOINT", .MultiPoint([])),
+        ("MULTILINESTRING", .MultiLineString([])),
+        ("MULTIPOLYGON", .MultiPolygon([])),
+        ("GEOMETRYCOLLECTION", .GeometryCollection([])),
+    ]
+    for (name, shape) in empties {
+        for (dims, tag) in [(Dimensions.Xy, ""), (Dimensions.Xyz, "Z"), (Dimensions.Xym, "M"), (Dimensions.Xyzm, "ZM")] {
+            let geom = wkt_geom(dims, shape.clone())
+            let space = if tag == "" { "" } else { " " }
+            let ogc = "$name$space$tag EMPTY"
+            let postgis = "$name$tag EMPTY"
+            assert write_wkt(geom, OGC)? == ogc
+            assert write_wkt(geom, POSTGIS)? == postgis
+            assert wkt_reads_as(ogc, geom)
+            assert wkt_reads_as(postgis, geom)
+        }
+    }
+
+    let nested: [(str, WkbShape); 7] = [
+        ("POLYGON (EMPTY)", .Polygon([[]])),
+        ("POLYGON ((0 0, 1 0, 1 1, 0 0), EMPTY)", .Polygon([corners.clone(), []])),
+        ("MULTIPOINT (EMPTY, (1 2))", .MultiPoint([.None, .Some(coord_xy(1.0, 2.0))])),
+        ("MULTILINESTRING (EMPTY, (0 0, 1 0, 1 1, 0 0))", .MultiLineString([[], corners.clone()])),
+        ("MULTIPOLYGON (EMPTY, ((0 0, 1 0, 1 1, 0 0)))", .MultiPolygon([[], [corners.clone()]])),
+        ("MULTIPOLYGON ((EMPTY), ((0 0, 1 0, 1 1, 0 0), EMPTY))", .MultiPolygon([[[]], [corners.clone(), []]])),
+        (
+            "GEOMETRYCOLLECTION (POINT EMPTY, GEOMETRYCOLLECTION EMPTY)",
+            .GeometryCollection([
+                wkt_geom(.Xy, .Point(.None)),
+                wkt_geom(.Xy, .GeometryCollection([])),
+            ]),
+        ),
+    ]
+    for (text, shape) in nested {
+        let geom = wkt_geom(.Xy, shape.clone())
+        assert write_wkt(geom, OGC)? == text
+        assert wkt_reads_as(text, geom)
+        assert wkt_reads_as(write_wkt(geom, POSTGIS)?, geom)
+    }
+
+    // The PostGIS form names dimensions that no coordinate shows, and only then.
+    let no_coords: [(str, WkbShape); 5] = [
+        ("MULTIPOINTZ(EMPTY)", .MultiPoint([.None])),
+        ("POLYGONZ(EMPTY)", .Polygon([[]])),
+        ("MULTILINESTRINGZ(EMPTY,EMPTY)", .MultiLineString([[], []])),
+        ("MULTIPOLYGONZ(EMPTY,(EMPTY))", .MultiPolygon([[], [[]]])),
+        ("GEOMETRYCOLLECTIONZ(POINTZ EMPTY)", .GeometryCollection([wkt_geom(.Xyz, .Point(.None))])),
+    ]
+    for (text, shape) in no_coords {
+        let geom = wkt_geom(.Xyz, shape.clone())
+        assert write_wkt(geom, POSTGIS)? == text
+        assert wkt_reads_as(text, geom)
+    }
+    let one_coord = wkt_geom(.Xyzm, .GeometryCollection([
+        wkt_geom(.Xyzm, .Point(.None)),
+        wkt_geom(.Xyzm, .MultiPoint([.None, .Some(coord_xyzm(1.0, 2.0, 3.0, 4.0))])),
+    ]))
+    assert write_wkt(one_coord, POSTGIS)? == "GEOMETRYCOLLECTION(POINT EMPTY,MULTIPOINT(EMPTY,(1 2 3 4)))"
+    assert wkt_reads_as("GEOMETRYCOLLECTION(POINT EMPTY,MULTIPOINT(EMPTY,(1 2 3 4)))", one_coord)
+}
+
+test "wkt reads any case, blanks, and both forms of a name and a multipoint" {
+    let point = wkt_geom(.Xyzm, .Point(.Some(coord_xyzm(1.0, 2.0, 3.0, 4.0))))
+    for text in [
+        "POINT ZM (1 2 3 4)",
+        "POINTZM(1 2 3 4)",
+        "pointzm (1 2 3 4)",
+        "Point zM(1 2 3 4)",
+        "POINT(1 2 3 4)",
+        "\r\n\t POINT\n\tZM\r\n(\t1\n2\r3  4 ) \t\r\n",
+    ] {
+        assert wkt_reads_as(text, point)
+    }
+
+    let points = wkt_geom(.Xy, .MultiPoint([.Some(coord_xy(1.0, 2.0)), .Some(coord_xy(3.0, 4.0))]))
+    for text in ["MULTIPOINT (1 2, 3 4)", "MULTIPOINT((1 2),(3 4))", "multipoint ( 1 2 , ( 3 4 ) )"] {
+        assert wkt_reads_as(text, points)
+    }
+
+    let with_empty = wkt_geom(.Xy, .MultiPoint([.None, .Some(coord_xy(1.0, 2.0))]))
+    assert wkt_reads_as("multipoint (empty, 1 2)", with_empty)
+
+    let line = wkt_geom(.Xym, .LineString([coord_xym(1.0, 2.0, 3.0), coord_xym(4.0, 5.0, 6.0)]))
+    assert wkt_reads_as("LINEARRING M (1 2 3, 4 5 6)", line)
+}
+
+test "wkt reads rings that are open or too short as they are" {
+    let geom = wkt_geom(.Xy, .Polygon([
+        [coord_xy(0.0, 0.0), coord_xy(1.0, 0.0), coord_xy(1.0, 1.0), coord_xy(0.0, 1.0)],
+        [coord_xy(0.0, 0.0)],
+    ]))
+    assert wkt_reads_as("POLYGON ((0 0, 1 0, 1 1, 0 1), (0 0))", geom)
+    assert write_wkt(geom, OGC)? == "POLYGON ((0 0, 1 0, 1 1, 0 1), (0 0))"
+}
+
+test "wkt keeps the SRID in front" {
+    let geom = wkt_geom(.Xyz, .Point(.Some(coord_xyz(1.0, 2.0, 3.0))))
+    for srid in [0u32, 4326u32, 4294967295u32] {
+        geom.srid = .Some(srid)
+        assert write_wkt(geom, POSTGIS)? == "SRID=$srid;POINT(1 2 3)"
+        assert wkt_reads_as("SRID=$srid;POINT(1 2 3)", geom)
+        assert wkt_reads_as(" srid = 000$srid ; Point Z (1 2 3)", geom)
+        assert wkt_write_error(geom, OGC) == .Some(.SridNotSupportedInOgc)
+    }
+
+    // A member can repeat the SRID of the whole, which the text then says once. It can't have its own.
+    let whole = WkbGeometry { dims: .Xyz, srid: .Some(4294967295u32), shape: .GeometryCollection([geom.clone()]) }
+    assert write_wkt(whole, POSTGIS)? == "SRID=4294967295;GEOMETRYCOLLECTION(POINT(1 2 3))"
+    assert wkt_write_error(whole, OGC) == .Some(.SridNotSupportedInOgc)
+    whole.srid = .Some(4326u32)
+    assert wkt_write_error(whole, POSTGIS) == .Some(.MixedSrids)
+    whole.srid = .None
+    assert wkt_write_error(whole, POSTGIS) == .Some(.MixedSrids)
+    assert wkt_write_error(whole, OGC) == .Some(.SridNotSupportedInOgc)
+}
+
+test "wkt numbers" {
+    for (text, x) in [
+        ("1e-7", 0.0000001f64),
+        (".5", 0.5),
+        ("5.", 5.0),
+        ("-0", -0.0),
+        ("+3", 3.0),
+        ("-.25E+2", -25.0),
+        ("0000000000000000000000000000001.5", 1.5),
+        ("0.1000000000000000055511151231257827021181583404541015625", 0.1),
+        ("1.7976931348623157e308", std.f64.MAX),
+        ("5e-324", std.f64.from_bits(1u64)),
+        ("1e-400", 0.0),
+    ] {
+        assert wkt_reads_as("POINT ($text 0)", wkt_geom(.Xy, .Point(.Some(coord_xy(x, 0.0)))))
+    }
+
+    let decimals = [
+        (1.5f64, 0u8, "2"),
+        (-1.5, 0u8, "-2"),
+        (1.5, 2u8, "1.50"),
+        (0.125, 2u8, "0.13"),
+        // The f64 nearest to 1.005 is a little less.
+        (1.005, 2u8, "1.00"),
+        (-0.004, 2u8, "0.00"),
+        (-0.0, 1u8, "0.0"),
+        (-0.4, 0u8, "0"),
+        (-0.005001, 2u8, "-0.01"),
+        (0.1, 18u8, "0.100000000000000006"),
+        (1.0e22, 1u8, "10000000000000000000000.0"),
+    ]
+    for (x, n, text) in decimals {
+        let geom = wkt_geom(.Xy, .Point(.Some(coord_xy(x, 0.0))))
+        let options = WktWriteOptions { flavor: .Ogc, numbers: .Decimals(n) }
+        let zero = "0.000000000000000000"[..if n == 0u8 { 1u64 } else { n.to_u64() + 2u64 }]
+        assert write_wkt(geom, options)? == "POINT ($text $zero)"
+    }
+}
+
+test "wkt read errors say what and where" {
+    let cases: [(str, WktReadErrorKind, u64); 62] = [
+        ("", .UnexpectedEnd, 0u64),
+        (" \n", .UnexpectedEnd, 2u64),
+        ("POINT", .UnexpectedEnd, 5u64),
+        ("POINT Z ", .UnexpectedEnd, 8u64),
+        ("POINT (", .UnexpectedEnd, 7u64),
+        ("POINT (1 2", .UnexpectedEnd, 10u64),
+        ("LINESTRING (1 2,", .UnexpectedEnd, 16u64),
+        ("MULTIPOINT ((1 2)", .UnexpectedEnd, 17u64),
+        ("SRID", .UnexpectedEnd, 4u64),
+        ("SRID=", .UnexpectedEnd, 5u64),
+        ("SRID=4326", .UnexpectedEnd, 9u64),
+        ("SRID=4326;", .UnexpectedEnd, 10u64),
+        ("(1 2)", .UnexpectedText, 0u64),
+        ("POINT 1 2", .UnexpectedText, 6u64),
+        ("POINT , (1 2)", .UnexpectedText, 6u64),
+        ("POINT Z M (1 2 3 4)", .UnexpectedText, 8u64),
+        ("POINT EMPTYX", .UnexpectedText, 6u64),
+        ("POINT ()", .UnexpectedText, 7u64),
+        ("POINT ((1 2))", .UnexpectedText, 7u64),
+        ("POINT (1 2, 3 4)", .UnexpectedText, 10u64),
+        ("POINT (1, 2)", .WrongNumberCount, 7u64),
+        ("LINESTRING (1 2, )", .UnexpectedText, 17u64),
+        ("LINESTRING (1 2, 3 (4))", .UnexpectedText, 19u64),
+        ("POLYGON (1 2, 3 4)", .UnexpectedText, 9u64),
+        ("POLYGON ((1 2, 3 4) (5 6))", .UnexpectedText, 20u64),
+        ("MULTIPOINT ((1 2, 3 4))", .UnexpectedText, 16u64),
+        ("MULTIPOLYGON (((1 2, 3 4); (5 6)))", .UnexpectedText, 25u64),
+        ("GEOMETRYCOLLECTION ()", .UnexpectedText, 20u64),
+        ("PONT (1 2)", .UnknownType, 0u64),
+        ("EMPTY", .UnknownType, 0u64),
+        ("M (1 2)", .UnknownType, 0u64),
+        ("POINTMZ (1 2 3 4)", .UnknownType, 0u64),
+        ("点 (1 2)", .UnknownType, 0u64),
+        ("GEOMETRYCOLLECTION (POINT (1 2), SRID=4326;POINT (3 4))", .UnknownType, 33u64),
+        ("  CircularString (1 2, 3 4, 5 6)", .UnsupportedType { name: "CIRCULARSTRING" }, 2u64),
+        ("COMPOUNDCURVE EMPTY", .UnsupportedType { name: "COMPOUNDCURVE" }, 0u64),
+        ("CURVEPOLYGON EMPTY", .UnsupportedType { name: "CURVEPOLYGON" }, 0u64),
+        ("MULTICURVE EMPTY", .UnsupportedType { name: "MULTICURVE" }, 0u64),
+        ("MULTISURFACE EMPTY", .UnsupportedType { name: "MULTISURFACE" }, 0u64),
+        ("POLYHEDRALSURFACEZ EMPTY", .UnsupportedType { name: "POLYHEDRALSURFACE" }, 0u64),
+        ("TINZM (((0 0 0 0)))", .UnsupportedType { name: "TIN" }, 0u64),
+        ("SRID=1;TRIANGLE Z EMPTY", .UnsupportedType { name: "TRIANGLE" }, 7u64),
+        ("SRID 4326;POINT (1 2)", .InvalidSrid, 5u64),
+        ("SRID=;POINT (1 2)", .InvalidSrid, 5u64),
+        ("SRID=-1;POINT (1 2)", .InvalidSrid, 5u64),
+        ("SRID=4294967296;POINT (1 2)", .InvalidSrid, 5u64),
+        ("SRID=99999999999999999999999;POINT (1 2)", .InvalidSrid, 5u64),
+        ("SRID=4326 POINT (1 2)", .InvalidSrid, 10u64),
+        ("POINT (1 2.3.4)", .InvalidNumber, 9u64),
+        ("POINT (1-2)", .InvalidNumber, 7u64),
+        ("POINT (- 2)", .InvalidNumber, 7u64),
+        ("LINESTRING (EMPTY)", .InvalidNumber, 12u64),
+        ("POINT (nan nan)", .NonFiniteNumber, 7u64),
+        ("POINT (1 -Infinity)", .NonFiniteNumber, 9u64),
+        ("POINT (1 1e309)", .NonFiniteNumber, 9u64),
+        ("POINT (1 2 3 4 5)", .WrongNumberCount, 7u64),
+        ("LINESTRING M (1 2 3, 1 2)", .WrongNumberCount, 21u64),
+        ("POINT Z (1 2 3 4)", .WrongNumberCount, 9u64),
+        ("LINESTRING (1 2, 1 2 3)", .MixedDimensions, 17u64),
+        ("GEOMETRYCOLLECTION M (POINT (1 2 3))", .MixedDimensions, 29u64),
+        ("GEOMETRYCOLLECTION (POINT (1 2), POINT Z EMPTY)", .MixedDimensions, 39u64),
+        ("POINT (1 2) x", .TrailingText, 12u64),
+    ]
+    for (text, kind, at) in cases {
+        assert wkt_read_error(text) == .Some(WktReadError { kind: kind.clone(), at })
+    }
+}
+
+test "wkt write errors" {
+    let nan = std.f64.NAN
+    for x in [nan, std.f64.INFINITY, std.f64.NEG_INFINITY] {
+        for numbers in [WktNumbers.Shortest, WktNumbers.Decimals(3u8)] {
+            let options = WktWriteOptions { flavor: .Ogc, numbers }
+            assert wkt_write_error(wkt_geom(.Xy, .Point(.Some(coord_xy(x, 0.0)))), options) == .Some(.NonFiniteNumber)
+            assert wkt_write_error(wkt_geom(.Xyzm, .LineString([coord_xyzm(0.0, 0.0, 0.0, x)])), options)
+                == .Some(.NonFiniteNumber)
+        }
+    }
+    // A value outside the dimensions isn't written, so it doesn't matter.
+    assert write_wkt(wkt_geom(.Xy, .Point(.Some(coord_xyz(1.0, 2.0, nan)))), OGC)? == "POINT (1 2)"
+
+    let mixed = wkt_geom(.Xyz, .GeometryCollection([wkt_geom(.Xy, .Point(.None))]))
+    assert wkt_write_error(mixed, OGC) == .Some(.MixedDimensions)
+    assert wkt_write_error(mixed, POSTGIS) == .Some(.MixedDimensions)
+
+    let options = WktWriteOptions { flavor: .Ogc, numbers: .Decimals(WKT_MAX_DECIMALS + 1u8) }
+    assert wkt_write_error(wkt_geom(.Xy, .Point(.None)), options) == .Some(.TooManyDecimals)
+}
+
+test "wkt collections nest as deep as in WKB and no deeper" {
+    let geom = wkt_geom(.Xy, .Point(.Some(coord_xy(1.0, 2.0))))
+    let text: str = "POINT (1 2)"
+    for _ in 0u64..WKB_MAX_DEPTH {
+        geom = wkt_geom(.Xy, .GeometryCollection([move geom]))
+        text = "GEOMETRYCOLLECTION ($text)"
+    }
+    assert write_wkt(geom, OGC)? == text
+    assert wkt_reads_as(text, geom)
+
+    let deeper = wkt_geom(.Xy, .GeometryCollection([move geom]))
+    assert wkt_write_error(deeper, OGC) == .Some(.MaxDepthExceeded)
+    let too_deep = WktReadError { kind: .MaxDepthExceeded, at: (WKB_MAX_DEPTH + 1u64) * 20u64 }
+    assert wkt_read_error("GEOMETRYCOLLECTION ($text)") == .Some(move too_deep)
+}
+
+// Whatever is changed in a good text, the answer is a geometry that can be written and read again,
+// or an error inside the text.
+test "wkt never traps on damaged text" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let good = "SRID=4326;GEOMETRYCOLLECTION(POINT EMPTY,MULTIPOINT Z ((1 2 3),4 5 6),"
+    good.push("GEOMETRYCOLLECTIONZ(POLYGON((0 0 1,1e3 0 1,-0.5 +1 1),EMPTY)),LINESTRING(1 2 3, 4 5 6))")
+    let parts = ["(", ")", ",", ";", " ", "EMPTY", "POINT", "M", "ZM", "1", "-", "e", ".", "nan", "TIN", "点"]
+    let source: [u8] = good
+    for _ in 0u64..200u64 {
+        let out = std.bytes.Bytes.new()
+        let at = 0u64
+        while at < source.len() {
+            // Now and then a part goes in or a stretch goes missing.
+            if rng.below(40u64) == 0u64 {
+                out.push_str(parts[rng.below(parts.len())])
+            }
+            if rng.below(40u64) == 0u64 {
+                at += rng.below(30u64)
+            } else {
+                out.push_byte(source[at])
+                at += 1u64
+            }
+        }
+        let text = out.to_str()?
+        match try read_wkt(text) {
+            .Ok(geom) => assert wkt_reads_as(write_wkt(geom, POSTGIS)?, geom),
+            .Err(error) => assert error.at <= text.len(),
+        }
+    }
+}

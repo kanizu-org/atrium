@@ -1,0 +1,463 @@
+namespace transfuse
+
+const WEB_TEST_EDGE_M: f64 = 20037508.342789244
+
+/// The next `f64` away from zero (`steps` = 1) or towards it (`steps` = -1).
+priv fn web_test_next(x: f64, steps: i64) -> f64 {
+    std.f64.from_bits((x.to_bits().to_i64() + steps).to_u64())
+}
+
+priv fn web_test_near(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn web_test_check_ref(
+    lat: f64,
+    lon: f64,
+    easting: f64,
+    northing: f64,
+    scale: f64,
+) fails { WebMercatorError } {
+    let place = GeoCoord { lat_deg: lat, lon_deg: lon, height_m: 87.25 }
+    let p = WebMercator.forward(place)?
+    assert web_test_near(p.x, easting, 0.0001)
+    assert web_test_near(p.y, northing, 0.0001)
+    assert p.z == 87.25
+
+    let g = WebMercator.inverse(ProjectedCoord { x: easting, y: northing, z: -15.5 })?
+    assert g.height_m == -15.5
+    let m_per_deg = WEB_TEST_EDGE_M / 180.0
+    assert web_test_near(g.lat_deg, lat, 0.0001 / m_per_deg / scale)
+    assert web_test_near(g.lon_deg, lon, 0.0001 / m_per_deg)
+
+    assert web_test_near(WebMercator.grid_scale(place)?, scale, 1.0e-9)
+}
+
+test "web mercator matches PROJ 9.8.1 reference values" {
+    web_test_check_ref(48.8566, 2.3522, 261845.7062, 6250564.3495, 1.519881892)?
+    web_test_check_ref(-33.85, 151.2, 16831507.0079, -4008678.4305, 1.204095814)?
+    web_test_check_ref(35.6812, 139.7671, 15558802.4017, 4256843.1865, 1.231110221)?
+    web_test_check_ref(85.0511287798066, 180.0, 20037508.3428, 20037508.3428, 11.591953276)?
+
+    // PROJ's areal scale at the first two.
+    assert web_test_near(WebMercator.area_scale(geo_2d(48.8566, 2.3522))?, 2.31004096, 1.0e-7)
+    assert web_test_near(WebMercator.area_scale(geo_2d(-33.85, 151.2))?, 1.44984673, 1.0e-7)
+}
+
+test "web mercator at the equator, longitude 180 and the poles" {
+    let zero = WebMercator.forward(geo_2d(0.0, 0.0))?
+    assert zero.x == 0.0
+    assert zero.y == 0.0
+    let back = WebMercator.inverse(projected_2d(0.0, 0.0))?
+    assert back.lat_deg == 0.0
+    assert back.lon_deg == 0.0
+    assert WebMercator.grid_scale(geo_2d(0.0, 77.0))? == 1.0
+
+    // Longitude 180 and -180 stay apart, at the two edges.
+    let east = WebMercator.forward(geo_2d(0.0, 180.0))?
+    let west = WebMercator.forward(geo_2d(0.0, -180.0))?
+    assert east.x == WEB_TEST_EDGE_M
+    assert west.x == -WEB_TEST_EDGE_M
+    assert WebMercator.inverse(east)?.lon_deg == 180.0
+    assert WebMercator.inverse(west)?.lon_deg == -180.0
+
+    // The edge rounded up to millimetres is still the edge, and there is nothing behind it.
+    assert WebMercator.inverse(projected_2d(20037508.343, 0.0))?.lon_deg == 180.0
+    assert WebMercator.inverse(projected_2d(-20037508.343, 0.0))?.lon_deg == -180.0
+    assert (try WebMercator.inverse(projected_2d(20037508.35, 0.0))).err()
+        == .Some(WebMercatorError.OutOfRange)
+    assert (try WebMercator.inverse(projected_2d(-20037508.35, 0.0))).err()
+        == .Some(WebMercatorError.OutOfRange)
+
+    // The map goes on past the tiles, to just short of the pole.
+    // Northing: `-R ln(tan(c / 2))`, where `c` is the distance to the pole, 0.001 degrees.
+    let far = WebMercator.forward(geo_2d(89.999, 0.0))?
+    assert web_test_near(far.y, 74299743.40053, 0.0001)
+    assert web_test_near(WebMercator.inverse(far)?.lat_deg, 89.999, 1.0e-13)
+    for sign in [1.0f64, -1.0] {
+        let pole = geo_2d(90.0 * sign, 10.0)
+        assert (try WebMercator.forward(pole)).err() == .Some(WebMercatorError.OutOfRange)
+        assert (try WebMercator.grid_scale(pole)).err() == .Some(WebMercatorError.OutOfRange)
+        assert (try WebMercator.area_scale(pole)).err() == .Some(WebMercatorError.OutOfRange)
+
+        let nearly = geo_2d(web_test_next(90.0, -1i64) * sign, 10.0)
+        let p = WebMercator.forward(nearly)?
+        assert p.y.is_finite()
+        assert p.y * sign > 2.3e8
+        assert WebMercator.grid_scale(nearly)?.is_finite()
+        assert (try WebMercator.inverse(projected_2d(0.0, 3.0e8 * sign))).err()
+            == .Some(WebMercatorError.OutOfRange)
+        assert (try WebMercator.inverse(projected_2d(0.0, std.f64.MAX * sign))).err()
+            == .Some(WebMercatorError.OutOfRange)
+    }
+}
+
+test "web mercator batches match single conversions and don't allocate" {
+    let geos: Vec<GeoCoord> = [
+        GeoCoord { lat_deg: -33.85, lon_deg: 151.2, height_m: 12.0 },
+        GeoCoord { lat_deg: 64.15, lon_deg: -21.94, height_m: 580.5 },
+        GeoCoord { lat_deg: 0.0, lon_deg: 180.0, height_m: -4.25 },
+    ]
+    let n = geos.len()
+    let projs: Vec<ProjectedCoord> = Vec.filled<ProjectedCoord>(n, projected_2d(0.0, 0.0))
+    let backs: Vec<GeoCoord> = Vec.filled<GeoCoord>(n, geo_2d(0.0, 0.0))
+
+    let before = std.perf.heap_allocs()
+    WebMercator.forward_batch(geos.view_of(), mut projs.slice_mut(0u64, n))?
+    WebMercator.inverse_batch(projs.view_of(), mut backs.slice_mut(0u64, n))?
+    assert std.perf.heap_allocs() == before
+
+    for i in 0u64..n {
+        let p = WebMercator.forward(geos[i])?
+        assert projs[i].x == p.x
+        assert projs[i].y == p.y
+        assert projs[i].z == geos[i].height_m
+        let g = WebMercator.inverse(p)?
+        assert backs[i].lat_deg == g.lat_deg
+        assert backs[i].lon_deg == g.lon_deg
+        assert backs[i].height_m == geos[i].height_m
+    }
+
+    let short: Option<WebMercatorError> =
+        .Some(WebMercatorError.BufferLengthMismatch { input_len: 3u64, output_len: 2u64 })
+    assert (try WebMercator.forward_batch(geos.view_of(), mut projs.slice_mut(0u64, 2u64))).err() == short
+    assert (try WebMercator.inverse_batch(projs.view_of(), mut backs.slice_mut(0u64, 2u64))).err() == short
+}
+
+priv fn web_test_check_tile(
+    lat: f64,
+    lon: f64,
+    zoom: u8,
+    column: u32,
+    row: u32,
+    pixel_x: f64,
+    pixel_y: f64,
+) fails { WebMercatorError } {
+    let at = MapTile.at(geo_2d(lat, lon), zoom)?
+    assert at.tile == MapTile.new(zoom, column, row)?
+    assert at.tile.zoom() == zoom
+    assert at.tile.column() == column
+    assert at.tile.row() == row
+    assert web_test_near(at.x * 256.0, pixel_x, 0.00005001)
+    assert web_test_near(at.y * 256.0, pixel_y, 0.00005001)
+}
+
+test "map tile reference values" {
+    web_test_check_tile(48.8566, 2.3522, 14u8, 8299u32, 5636u32, 13.1163, 143.7071)?
+    web_test_check_tile(-33.85, 151.2, 10u8, 942u32, 614u32, 20.4800, 110.0976)?
+    web_test_check_tile(35.6812, 139.7671, 18u8, 232847u32, 103226u32, 75.8488, 147.0160)?
+}
+
+test "map tiles at the edges and corners of the map" {
+    let top = 85.0511287798066
+    assert WEB_MERCATOR_MAX_LAT_DEG == top
+    for zoom in 0u8..=MAP_TILE_MAX_ZOOM {
+        let last = (1u32 << zoom.to_u32()) - 1u32
+
+        let nw = MapTile.at(geo_2d(top, -180.0), zoom)?
+        assert nw.tile == MapTile.new(zoom, 0u32, 0u32)?
+        assert nw.x == 0.0
+        assert web_test_near(nw.y, 0.0, 1.0e-6)
+        let se = MapTile.at(geo_2d(-top, 180.0), zoom)?
+        assert se.tile == MapTile.new(zoom, last, last)?
+        assert se.x == 1.0
+        assert web_test_near(se.y, 1.0, 1.0e-6)
+
+        // From zoom 1 the equator and longitude 0 are lines, so the place is the corner of a tile.
+        let mid = MapTile.at(geo_2d(0.0, 0.0), zoom)?
+        let half = (last + 1u32) / 2u32
+        assert mid.tile == MapTile.new(zoom, half, half)?
+        assert mid.x == (if zoom == 0u8 { 0.5 } else { 0.0 })
+        assert mid.y == mid.x
+
+        let corner = MapTile.new(zoom, last, 0u32)?.bounds_m()
+        assert corner.max_x == WEB_TEST_EDGE_M
+        assert corner.max_y == WEB_TEST_EDGE_M
+        let corner_deg = MapTile.new(zoom, 0u32, last)?.bounds_deg()
+        assert corner_deg.west_deg == -180.0
+        assert corner_deg.south_deg == -top
+    }
+
+    // One step past the map's edge there are no tiles.
+    let past = web_test_next(top, 1i64)
+    assert (try MapTile.at(geo_2d(past, 0.0), 3u8)).err() == .Some(WebMercatorError.OutOfRange)
+    assert (try MapTile.at(geo_2d(-past, 0.0), 3u8)).err() == .Some(WebMercatorError.OutOfRange)
+    assert (try MapTile.at(geo_2d(90.0, 0.0), 3u8)).err() == .Some(WebMercatorError.OutOfRange)
+    assert (try MapTile.at(geo_2d(-90.0, 0.0), 3u8)).err() == .Some(WebMercatorError.OutOfRange)
+}
+
+test "a place on the line between tiles belongs to the east and south" (seed: u64) {
+    let rng = std.rand.seeded(seed ^ 0xA42_0001u64)
+    for zoom in 1u8..=MAP_TILE_MAX_ZOOM {
+        let last = (1u32 << zoom.to_u32()) - 1u32
+        for _ in 0u64..50u64 {
+            let column = 1u32 + (rng.unit() * last.to_f64()).to_u32()
+            let row = 1u32 + (rng.unit() * last.to_f64()).to_u32()
+            let tile = MapTile.new(zoom, std.num.min(column, last), std.num.min(row, last))?
+            let b = tile.bounds_deg()
+
+            let corner = MapTile.at(geo_2d(b.north_deg, b.west_deg), zoom)?
+            assert corner.tile == tile
+            assert corner.x == 0.0
+            assert corner.y >= 0.0 && corner.y < 1.0e-6
+
+            // The nearest numbers to the west and north of the lines are in the tiles before it.
+            let west = web_test_next(b.west_deg, if b.west_deg > 0.0 { -1i64 } else { 1i64 })
+            let north = web_test_next(b.north_deg, if b.north_deg < 0.0 { -1i64 } else { 1i64 })
+            if b.west_deg == 0.0 {
+                west = -std.f64.MIN_POSITIVE
+            }
+            if b.north_deg == 0.0 {
+                north = std.f64.MIN_POSITIVE
+            }
+            let before = MapTile.at(geo_2d(north, west), zoom)?
+            assert before.tile == MapTile.new(zoom, tile.column() - 1u32, tile.row() - 1u32)?
+            assert before.x <= 1.0 && before.x > 1.0 - 1.0e-6
+            assert before.y <= 1.0 && before.y > 1.0 - 1.0e-6
+        }
+    }
+}
+
+test "map tile bounds hold the place, in degrees and in metres" (seed: u64) {
+    let rng = std.rand.seeded(seed ^ 0xA42_0002u64)
+    for zoom in 0u8..=MAP_TILE_MAX_ZOOM {
+        for _ in 0u64..100u64 {
+            let lat = (rng.unit() * 2.0 - 1.0) * WEB_MERCATOR_MAX_LAT_DEG
+            let lon = (rng.unit() * 2.0 - 1.0) * 180.0
+            let at = MapTile.at(geo_2d(lat, lon), zoom)?
+            let deg = at.tile.bounds_deg()
+            assert deg.west_deg <= lon && lon < deg.east_deg
+            assert deg.south_deg < lat && lat <= deg.north_deg
+
+            // The position inside the tile leads back to the place.
+            let m = at.tile.bounds_m()
+            let p = WebMercator.forward(geo_2d(lat, lon))?
+            assert web_test_near(m.min_x + at.x * (m.max_x - m.min_x), p.x, 1.0e-6)
+            assert web_test_near(m.max_y - at.y * (m.max_y - m.min_y), p.y, 1.0e-6)
+
+            // Both kinds of bounds are the same box.
+            let sw = WebMercator.forward(geo_2d(deg.south_deg, deg.west_deg))?
+            let ne = WebMercator.forward(geo_2d(deg.north_deg, deg.east_deg))?
+            assert web_test_near(sw.x, m.min_x, 1.0e-6)
+            assert web_test_near(sw.y, m.min_y, 1.0e-6)
+            assert web_test_near(ne.x, m.max_x, 1.0e-6)
+            assert web_test_near(ne.y, m.max_y, 1.0e-6)
+        }
+    }
+}
+
+test "tms rows count from the south" {
+    let tile = MapTile.new(10u8, 942u32, 614u32)?
+    assert tile.tms_row() == 409u32
+    assert MapTile.from_tms(10u8, 942u32, 409u32)? == tile
+    assert MapTile.new(0u8, 0u32, 0u32)?.tms_row() == 0u32
+    let south = MapTile.new(30u8, 5u32, 1073741823u32)?
+    assert south.tms_row() == 0u32
+    assert MapTile.from_tms(30u8, 5u32, 0u32)? == south
+}
+
+test "tiles that cover a box" {
+    // A box inside one tile, a point, and a point on a corner of four tiles.
+    let inner = TileRange.covering(
+        GeoBox { west_deg: 2.0, south_deg: 48.0, east_deg: 3.0, north_deg: 48.9 },
+        5u8,
+    )?
+    assert inner.zoom() == 5u8
+    assert inner.columns() == TileRun { first: 16u32, last: 16u32 }
+    assert inner.columns_past_antimeridian() == .None
+    assert inner.rows() == TileRun { first: 11u32, last: 11u32 }
+    assert inner.count() == 1u64
+
+    let point = GeoBox { west_deg: 2.3522, south_deg: 48.8566, east_deg: 2.3522, north_deg: 48.8566 }
+    let one = TileRange.covering(point, 14u8)?
+    assert one.columns() == TileRun { first: 8299u32, last: 8299u32 }
+    assert one.rows() == TileRun { first: 5636u32, last: 5636u32 }
+    assert one.count() == 1u64
+
+    let zero = GeoBox { west_deg: 0.0, south_deg: 0.0, east_deg: 0.0, north_deg: 0.0 }
+    let corner = TileRange.covering(zero, 30u8)?
+    assert corner.columns() == TileRun { first: 536870912u32, last: 536870912u32 }
+    assert corner.rows() == corner.columns()
+    assert corner.count() == 1u64
+
+    // A box in both hemispheres.
+    let around_zero = GeoBox { west_deg: -10.0, south_deg: -20.0, east_deg: 95.0, north_deg: 5.0 }
+    let four = TileRange.covering(around_zero, 2u8)?
+    assert four.columns() == TileRun { first: 1u32, last: 3u32 }
+    assert four.rows() == TileRun { first: 1u32, last: 2u32 }
+    assert four.count() == 6u64
+
+    // A box ends on a line: the places there are in the next tiles.
+    let tile = MapTile.new(4u8, 7u32, 5u32)?
+    let bounds = TileRange.covering(tile.bounds_deg(), 4u8)?
+    assert bounds.columns() == TileRun { first: 7u32, last: 8u32 }
+    assert bounds.rows() == TileRun { first: 5u32, last: 6u32 }
+
+    // The whole map at the highest zoom.
+    let world = GeoBox {
+        west_deg: -180.0,
+        south_deg: -WEB_MERCATOR_MAX_LAT_DEG,
+        east_deg: 180.0,
+        north_deg: WEB_MERCATOR_MAX_LAT_DEG,
+    }
+    assert TileRange.covering(world, 0u8)?.count() == 1u64
+    assert TileRange.covering(world, 30u8)?.count() == 1152921504606846976u64
+}
+
+test "tiles that cover a box across the antimeridian" {
+    // Around Fiji, from 177 east to 178 west.
+    let fiji = GeoBox { west_deg: 177.0, south_deg: -20.0, east_deg: -178.0, north_deg: -12.0 }
+    let r = TileRange.covering(fiji, 8u8)?
+    assert r.columns() == TileRun { first: 253u32, last: 255u32 }
+    assert r.columns_past_antimeridian() == .Some(TileRun { first: 0u32, last: 1u32 })
+    assert r.rows() == TileRun { first: 136u32, last: 142u32 }
+    assert r.count() == 35u64
+
+    // From 180 to -180 it is only the antimeridian itself, which has a tile on each side.
+    let line = GeoBox { west_deg: 180.0, south_deg: 1.0, east_deg: -180.0, north_deg: 1.0 }
+    let both = TileRange.covering(line, 6u8)?
+    assert both.columns() == TileRun { first: 63u32, last: 63u32 }
+    assert both.columns_past_antimeridian() == .Some(TileRun { first: 0u32, last: 0u32 })
+    assert both.count() == 2u64
+
+    // At zoom 0 there is one tile, and it isn't counted twice.
+    let one = TileRange.covering(fiji, 0u8)?
+    assert one.columns() == TileRun { first: 0u32, last: 0u32 }
+    assert one.columns_past_antimeridian() == .None
+    assert one.count() == 1u64
+
+    // Nearly around the world: both ends are in column 2, so every column is in it once.
+    let most = GeoBox { west_deg: 80.0, south_deg: 1.0, east_deg: 10.0, north_deg: 1.0 }
+    let all = TileRange.covering(most, 2u8)?
+    assert all.columns() == TileRun { first: 0u32, last: 3u32 }
+    assert all.columns_past_antimeridian() == .None
+    assert all.count() == 4u64
+}
+
+test "covering finds the same tiles as a look at every tile" (seed: u64) {
+    let rng = std.rand.seeded(seed ^ 0xA42_0003u64)
+    for zoom in 0u8..=4u8 {
+        let across = 1u32 << zoom.to_u32()
+        for _ in 0u64..40u64 {
+            let lat1 = (rng.unit() * 2.0 - 1.0) * WEB_MERCATOR_MAX_LAT_DEG
+            let lat2 = (rng.unit() * 2.0 - 1.0) * WEB_MERCATOR_MAX_LAT_DEG
+            let area = GeoBox {
+                west_deg: (rng.unit() * 2.0 - 1.0) * 180.0,
+                south_deg: lat1.min(lat2),
+                east_deg: (rng.unit() * 2.0 - 1.0) * 180.0,
+                north_deg: lat1.max(lat2),
+            }
+            let crosses = area.west_deg > area.east_deg
+            let r = TileRange.covering(area, zoom)?
+            let seen: u64 = 0u64
+            for column in 0u32..across {
+                for row in 0u32..across {
+                    let b = MapTile.new(zoom, column, row)?.bounds_deg()
+                    let from_west = b.east_deg > area.west_deg
+                    let to_east = b.west_deg <= area.east_deg
+                    let in_columns = if crosses { from_west || to_east } else { from_west && to_east }
+                    let in_rows = b.south_deg < area.north_deg && b.north_deg >= area.south_deg
+                    let in_run = column >= r.columns().first && column <= r.columns().last
+                    if r.columns_past_antimeridian() is .Some(more) {
+                        in_run = in_run || (column >= more.first && column <= more.last)
+                    }
+                    assert in_run == in_columns
+                    assert (row >= r.rows().first && row <= r.rows().last) == in_rows
+                    if in_columns && in_rows {
+                        seen += 1u64
+                    }
+                }
+            }
+            assert r.count() == seen
+        }
+    }
+}
+
+test "metres on the ground for a pixel" {
+    assert web_test_near(
+        WebMercator.ground_resolution_m(0.0, 0u8, 256u32)?,
+        156543.03392804097,
+        1.0e-10,
+    )
+    assert web_test_near(
+        WebMercator.ground_resolution_m(0.0, 0u8, 512u32)?,
+        78271.516964020485,
+        1.0e-10,
+    )
+    // At 60 degrees a projected metre is half a metre on the ground, in the south as in the north.
+    for lat in [60.0f64, -60.0] {
+        assert web_test_near(
+            WebMercator.ground_resolution_m(lat, 10u8, 256u32)?,
+            156543.03392804097 / 2048.0,
+            1.0e-12,
+        )
+    }
+}
+
+test "web mercator refuses what is no place, tile or box" {
+    let bad: [f64; 3] = [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY]
+    for x in bad {
+        let places: [GeoCoord; 3] = [
+            GeoCoord { lat_deg: x, lon_deg: 1.0, height_m: 1.0 },
+            GeoCoord { lat_deg: 1.0, lon_deg: x, height_m: 1.0 },
+            GeoCoord { lat_deg: 1.0, lon_deg: 1.0, height_m: x },
+        ]
+        for place in places {
+            assert (try WebMercator.forward(place)).err() == .Some(WebMercatorError.NonFiniteInput)
+            assert (try WebMercator.grid_scale(place)).err() == .Some(WebMercatorError.NonFiniteInput)
+            assert (try MapTile.at(place, 1u8)).err() == .Some(WebMercatorError.NonFiniteInput)
+        }
+        let points: [ProjectedCoord; 3] = [
+            ProjectedCoord { x, y: 1.0, z: 1.0 },
+            ProjectedCoord { x: 1.0, y: x, z: 1.0 },
+            ProjectedCoord { x: 1.0, y: 1.0, z: x },
+        ]
+        for point in points {
+            assert (try WebMercator.inverse(point)).err() == .Some(WebMercatorError.NonFiniteInput)
+        }
+        let boxes: [GeoBox; 4] = [
+            GeoBox { west_deg: x, south_deg: 0.0, east_deg: 1.0, north_deg: 1.0 },
+            GeoBox { west_deg: 0.0, south_deg: x, east_deg: 1.0, north_deg: 1.0 },
+            GeoBox { west_deg: 0.0, south_deg: 0.0, east_deg: x, north_deg: 1.0 },
+            GeoBox { west_deg: 0.0, south_deg: 0.0, east_deg: 1.0, north_deg: x },
+        ]
+        for area in boxes {
+            assert (try TileRange.covering(area, 1u8)).err() == .Some(WebMercatorError.NonFiniteInput)
+        }
+        assert (try WebMercator.ground_resolution_m(x, 1u8, 256u32)).err()
+            == .Some(WebMercatorError.NonFiniteInput)
+    }
+
+    for place in [geo_2d(90.1, 0.0), geo_2d(-90.1, 0.0), geo_2d(0.0, 180.1), geo_2d(0.0, -180.1)] {
+        assert (try WebMercator.forward(place)).err() == .Some(WebMercatorError.InvalidGeographicCoord)
+        assert (try MapTile.at(place, 1u8)).err() == .Some(WebMercatorError.InvalidGeographicCoord)
+    }
+
+    let zoom31: Option<WebMercatorError> = .Some(WebMercatorError.InvalidZoom { zoom: 31u8 })
+    let unit = GeoBox { west_deg: 0.0, south_deg: 0.0, east_deg: 1.0, north_deg: 1.0 }
+    assert (try MapTile.new(31u8, 0u32, 0u32)).err() == zoom31
+    assert (try MapTile.from_tms(31u8, 0u32, 0u32)).err() == zoom31
+    assert (try MapTile.at(geo_2d(0.0, 0.0), 31u8)).err() == zoom31
+    assert (try TileRange.covering(unit, 31u8)).err() == zoom31
+    assert (try WebMercator.ground_resolution_m(0.0, 31u8, 256u32)).err() == zoom31
+
+    assert (try MapTile.new(3u8, 8u32, 0u32)).err()
+        == .Some(WebMercatorError.InvalidTile { zoom: 3u8, column: 8u32, row: 0u32 })
+    assert (try MapTile.new(3u8, 0u32, 8u32)).err()
+        == .Some(WebMercatorError.InvalidTile { zoom: 3u8, column: 0u32, row: 8u32 })
+    assert (try MapTile.from_tms(3u8, 0u32, 8u32)).err()
+        == .Some(WebMercatorError.InvalidTile { zoom: 3u8, column: 0u32, row: 8u32 })
+
+    assert (try TileRange.covering(GeoBox { south_deg: 1.1, ..unit }, 1u8)).err()
+        == .Some(WebMercatorError.InvalidBox)
+    assert (try TileRange.covering(GeoBox { north_deg: 86.0, ..unit }, 1u8)).err()
+        == .Some(WebMercatorError.OutOfRange)
+    assert (try TileRange.covering(GeoBox { south_deg: -86.0, ..unit }, 1u8)).err()
+        == .Some(WebMercatorError.OutOfRange)
+    assert (try TileRange.covering(GeoBox { east_deg: 180.1, ..unit }, 1u8)).err()
+        == .Some(WebMercatorError.InvalidGeographicCoord)
+    assert (try WebMercator.ground_resolution_m(85.1, 1u8, 256u32)).err()
+        == .Some(WebMercatorError.OutOfRange)
+    assert (try WebMercator.ground_resolution_m(1.0, 1u8, 0u32)).err()
+        == .Some(WebMercatorError.InvalidTileSize)
+}

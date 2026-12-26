@@ -1,0 +1,766 @@
+namespace plasma
+
+// Well-known text (WKT) for `WkbGeometry`: the form of OGC Simple Features (ISO 19125-1) and the
+// extended one of PostGIS, which puts an SRID in front.
+//
+// Coordinates stay in the order, units and reference system that the caller uses.
+
+/// The largest number of decimals that `write_wkt` can be asked for.
+pub const WKT_MAX_DECIMALS: u8 = 18u8
+
+/// Which of the two common forms `write_wkt` writes. `read_wkt` reads both.
+@derive(Copy, Eq, Show)
+pub enum WktFlavor {
+    /// OGC Simple Features: `POINT Z (1 2 3)`. It has no place for an SRID.
+    Ogc
+    /// PostGIS, as its `ST_AsEWKT` writes it: `SRID=4326;POINT(1 2 3)`.
+    PostGis
+}
+
+/// How `write_wkt` writes a number.
+@derive(Copy, Eq, Show)
+pub enum WktNumbers {
+    /// The shortest text that reads back as the same number, such as `0.1`, `-0` or `1.5e-7`.
+    Shortest
+    /// Always this many decimals, from 0 to `WKT_MAX_DECIMALS`: `1.50` with 2. A number halfway
+    /// between two is rounded away from zero, and one that rounds to zero loses its minus sign.
+    Decimals(u8)
+}
+
+/// How `write_wkt` writes a geometry.
+@derive(Copy, Eq, Show)
+pub struct WktWriteOptions {
+    pub flavor: WktFlavor
+    pub numbers: WktNumbers
+}
+
+/// What is wrong with a text that should be WKT.
+@derive(Eq, Show)
+pub enum WktReadErrorKind {
+    /// The text ends too soon.
+    UnexpectedEnd
+    /// Something that can't come here, such as a comma where a bracket has to be.
+    UnexpectedText
+    /// A word that isn't the name of a geometry type.
+    UnknownType
+    /// A type that `WkbGeometry` can't hold, such as `CIRCULARSTRING` or `TIN`.
+    UnsupportedType { name: str }
+    /// `SRID=` without a whole number from 0 to 4294967295 and a semicolon.
+    InvalidSrid
+    /// Not a number, where a number has to be.
+    InvalidNumber
+    /// NaN, infinity, or a number too large for an `f64`.
+    NonFiniteNumber
+    /// A coordinate of fewer than two or more than four numbers, or of another count than its
+    /// geometry's `Z` or `M` asks for.
+    WrongNumberCount
+    /// A `Z`, `M`, `ZM` or coordinate with other dimensions than the text before it.
+    MixedDimensions
+    /// Collections nested more than `WKB_MAX_DEPTH` deep.
+    MaxDepthExceeded
+    /// Text after the end of the geometry.
+    TrailingText
+}
+
+/// What is wrong with a text that should be WKT, and where.
+@derive(Eq, Show)
+pub struct WktReadError {
+    pub kind: WktReadErrorKind
+    /// Position of the byte in the UTF-8 text, counted from 0. For a word, a number or a
+    /// coordinate, its first byte.
+    pub at: u64
+}
+
+/// Why a geometry can't be written as WKT.
+@derive(Copy, Eq, Show)
+pub enum WktWriteError {
+    /// More decimals than `WKT_MAX_DECIMALS`.
+    TooManyDecimals
+    /// The geometry or a member has an SRID, and `WktFlavor.Ogc` has no place for it.
+    SridNotSupportedInOgc
+    /// A member of a collection has an SRID that isn't the SRID of the whole geometry. The text
+    /// has a place for only one.
+    MixedSrids
+    /// A member of a collection has other dimensions than the collection.
+    MixedDimensions
+    /// A coordinate holds NaN or infinity.
+    NonFiniteNumber
+    /// Collections nested more than `WKB_MAX_DEPTH` deep.
+    MaxDepthExceeded
+}
+
+/// Reads one geometry from WKT, in the OGC form (`POINT ZM (1 2 3 4)`) or the extended one of
+/// PostGIS (`SRID=4326;POINTM(1 2 3)`).
+///
+/// - Names may be in any case, with spaces, tabs and line ends between all parts.
+/// - Without `Z` or `M`, three numbers are x, y, z and four are x, y, z, m. All coordinates and
+///   members have to agree. An `EMPTY` part that doesn't say takes the dimensions of the rest, and
+///   a text that never says is `Dimensions.Xy`.
+/// - Every number becomes the nearest `f64`, in the order, units and reference system of the text.
+/// - Rings that don't close or have too few corners are read as they are, as in `read_wkb`.
+/// - `LINEARRING`, which GEOS and Shapely write, is read as a line string.
+///
+/// The input is not trusted: anything that isn't WKT is an error that says where.
+pub fn read_wkt(text: str) -> WkbGeometry fails { WktReadError } {
+    let bytes: [u8] = text
+    let cursor = WktCursor { at: 0u64, dims: .None }
+    let srid = wkt_read_srid(bytes, mut cursor)?
+    let geom = wkt_read_geometry(bytes, mut cursor, 0u64)?
+    wkt_skip_blanks(bytes, mut cursor)
+    if cursor.at < bytes.len() {
+        fail WktReadError { kind: .TrailingText, at: cursor.at }
+    }
+    geom.srid = srid
+    wkt_with_dims(move geom, cursor.dims ?? Dimensions.Xy)
+}
+
+/// Writes `geom` as WKT on one line. Coordinates keep their order, units and reference system.
+///
+/// Multipoints have brackets around each point: `MULTIPOINT ((1 2), (3 4))`. With
+/// `WktNumbers.Shortest`, `read_wkt` gives the same geometry back, bit for bit, except that a
+/// member of a collection that repeats the SRID of the whole comes back without one.
+///
+/// `WktFlavor.PostGis` leaves out `Z` and `ZM`, because the number of values shows them. Only a
+/// geometry without any coordinate gets them (`POINTZ EMPTY`), where `ST_AsEWKT` would lose them.
+pub fn write_wkt(geom: WkbGeometry, options: WktWriteOptions) -> str fails { WktWriteError } {
+    if options.numbers is .Decimals(n) && n > WKT_MAX_DECIMALS {
+        fail WktWriteError.TooManyDecimals
+    }
+    let has_coords = wkt_check(geom, geom.dims, geom.srid, options.flavor, 0u64)?
+    let style = wkt_style(geom.dims, has_coords, options)
+    let out: str = ""
+    if geom.srid is .Some(srid) {
+        out.push("SRID=$srid;")
+    }
+    wkt_write_geometry(mut out, geom, style)?
+    out
+}
+
+// --- Reading ---
+
+// Where the reader is, and the dimensions that the text has shown so far.
+@derive(Copy)
+priv struct WktCursor {
+    at: u64
+    dims: Option<Dimensions>
+}
+
+@derive(Copy, Eq)
+priv enum WktType {
+    Point
+    LineString
+    Polygon
+    MultiPoint
+    MultiLineString
+    MultiPolygon
+    GeometryCollection
+}
+
+// Types of ISO 13249-3 and PostGIS without a place in `WkbShape`.
+const WKT_UNSUPPORTED_TYPES: [str; 17] = [
+    "CIRCULARSTRING",
+    "COMPOUNDCURVE",
+    "CURVEPOLYGON",
+    "MULTICURVE",
+    "MULTISURFACE",
+    "POLYHEDRALSURFACE",
+    "TIN",
+    "TRIANGLE",
+    "NURBSCURVE",
+    "CIRCLE",
+    "GEODESICSTRING",
+    "ELLIPTICALCURVE",
+    "CLOTHOID",
+    "SPIRALCURVE",
+    "BREPSOLID",
+    "CURVE",
+    "SURFACE",
+]
+
+priv fn wkt_skip_blanks(bytes: [u8], mut cursor: WktCursor) {
+    while cursor.at < bytes.len() {
+        let b = bytes[cursor.at]
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            return
+        }
+        cursor.at += 1u64
+    }
+}
+
+// The next byte that isn't blank, without taking it.
+priv fn wkt_peek(bytes: [u8], mut cursor: WktCursor) -> u8 fails { WktReadError } {
+    wkt_skip_blanks(bytes, mut cursor)
+    if cursor.at == bytes.len() {
+        fail WktReadError { kind: .UnexpectedEnd, at: cursor.at }
+    }
+    bytes[cursor.at]
+}
+
+// Where the word or number at `from` ends. The same as `from` at a bracket or other mark.
+priv fn wkt_word_end(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len() {
+        match bytes[at] {
+            ' ' | '\t' | '\n' | '\r' | '(' | ')' | ',' | ';' | '=' => break,
+            _ => at += 1u64,
+        }
+    }
+    at
+}
+
+priv fn wkt_is_word(word: [u8], wanted: str) -> bool {
+    std.bytes.eq_ignore_ascii_case(word, 0u64, word.len(), wanted)
+}
+
+// Takes `(` and gives true, or takes `EMPTY` and gives false.
+priv fn wkt_open(bytes: [u8], mut cursor: WktCursor) -> bool fails { WktReadError } {
+    if wkt_peek(bytes, mut cursor)? == '(' {
+        cursor.at += 1u64
+        return true
+    }
+    let end = wkt_word_end(bytes, cursor.at)
+    if !wkt_is_word(bytes[cursor.at..end], "EMPTY") {
+        fail WktReadError { kind: .UnexpectedText, at: cursor.at }
+    }
+    cursor.at = end
+    false
+}
+
+// Takes `,` and gives true, or takes `)` and gives false.
+priv fn wkt_more(bytes: [u8], mut cursor: WktCursor) -> bool fails { WktReadError } {
+    let b = wkt_peek(bytes, mut cursor)?
+    if b != ',' && b != ')' {
+        fail WktReadError { kind: .UnexpectedText, at: cursor.at }
+    }
+    cursor.at += 1u64
+    b == ','
+}
+
+priv fn wkt_read_srid(bytes: [u8], mut cursor: WktCursor) -> Option<u32> fails { WktReadError } {
+    let _ = wkt_peek(bytes, mut cursor)?
+    let end = wkt_word_end(bytes, cursor.at)
+    if !wkt_is_word(bytes[cursor.at..end], "SRID") {
+        return .None
+    }
+    cursor.at = end
+    if wkt_peek(bytes, mut cursor)? != '=' {
+        fail WktReadError { kind: .InvalidSrid, at: cursor.at }
+    }
+    cursor.at += 1u64
+    let _ = wkt_peek(bytes, mut cursor)?
+    let start = cursor.at
+    cursor.at = wkt_word_end(bytes, start)
+    if cursor.at == start {
+        fail WktReadError { kind: .InvalidSrid, at: start }
+    }
+    let srid = 0u64
+    for b in bytes[start..cursor.at] {
+        if !is_digit(b) {
+            fail WktReadError { kind: .InvalidSrid, at: start }
+        }
+        srid = srid * 10u64 + (b - '0').to_u64()
+        if srid > MAX_U32_U64 {
+            fail WktReadError { kind: .InvalidSrid, at: start }
+        }
+    }
+    if wkt_peek(bytes, mut cursor)? != ';' {
+        fail WktReadError { kind: .InvalidSrid, at: cursor.at }
+    }
+    cursor.at += 1u64
+    .Some(srid.to_u32())
+}
+
+// Every part of a text has the same dimensions: the first one to show them settles it.
+priv fn wkt_agree(mut cursor: WktCursor, dims: Dimensions, at: u64) fails { WktReadError } {
+    if cursor.dims is .Some(settled) && settled != dims {
+        fail WktReadError { kind: .MixedDimensions, at }
+    }
+    cursor.dims = .Some(dims)
+}
+
+priv fn wkt_dims_named(word: [u8]) -> Option<Dimensions> {
+    if wkt_is_word(word, "Z") {
+        .Some(Dimensions.Xyz)
+    } else if wkt_is_word(word, "M") {
+        .Some(Dimensions.Xym)
+    } else if wkt_is_word(word, "ZM") {
+        .Some(Dimensions.Xyzm)
+    } else {
+        .None
+    }
+}
+
+// The type that `word` names, or `.None` if it names none.
+priv fn wkt_type_named(word: [u8], at: u64) -> Option<WktType> fails { WktReadError } {
+    if wkt_is_word(word, "POINT") {
+        .Some(WktType.Point)
+    } else if wkt_is_word(word, "LINESTRING") || wkt_is_word(word, "LINEARRING") {
+        .Some(WktType.LineString)
+    } else if wkt_is_word(word, "POLYGON") {
+        .Some(WktType.Polygon)
+    } else if wkt_is_word(word, "MULTIPOINT") {
+        .Some(WktType.MultiPoint)
+    } else if wkt_is_word(word, "MULTILINESTRING") {
+        .Some(WktType.MultiLineString)
+    } else if wkt_is_word(word, "MULTIPOLYGON") {
+        .Some(WktType.MultiPolygon)
+    } else if wkt_is_word(word, "GEOMETRYCOLLECTION") {
+        .Some(WktType.GeometryCollection)
+    } else {
+        for name in WKT_UNSUPPORTED_TYPES {
+            if wkt_is_word(word, name) {
+                fail WktReadError { kind: .UnsupportedType { name: name.clone() }, at }
+            }
+        }
+        .None
+    }
+}
+
+// Reads a type's name and its `Z`, `M` or `ZM`, which may stand apart (`POINT Z`) or not (`POINTZ`).
+priv fn wkt_read_type(
+    bytes: [u8],
+    mut cursor: WktCursor,
+) -> (WktType, Option<Dimensions>) fails { WktReadError } {
+    let _ = wkt_peek(bytes, mut cursor)?
+    let start = cursor.at
+    let end = wkt_word_end(bytes, start)
+    if end == start {
+        fail WktReadError { kind: .UnexpectedText, at: start }
+    }
+    cursor.at = end
+    if wkt_type_named(bytes[start..end], start)? is .Some(kind) {
+        let _ = wkt_peek(bytes, mut cursor)?
+        let tag_end = wkt_word_end(bytes, cursor.at)
+        let tag = wkt_dims_named(bytes[cursor.at..tag_end])
+        if tag is .Some(dims) {
+            wkt_agree(mut cursor, dims, cursor.at)?
+            cursor.at = tag_end
+        }
+        return (kind, tag)
+    }
+    for length in [2u64, 1u64] {
+        if end - start < length {
+            continue
+        }
+        let tag = wkt_dims_named(bytes[end - length..end])
+        if tag is .Some(dims) && wkt_type_named(bytes[start..end - length], start)? is .Some(kind) {
+            wkt_agree(mut cursor, dims, start)?
+            return (kind, tag)
+        }
+    }
+    fail WktReadError { kind: .UnknownType, at: start }
+}
+
+priv fn wkt_read_number(bytes: [u8], mut cursor: WktCursor) -> f64 fails { WktReadError } {
+    let _ = wkt_peek(bytes, mut cursor)?
+    let start = cursor.at
+    let end = wkt_word_end(bytes, start)
+    if end == start {
+        fail WktReadError { kind: .UnexpectedText, at: start }
+    }
+    let x = std.num.parse_f64_bytes(bytes[start..end])
+        ?? { fail WktReadError { kind: .InvalidNumber, at: start } }
+    if !x.is_finite() {
+        fail WktReadError { kind: .NonFiniteNumber, at: start }
+    }
+    cursor.at = end
+    x
+}
+
+// Reads the numbers of one coordinate, up to the comma or bracket after it.
+priv fn wkt_read_coord(
+    bytes: [u8],
+    mut cursor: WktCursor,
+    tag: Option<Dimensions>,
+) -> Coord fails { WktReadError } {
+    let _ = wkt_peek(bytes, mut cursor)?
+    let start = cursor.at
+    let numbers: [f64; 4] = [0.0; 4]
+    let count = 0u64
+    while true {
+        if count == 4u64 {
+            fail WktReadError { kind: .WrongNumberCount, at: start }
+        }
+        numbers[count] = wkt_read_number(bytes, mut cursor)?
+        count += 1u64
+        let next = wkt_peek(bytes, mut cursor)?
+        if next == ',' || next == ')' {
+            break
+        }
+    }
+    let dims = tag ?? match count {
+        2u64 => Dimensions.Xy,
+        3u64 => Dimensions.Xyz,
+        4u64 => Dimensions.Xyzm,
+        _ => fail WktReadError { kind: .WrongNumberCount, at: start },
+    }
+    if count != dims.count() {
+        fail WktReadError { kind: .WrongNumberCount, at: start }
+    }
+    wkt_agree(mut cursor, dims, start)?
+    if dims == Dimensions.Xym {
+        coord_xym(numbers[0], numbers[1], numbers[2])
+    } else {
+        coord_xyzm(numbers[0], numbers[1], numbers[2], numbers[3])
+    }
+}
+
+priv fn wkt_read_point(
+    bytes: [u8],
+    mut cursor: WktCursor,
+    tag: Option<Dimensions>,
+) -> Option<Coord> fails { WktReadError } {
+    if !wkt_open(bytes, mut cursor)? {
+        return .None
+    }
+    let coord = wkt_read_coord(bytes, mut cursor, tag)?
+    if wkt_peek(bytes, mut cursor)? != ')' {
+        fail WktReadError { kind: .UnexpectedText, at: cursor.at }
+    }
+    cursor.at += 1u64
+    .Some(coord)
+}
+
+priv fn wkt_read_coords(
+    bytes: [u8],
+    mut cursor: WktCursor,
+    tag: Option<Dimensions>,
+) -> Vec<Coord> fails { WktReadError } {
+    let coords: Vec<Coord> = []
+    let more = wkt_open(bytes, mut cursor)?
+    while more {
+        coords.push(wkt_read_coord(bytes, mut cursor, tag)?)
+        more = wkt_more(bytes, mut cursor)?
+    }
+    coords
+}
+
+// The rings of a polygon, or the lines of a multi-line string.
+priv fn wkt_read_lines(
+    bytes: [u8],
+    mut cursor: WktCursor,
+    tag: Option<Dimensions>,
+) -> Vec<Vec<Coord>> fails { WktReadError } {
+    let lines: Vec<Vec<Coord>> = []
+    let more = wkt_open(bytes, mut cursor)?
+    while more {
+        lines.push(wkt_read_coords(bytes, mut cursor, tag)?)
+        more = wkt_more(bytes, mut cursor)?
+    }
+    lines
+}
+
+// Points with or without brackets of their own: `(1 2), (3 4)` or `1 2, 3 4`.
+priv fn wkt_read_points(
+    bytes: [u8],
+    mut cursor: WktCursor,
+    tag: Option<Dimensions>,
+) -> Vec<Option<Coord>> fails { WktReadError } {
+    let points: Vec<Option<Coord>> = []
+    let more = wkt_open(bytes, mut cursor)?
+    while more {
+        let next = wkt_peek(bytes, mut cursor)?
+        if next == '(' || next == 'E' || next == 'e' {
+            points.push(wkt_read_point(bytes, mut cursor, tag)?)
+        } else {
+            points.push(.Some(wkt_read_coord(bytes, mut cursor, tag)?))
+        }
+        more = wkt_more(bytes, mut cursor)?
+    }
+    points
+}
+
+// The dimensions of the result aren't known before the whole text is read: `wkt_with_dims` sets them.
+priv fn wkt_read_geometry(
+    bytes: [u8],
+    mut cursor: WktCursor,
+    depth: u64,
+) -> WkbGeometry fails { WktReadError } {
+    if depth > WKB_MAX_DEPTH {
+        let _ = wkt_peek(bytes, mut cursor)?
+        fail WktReadError { kind: .MaxDepthExceeded, at: cursor.at }
+    }
+    let (kind, tag) = wkt_read_type(bytes, mut cursor)?
+    let shape = match kind {
+        .Point => WkbShape.Point(wkt_read_point(bytes, mut cursor, tag)?),
+        .LineString => WkbShape.LineString(wkt_read_coords(bytes, mut cursor, tag)?),
+        .Polygon => WkbShape.Polygon(wkt_read_lines(bytes, mut cursor, tag)?),
+        .MultiPoint => WkbShape.MultiPoint(wkt_read_points(bytes, mut cursor, tag)?),
+        .MultiLineString => WkbShape.MultiLineString(wkt_read_lines(bytes, mut cursor, tag)?),
+        .MultiPolygon => {
+            let polygons: Vec<Vec<Vec<Coord>>> = []
+            let more = wkt_open(bytes, mut cursor)?
+            while more {
+                polygons.push(wkt_read_lines(bytes, mut cursor, tag)?)
+                more = wkt_more(bytes, mut cursor)?
+            }
+            WkbShape.MultiPolygon(move polygons)
+        }
+        .GeometryCollection => {
+            let members: Vec<WkbGeometry> = []
+            let more = wkt_open(bytes, mut cursor)?
+            while more {
+                members.push(wkt_read_geometry(bytes, mut cursor, depth + 1u64)?)
+                more = wkt_more(bytes, mut cursor)?
+            }
+            WkbShape.GeometryCollection(move members)
+        }
+    }
+    WkbGeometry { dims: Dimensions.Xy, srid: .None, shape }
+}
+
+priv fn wkt_with_dims(move geom: WkbGeometry, dims: Dimensions) -> WkbGeometry {
+    let shape = match move geom.shape {
+        .GeometryCollection(members) => {
+            let settled = Vec.with_capacity<WkbGeometry>(members.len())
+            for member in move members {
+                settled.push(wkt_with_dims(move member, dims))
+            }
+            WkbShape.GeometryCollection(move settled)
+        }
+        other => other,
+    }
+    WkbGeometry { dims, srid: geom.srid, shape }
+}
+
+// --- Writing ---
+
+// How one text is written. All its parts have the same dimensions.
+priv struct WktStyle {
+    dims: Dimensions
+    // What follows each type's name.
+    tag: str
+    // Between a type's name and its opening bracket.
+    gap: str
+    comma: str
+    numbers: WktNumbers
+}
+
+priv fn wkt_style(dims: Dimensions, has_coords: bool, options: WktWriteOptions) -> WktStyle {
+    match options.flavor {
+        .Ogc => {
+            let tag = match dims {
+                .Xy => "",
+                .Xyz => " Z",
+                .Xym => " M",
+                .Xyzm => " ZM",
+            }
+            WktStyle { dims, tag, gap: " ", comma: ", ", numbers: options.numbers }
+        }
+        .PostGis => {
+            let tag = match dims {
+                .Xym => "M",
+                .Xyz if !has_coords => "Z",
+                .Xyzm if !has_coords => "ZM",
+                .Xy | .Xyz | .Xyzm => "",
+            }
+            WktStyle { dims, tag, gap: "", comma: ",", numbers: options.numbers }
+        }
+    }
+}
+
+// Checks what the text can't hold, and says whether `geom` has any coordinate.
+priv fn wkt_check(
+    geom: WkbGeometry,
+    dims: Dimensions,
+    srid: Option<u32>,
+    flavor: WktFlavor,
+    depth: u64,
+) -> bool fails { WktWriteError } {
+    if depth > WKB_MAX_DEPTH {
+        fail WktWriteError.MaxDepthExceeded
+    }
+    if geom.srid.is_some() {
+        if flavor == WktFlavor.Ogc {
+            fail WktWriteError.SridNotSupportedInOgc
+        }
+        if geom.srid != srid {
+            fail WktWriteError.MixedSrids
+        }
+    }
+    if geom.dims != dims {
+        fail WktWriteError.MixedDimensions
+    }
+    let has_coords = false
+    match geom.shape {
+        .Point(point) => has_coords = point.is_some(),
+        .LineString(coords) => has_coords = !coords.is_empty(),
+        .Polygon(lines) | .MultiLineString(lines) => {
+            for line in lines {
+                has_coords = has_coords || !line.is_empty()
+            }
+        }
+        .MultiPoint(points) => {
+            for point in points {
+                has_coords = has_coords || point.is_some()
+            }
+        }
+        .MultiPolygon(polygons) => {
+            for polygon in polygons {
+                for ring in polygon {
+                    has_coords = has_coords || !ring.is_empty()
+                }
+            }
+        }
+        .GeometryCollection(members) => {
+            for member in members {
+                if wkt_check(member, dims, srid, flavor, depth + 1u64)? {
+                    has_coords = true
+                }
+            }
+        }
+    }
+    has_coords
+}
+
+priv fn wkt_write_number(mut out: str, x: f64, numbers: WktNumbers) fails { WktWriteError } {
+    if !x.is_finite() {
+        fail WktWriteError.NonFiniteNumber
+    }
+    match numbers {
+        .Shortest => out.push_f64_shortest_compact(x),
+        .Decimals(n) => {
+            let digits: str = ""
+            digits.push_f64(x.abs(), n)
+            if x < 0.0 && !wkt_is_zero(digits) {
+                out.push("-")
+            }
+            out.push(digits)
+        }
+    }
+}
+
+// Whether a number without a sign and exponent has only zeros.
+priv fn wkt_is_zero(number: str) -> bool {
+    let bytes: [u8] = number
+    for b in bytes {
+        if b != '0' && b != '.' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wkt_write_coord(mut out: str, c: Coord, style: WktStyle) fails { WktWriteError } {
+    wkt_write_number(mut out, c.x, style.numbers)?
+    out.push(" ")
+    wkt_write_number(mut out, c.y, style.numbers)?
+    if style.dims == Dimensions.Xyz || style.dims == Dimensions.Xyzm {
+        out.push(" ")
+        wkt_write_number(mut out, c.z, style.numbers)?
+    }
+    if style.dims == Dimensions.Xym || style.dims == Dimensions.Xyzm {
+        out.push(" ")
+        wkt_write_number(mut out, c.m, style.numbers)?
+    }
+}
+
+// What goes before part `i` of a list.
+priv fn wkt_write_mark(mut out: str, i: u64, style: WktStyle) {
+    if i == 0u64 {
+        out.push("(")
+    } else {
+        out.push(style.comma)
+    }
+}
+
+priv fn wkt_write_coords(mut out: str, coords: [Coord], style: WktStyle) fails { WktWriteError } {
+    if coords.is_empty() {
+        out.push("EMPTY")
+        return
+    }
+    for i in 0u64..coords.len() {
+        wkt_write_mark(mut out, i, style)
+        wkt_write_coord(mut out, coords[i], style)?
+    }
+    out.push(")")
+}
+
+priv fn wkt_write_lines(mut out: str, lines: [Vec<Coord>], style: WktStyle) fails { WktWriteError } {
+    if lines.is_empty() {
+        out.push("EMPTY")
+        return
+    }
+    for i in 0u64..lines.len() {
+        wkt_write_mark(mut out, i, style)
+        wkt_write_coords(mut out, lines[i].view_of(), style)?
+    }
+    out.push(")")
+}
+
+priv fn wkt_write_point(mut out: str, point: Option<Coord>, style: WktStyle) fails { WktWriteError } {
+    let .Some(coord) = point else {
+        out.push("EMPTY")
+        return
+    }
+    out.push("(")
+    wkt_write_coord(mut out, coord, style)?
+    out.push(")")
+}
+
+priv fn wkt_write_name(mut out: str, name: str, empty: bool, style: WktStyle) {
+    out.push(name)
+    out.push(style.tag)
+    if empty {
+        out.push(" ")
+    } else {
+        out.push(style.gap)
+    }
+}
+
+priv fn wkt_write_geometry(mut out: str, geom: WkbGeometry, style: WktStyle) fails { WktWriteError } {
+    match geom.shape {
+        .Point(point) => {
+            wkt_write_name(mut out, "POINT", point.is_none(), style)
+            wkt_write_point(mut out, point, style)?
+        }
+        .LineString(coords) => {
+            wkt_write_name(mut out, "LINESTRING", coords.is_empty(), style)
+            wkt_write_coords(mut out, coords.view_of(), style)?
+        }
+        .Polygon(rings) => {
+            wkt_write_name(mut out, "POLYGON", rings.is_empty(), style)
+            wkt_write_lines(mut out, rings.view_of(), style)?
+        }
+        .MultiPoint(points) => {
+            wkt_write_name(mut out, "MULTIPOINT", points.is_empty(), style)
+            if points.is_empty() {
+                out.push("EMPTY")
+                return
+            }
+            for i in 0u64..points.len() {
+                wkt_write_mark(mut out, i, style)
+                wkt_write_point(mut out, points[i], style)?
+            }
+            out.push(")")
+        }
+        .MultiLineString(lines) => {
+            wkt_write_name(mut out, "MULTILINESTRING", lines.is_empty(), style)
+            wkt_write_lines(mut out, lines.view_of(), style)?
+        }
+        .MultiPolygon(polygons) => {
+            wkt_write_name(mut out, "MULTIPOLYGON", polygons.is_empty(), style)
+            if polygons.is_empty() {
+                out.push("EMPTY")
+                return
+            }
+            for i in 0u64..polygons.len() {
+                wkt_write_mark(mut out, i, style)
+                wkt_write_lines(mut out, polygons[i].view_of(), style)?
+            }
+            out.push(")")
+        }
+        .GeometryCollection(members) => {
+            wkt_write_name(mut out, "GEOMETRYCOLLECTION", members.is_empty(), style)
+            if members.is_empty() {
+                out.push("EMPTY")
+                return
+            }
+            for i in 0u64..members.len() {
+                wkt_write_mark(mut out, i, style)
+                wkt_write_geometry(mut out, members[i], style)?
+            }
+            out.push(")")
+        }
+    }
+}
