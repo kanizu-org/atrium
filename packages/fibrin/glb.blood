@@ -1,0 +1,439 @@
+namespace fibrin
+
+// Writer for binary glTF 2.0 (ISO/IEC 12113, the `.glb` form).
+
+/// A colour as in web pages and image files: sRGB, from 0 to 255.
+@derive(Copy, Eq, Hash, Show)
+pub struct Color {
+    pub red: u8
+    pub green: u8
+    pub blue: u8
+    /// 0 can't be seen at all, 255 lets nothing through.
+    pub alpha: u8 = 255
+}
+
+/// The value of a property.
+@derive(Eq, Show)
+pub enum GlbValue {
+    Text(str)
+    /// At most 2^53 - 1 on either side of zero, so that no reader rounds it.
+    Integer(i64)
+    Number(f64)
+    Bool(bool)
+}
+
+/// One named property of a part.
+@derive(Eq, Show)
+pub struct GlbProperty {
+    pub name: str
+    pub value: GlbValue
+}
+
+/// One thing in the file, for example a room or a building.
+pub struct GlbPart {
+    pub name: str
+    /// In metres, with z up.
+    pub mesh: Mesh
+    pub color: Color
+    /// Written to the `extras` of the part's node, in this order.
+    pub properties: Vec<GlbProperty>
+}
+
+/// A finished file.
+pub struct Glb {
+    pub bytes: Vec<u8>
+    /// What was taken off all positions: add it to get the caller's coordinates back.
+    pub origin: Point3
+}
+
+/// Why `write_glb` made no file. `part` counts from 0.
+@derive(Copy, Eq, Show)
+pub enum GlbError {
+    /// There are no parts, and glTF allows no empty lists.
+    NoParts
+    /// A part has no triangles, not one normal for each position, or a triangle with a corner that
+    /// isn't there.
+    BadMesh { part: u64 }
+    /// A position isn't finite, or the parts are too far apart for 32-bit floats.
+    BadPosition { part: u64 }
+    /// The length of a normal differs from 1 by more than 0.001.
+    BadNormal { part: u64 }
+    /// A number isn't finite, or a whole number is beyond 2^53 - 1.
+    BadProperty { part: u64 }
+    /// A part has two properties of the same name.
+    DuplicateProperty { part: u64 }
+    /// The file would be longer than 4 GiB, the most that its header can state.
+    TooLarge
+}
+
+priv const GLB_MAX_INTEGER: i64 = 9007199254740991
+
+/// Bytes of one position or normal: three 32-bit floats.
+priv const GLB_POINT_SIZE: u64 = 12
+/// Bytes of one triangle: three 32-bit whole numbers.
+priv const GLB_TRIANGLE_SIZE: u64 = 12
+
+// Numbers that glTF takes over from OpenGL.
+priv const GLB_FLOAT: u64 = 5126
+priv const GLB_UNSIGNED_INT: u64 = 5125
+priv const GLB_ARRAY_BUFFER: u64 = 34962
+priv const GLB_ELEMENT_ARRAY_BUFFER: u64 = 34963
+
+/// Writes the parts as one binary glTF 2.0 file, each as a node with a mesh of its own.
+///
+/// glTF has y up, so the caller's x stays x, z becomes y, and y becomes minus z. Lengths stay in
+/// metres.
+///
+/// Positions are 32-bit floats in the file. An origin near the middle of all parts, in whole
+/// metres, is therefore taken off first. After that, rounding moves a position along each axis by
+/// at most 0.02 mm up to 500 m from the origin, and by 2 mm up to 65 km. The file holds the origin
+/// too, in the caller's axes and in metres, as `asset.extras.origin` with `x`, `y` and `height`.
+pub fn write_glb(parts: [GlbPart]) -> Glb fails { GlbError } {
+    if parts.len() == 0 { fail GlbError.NoParts }
+    for i in 0..parts.len() { check_part(parts[i], i)? }
+    let origin = middle_of(parts)
+    let bounds: Vec<GlbBounds> = Vec.with_capacity<GlbBounds>(parts.len())
+    for i in 0..parts.len() { bounds.push(bounds_of(parts[i].mesh, origin, i)?) }
+
+    let corners: u64 = 0
+    let triangles: u64 = 0
+    for part in parts {
+        corners += part.mesh.positions.len()
+        triangles += part.mesh.triangles.len()
+    }
+    let binary = 2 * corners * GLB_POINT_SIZE + triangles * GLB_TRIANGLE_SIZE
+    let _ = glb_length(0, binary)?
+
+    let json = glb_json(parts, bounds, origin, corners, triangles)
+    while json.len() % 4 != 0 { json.push_byte(' ') }
+    let length = glb_length(json.len(), binary)?
+
+    let out = std.bytes.Bytes.with_capacity(length.to_u64())
+    out.push_bytes(b"glTF")
+    out.push_u32_le(2)
+    out.push_u32_le(length)
+    out.push_u32_le(json.len().to_u32())
+    out.push_bytes(b"JSON")
+    out.push_bytes(json)
+    out.push_u32_le(binary.to_u32())
+    out.push_bytes(b"BIN\0")
+    // Everything in here is 4 bytes long, so each view starts at a multiple of 4 and the end needs
+    // no zeros.
+    for part in parts {
+        for p in part.mesh.positions { push_floats(mut out, gltf_position(p, origin)) }
+    }
+    for part in parts {
+        for p in part.mesh.normals { push_floats(mut out, gltf_direction(p)) }
+    }
+    for part in parts {
+        for t in part.mesh.triangles {
+            for corner in [t.a, t.b, t.c] { out.push_u32_le(corner.to_u32()) }
+        }
+    }
+    Glb { bytes: out.into_vec(), origin }
+}
+
+/// The length of the whole file, from the length of the JSON with its padding and of the binary part.
+priv fn glb_length(json: u64, binary: u64) -> u32 fails { GlbError } {
+    // The file's header has 12 bytes, and that of each of the two chunks 8.
+    let length = 12 + 8 + json + 8 + binary
+    if length > std.u32.MAX.to_u64() { fail GlbError.TooLarge }
+    length.to_u32()
+}
+
+priv fn check_part(part: GlbPart, i: u64) fails { GlbError } {
+    let Mesh { positions, normals, triangles } = part.mesh
+    if triangles.len() == 0 || normals.len() != positions.len() { fail GlbError.BadMesh { part: i } }
+    for t in triangles {
+        if t.a >= positions.len() || t.b >= positions.len() || t.c >= positions.len() {
+            fail GlbError.BadMesh { part: i }
+        }
+    }
+    for p in positions {
+        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() { fail GlbError.BadPosition { part: i } }
+    }
+    for n in normals {
+        let length = (n.x * n.x + n.y * n.y + n.z * n.z).sqrt()
+        // Written so that a length that isn't a number fails too.
+        if !(length > 0.999 && length < 1.001) { fail GlbError.BadNormal { part: i } }
+    }
+
+    for property in part.properties {
+        let fits = match property.value {
+            .Integer(n) => n >= -GLB_MAX_INTEGER && n <= GLB_MAX_INTEGER,
+            .Number(x) => x.is_finite(),
+            .Text(_) | .Bool(_) => true,
+        }
+        if !fits { fail GlbError.BadProperty { part: i } }
+    }
+    let names = [property.name.clone() for property in part.properties]
+    names.sort()
+    for k in 1..names.len() {
+        if names[k] == names[k - 1] { fail GlbError.DuplicateProperty { part: i } }
+    }
+}
+
+/// The middle of the box around all parts, in whole metres.
+priv fn middle_of(parts: [GlbPart]) -> Point3 {
+    let low = parts[0].mesh.positions[0]
+    let high = low
+    for part in parts {
+        for p in part.mesh.positions {
+            if p.x < low.x { low.x = p.x }
+            if p.y < low.y { low.y = p.y }
+            if p.z < low.z { low.z = p.z }
+            if p.x > high.x { high.x = p.x }
+            if p.y > high.y { high.y = p.y }
+            if p.z > high.z { high.z = p.z }
+        }
+    }
+    Point3 { x: whole_middle(low.x, high.x), y: whole_middle(low.y, high.y), z: whole_middle(low.z, high.z) }
+}
+
+priv fn whole_middle(low: f64, high: f64) -> f64 {
+    let middle = ((low + high) / 2.0).round()
+    // Without this, -0.3 would give a negative zero.
+    if middle == 0.0 { 0.0 } else { middle }
+}
+
+/// A position in the axes of glTF.
+@inline
+priv fn gltf_position(p: Point3, origin: Point3) -> [f32; 3] {
+    [(p.x - origin.x).to_f32(), (p.z - origin.z).to_f32(), (origin.y - p.y).to_f32()]
+}
+
+/// A direction in the axes of glTF.
+@inline
+priv fn gltf_direction(d: Point3) -> [f32; 3] {
+    gltf_position(d, Point3 { x: 0.0, y: 0.0, z: 0.0 })
+}
+
+@inline
+priv fn push_floats(mut out: std.bytes.Bytes, values: [f32; 3]) {
+    for v in values { out.push_u32_le(v.to_bits()) }
+}
+
+/// The smallest box around a part, as it is in the file.
+@derive(Copy)
+priv struct GlbBounds {
+    low: [f32; 3]
+    high: [f32; 3]
+}
+
+priv fn bounds_of(mesh: Mesh, origin: Point3, i: u64) -> GlbBounds fails { GlbError } {
+    let low = gltf_position(mesh.positions[0], origin)
+    let high = low
+    for point in mesh.positions {
+        let p = gltf_position(point, origin)
+        for axis in 0..3 {
+            if !p[axis].is_finite() { fail GlbError.BadPosition { part: i } }
+            if p[axis] < low[axis] { low[axis] = p[axis] }
+            if p[axis] > high[axis] { high[axis] = p[axis] }
+        }
+    }
+    GlbBounds { low, high }
+}
+
+/// The JSON part. Accessors come in threes, one three for each part: positions, normals, corners of
+/// triangles. All parts share one view of the binary part for each of these.
+priv fn glb_json(
+    parts: [GlbPart],
+    bounds: [GlbBounds],
+    origin: Point3,
+    corners: u64,
+    triangles: u64,
+) -> std.bytes.Bytes {
+    let w = std.json.Writer.new()
+    w.begin_object()
+
+    w.key("asset")
+    w.begin_object()
+    w.field_str("version", "2.0")
+    w.field_str("generator", "Atrium fibrin")
+    w.key("extras")
+    w.begin_object()
+    w.key("origin")
+    w.begin_object()
+    w.field_f64("x", origin.x)
+    w.field_f64("y", origin.y)
+    w.field_f64("height", origin.z)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.field_u64("scene", 0)
+    w.key("scenes")
+    w.begin_array()
+    w.begin_object()
+    w.key("nodes")
+    w.begin_array()
+    for i in 0..parts.len() { w.u64(i) }
+    w.end_array()
+    w.end_object()
+    w.end_array()
+
+    w.key("nodes")
+    w.begin_array()
+    for i in 0..parts.len() { write_node(mut w, parts[i], i) }
+    w.end_array()
+
+    // Parts of the same colour share a material.
+    let materials: Map<Color, u64> = Map.new<Color, u64>()
+    w.key("meshes")
+    w.begin_array()
+    for i in 0..parts.len() {
+        let color = parts[i].color
+        let material = materials.get(color) ?? materials.len()
+        if material == materials.len() { materials.insert(color, material) }
+        write_mesh(mut w, 3 * i, material)
+    }
+    w.end_array()
+
+    w.key("materials")
+    w.begin_array()
+    for color in materials.keys_view() { write_material(mut w, color) }
+    w.end_array()
+
+    w.key("accessors")
+    w.begin_array()
+    let corner: u64 = 0
+    let triangle: u64 = 0
+    for i in 0..parts.len() {
+        let mesh = parts[i].mesh
+        let offset = corner * GLB_POINT_SIZE
+        write_accessor(mut w, 0, offset, GLB_FLOAT, mesh.positions.len(), "VEC3", .Some(bounds[i]))
+        write_accessor(mut w, 1, offset, GLB_FLOAT, mesh.normals.len(), "VEC3", .None)
+        let first_index = triangle * GLB_TRIANGLE_SIZE
+        write_accessor(mut w, 2, first_index, GLB_UNSIGNED_INT, 3 * mesh.triangles.len(), "SCALAR", .None)
+        corner += mesh.positions.len()
+        triangle += mesh.triangles.len()
+    }
+    w.end_array()
+
+    let points = corners * GLB_POINT_SIZE
+    let indexes = triangles * GLB_TRIANGLE_SIZE
+    w.key("bufferViews")
+    w.begin_array()
+    write_view(mut w, 0, points, .Some(GLB_POINT_SIZE), GLB_ARRAY_BUFFER)
+    write_view(mut w, points, points, .Some(GLB_POINT_SIZE), GLB_ARRAY_BUFFER)
+    write_view(mut w, 2 * points, indexes, .None, GLB_ELEMENT_ARRAY_BUFFER)
+    w.end_array()
+
+    w.key("buffers")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("byteLength", 2 * points + indexes)
+    w.end_object()
+    w.end_array()
+
+    w.end_object()
+    w.finish_bytes()
+}
+
+priv fn write_node(mut w: std.json.Writer, part: GlbPart, mesh: u64) {
+    w.begin_object()
+    w.field_str("name", part.name)
+    w.field_u64("mesh", mesh)
+    if part.properties.len() > 0 {
+        w.key("extras")
+        w.begin_object()
+        for property in part.properties {
+            match property.value {
+                .Text(text) => w.field_str(property.name, text),
+                .Integer(n) => w.field_i64(property.name, n),
+                .Number(x) => w.field_f64(property.name, x),
+                .Bool(b) => w.field_bool(property.name, b),
+            }
+        }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+/// Writes a mesh whose accessors start at `accessor`.
+priv fn write_mesh(mut w: std.json.Writer, accessor: u64, material: u64) {
+    w.begin_object()
+    w.key("primitives")
+    w.begin_array()
+    w.begin_object()
+    w.key("attributes")
+    w.begin_object()
+    w.field_u64("POSITION", accessor)
+    w.field_u64("NORMAL", accessor + 1)
+    w.end_object()
+    w.field_u64("indices", accessor + 2)
+    w.field_u64("material", material)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+}
+
+/// Writes a matt material. Without a metallic factor of 0, glTF would take it for metal.
+priv fn write_material(mut w: std.json.Writer, color: Color) {
+    w.begin_object()
+    w.key("pbrMetallicRoughness")
+    w.begin_object()
+    w.key("baseColorFactor")
+    w.begin_array()
+    for level in [color.red, color.green, color.blue] { w.f32(linear_light(level)) }
+    w.f32((color.alpha.to_f64() / 255.0).to_f32())
+    w.end_array()
+    w.field_u64("metallicFactor", 0)
+    w.end_object()
+    if color.alpha < 255 { w.field_str("alphaMode", "BLEND") }
+    w.end_object()
+}
+
+/// The share of light, from 0 to 1, that an sRGB level stands for (IEC 61966-2-1). glTF wants
+/// colours this way.
+priv fn linear_light(level: u8) -> f32 {
+    let s = level.to_f64() / 255.0
+    let light = if s <= 0.04045 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+    light.to_f32()
+}
+
+priv fn write_accessor(
+    mut w: std.json.Writer,
+    view_index: u64,
+    offset: u64,
+    component_type: u64,
+    count: u64,
+    kind: str,
+    bounds: Option<GlbBounds>,
+) {
+    w.begin_object()
+    w.field_u64("bufferView", view_index)
+    w.field_u64("byteOffset", offset)
+    w.field_u64("componentType", component_type)
+    w.field_u64("count", count)
+    w.field_str("type", kind)
+    if bounds is .Some(b) {
+        write_bound(mut w, "min", b.low)
+        write_bound(mut w, "max", b.high)
+    }
+    w.end_object()
+}
+
+/// Writes all digits of the 32-bit floats, for readers that compare in 64 bits.
+priv fn write_bound(mut w: std.json.Writer, name: str, values: [f32; 3]) {
+    w.key(name)
+    w.begin_array()
+    for v in values { w.f64(v.to_f64()) }
+    w.end_array()
+}
+
+priv fn write_view(
+    mut w: std.json.Writer,
+    offset: u64,
+    length: u64,
+    stride: Option<u64>,
+    target: u64,
+) {
+    w.begin_object()
+    w.field_u64("buffer", 0)
+    w.field_u64("byteOffset", offset)
+    w.field_u64("byteLength", length)
+    if stride is .Some(bytes) { w.field_u64("byteStride", bytes) }
+    w.field_u64("target", target)
+    w.end_object()
+}
