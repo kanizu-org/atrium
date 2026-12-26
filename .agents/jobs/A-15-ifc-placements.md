@@ -1,9 +1,9 @@
 ---
 id: A-15
 title: plasma works out where IFC placements put things
-status: open
+status: claimed
 waits_on:
-agent:
+agent: Antigravity, 2026-12-26T03:46:03Z
 ---
 
 # A-15: Work out IFC placements
