@@ -1,0 +1,741 @@
+namespace marrow
+
+// Written by compare/cover/tasks.py. Change that file, not this one. The functions that start with
+// `accept_cover_` are in cover_acceptance_tests.blood.
+
+// On a small map. `wanted` is the one right answer.
+priv fn accept_locked_fits(
+    areas: Vec<Vec<Vec<(i32, i32)>>>,
+    locked: Vec<u64>,
+    max_gap: i64,
+    overlaps: OverlapRule,
+    wanted: Vec<Vec<Vec<(i32, i32)>>>,
+    moved: Vec<u64>,
+    listed: Vec<str>,
+) fails { CoverError } {
+    let map = accept_cover_map(areas)
+    let result = cover_clean_locked(map.points, map.ring_ends, map.area_ends, locked, CoverOptions { max_gap, overlaps })?
+    let cover = result.cover.clone()
+    let found = accept_cover_problems(cover.problems)
+    let came = AcceptCoverMap { points: cover.points.clone(), ring_ends: cover.ring_ends.clone(), area_ends: cover.area_ends.clone() }
+    let right = accept_cover_map(wanted)
+    assert came.area_ends == right.area_ends
+    for area in 0u64..areas.len() {
+        assert accept_cover_sides(came, area) == accept_cover_sides(right, area)
+    }
+    assert came.ring_ends == right.ring_ends
+    assert found == listed
+    assert result.moved == moved
+    if locked.len() == 0u64 {
+        assert cover == cover_clean(map.points, map.ring_ends, map.area_ends, CoverOptions { max_gap, overlaps })?
+    }
+}
+
+priv fn accept_locked_refused(points: Vec<(i32, i32)>, ring_ends: Vec<u64>, area_ends: Vec<u64>, locked: Vec<u64>, max_gap: i64, wanted: str) {
+    let corners = accept_cover_corners(points)
+    let found = ""
+    try {
+        let _ = cover_clean_locked(corners, ring_ends, area_ends, locked, CoverOptions { max_gap, overlaps: .First })?
+    } catch {
+        error => found = accept_cover_error(error),
+    }
+    assert found == wanted
+}
+
+// On a map where every `every`th area is locked, from `first` on: how many corners, rings, problems
+// and moved areas come out, and a digest of every number in the one right answer.
+priv fn accept_locked_fits_large(
+    map: AcceptCoverMap,
+    every: u64,
+    first: u64,
+    max_gap: i64,
+    overlaps: OverlapRule,
+    counts: Vec<u64>,
+    wanted: u64,
+) fails { CoverError } {
+    let locked: Vec<u64> = []
+    for area in 0u64..map.area_ends.len() {
+        if area % every == first { locked.push(area) }
+    }
+    let result = cover_clean_locked(map.points, map.ring_ends, map.area_ends, locked, CoverOptions { max_gap, overlaps })?
+    let found: Vec<u64> = [result.cover.points.len(), result.cover.ring_ends.len(), result.cover.problems.len(), result.moved.len()]
+    assert found == counts
+    let digest = 0u64
+    for p in result.cover.points {
+        accept_cover_digest(mut digest, p.x.to_i64())
+        accept_cover_digest(mut digest, p.y.to_i64())
+    }
+    for end in result.cover.ring_ends { accept_cover_digest(mut digest, end.to_i64()) }
+    for end in result.cover.area_ends { accept_cover_digest(mut digest, end.to_i64()) }
+    for area in result.moved { accept_cover_digest(mut digest, area.to_i64()) }
+    accept_cover_digest_problems(mut digest, result.cover.problems)
+    assert digest == wanted
+}
+
+// The same as without the word, and nothing is moved, though edges are bent.
+test "no locked areas" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (40, 13), (40, 40), (0, 40)]],
+            [[(0, -20), (30, -20), (10, 30)]],
+        ],
+        [],
+        5i64,
+        .First,
+        [
+            [[(0, 0), (4, 1), (19, 6), (40, 13), (40, 40), (0, 40)]],
+            [[(0, -20), (30, -20), (19, 6), (4, 1)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 405i64, 4i32, 1i32, [0u64]),
+        ],
+    )?
+}
+
+// The rule would give it to area 0.
+test "a locked area wins from a lower number" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (40, 0), (40, 30), (0, 30)]],
+            [[(30, 10), (60, 10), (60, 20), (30, 20)]],
+        ],
+        [1u64],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (40, 0), (40, 10), (30, 10), (30, 20), (40, 20), (40, 30), (0, 30)]],
+            [[(30, 10), (40, 10), (60, 10), (60, 20), (40, 20), (30, 20)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 200i64, 30i32, 10i32, [1u64]),
+        ],
+    )?
+}
+
+// Though the smallest should win, and one of the rooms lies half outside.
+test "a locked hall wins from the rooms in it" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (100, 0), (100, 100), (0, 100)]],
+            [[(20, 20), (80, 20), (80, 80), (20, 80)]],
+            [[(90, 40), (110, 40), (110, 60), (90, 60)]],
+        ],
+        [0u64],
+        0i64,
+        .Smallest,
+        [
+            [[(0, 0), (100, 0), (100, 40), (100, 60), (100, 100), (0, 100)]],
+            [],
+            [[(100, 40), (110, 40), (110, 60), (100, 60)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 7200i64, 20i32, 20i32, [0u64]),
+            accept_cover_problem("Overlap", [0u64, 2u64], 400i64, 90i32, 40i32, [0u64]),
+        ],
+    )?
+}
+
+// The other two still share out their own overlap by the rule.
+test "one locked area among three" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (40, 0), (40, 30), (0, 30)]],
+            [[(20, 10), (60, 10), (60, 20), (20, 20)]],
+            [[(30, -5), (70, -5), (70, 45), (30, 45)]],
+        ],
+        [1u64],
+        0i64,
+        .Largest,
+        [
+            [[(0, 0), (30, 0), (30, 10), (20, 10), (20, 20), (30, 20), (30, 30), (0, 30)]],
+            [[(20, 10), (30, 10), (40, 10), (60, 10), (60, 20), (40, 20), (30, 20), (20, 20)]],
+            [[(30, -5), (70, -5), (70, 45), (30, 45), (30, 30), (30, 20), (40, 20), (60, 20), (60, 10), (40, 10), (30, 10), (30, 0)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 200i64, 20i32, 10i32, [1u64]),
+            accept_cover_problem("Overlap", [0u64, 2u64], 200i64, 30i32, 0i32, [2u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64, 2u64], 200i64, 30i32, 10i32, [1u64]),
+            accept_cover_problem("Overlap", [0u64, 2u64], 200i64, 30i32, 20i32, [2u64]),
+            accept_cover_problem("Overlap", [1u64, 2u64], 400i64, 40i32, 10i32, [1u64]),
+        ],
+    )?
+}
+
+// Area 0 is the larger one of the two only with what it loses.
+test "surfaces are those before the locked area took its share" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (60, 0), (60, 20), (0, 20)]],
+            [[(50, 0), (90, 0), (90, 25), (50, 25)]],
+            [[(-10, -10), (30, -10), (30, 40), (-10, 40)]],
+        ],
+        [2u64],
+        0i64,
+        .Largest,
+        [
+            [[(30, 0), (50, 0), (60, 0), (60, 20), (50, 20), (30, 20)]],
+            [[(50, 20), (60, 20), (60, 0), (90, 0), (90, 25), (50, 25)]],
+            [[(-10, -10), (30, -10), (30, 0), (30, 20), (30, 40), (-10, 40)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Overlap", [0u64, 2u64], 1200i64, 0i32, 0i32, [2u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64], 400i64, 50i32, 0i32, [0u64]),
+        ],
+    )?
+}
+
+// Both keep the piece, and it is listed as not solved.
+test "two locked areas that overlap" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (40, 0), (40, 30), (0, 30)]],
+            [[(30, 10), (60, 10), (60, 20), (30, 20)]],
+        ],
+        [0u64, 1u64],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (40, 0), (40, 10), (40, 20), (40, 30), (0, 30)]],
+            [[(30, 10), (40, 10), (60, 10), (60, 20), (40, 20), (30, 20)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 200i64, 30i32, 10i32, []),
+        ],
+    )?
+}
+
+// It loses its ground to both, and where both of them lie it is named but nobody wins.
+test "two locked areas over a third one" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (100, 0), (100, 60), (0, 60)]],
+            [[(20, 10), (60, 10), (60, 40), (20, 40)]],
+            [[(50, 20), (80, 20), (80, 50), (50, 50)]],
+        ],
+        [2u64, 1u64],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (100, 0), (100, 60), (0, 60)], [(20, 10), (20, 40), (50, 40), (50, 50), (80, 50), (80, 20), (60, 20), (60, 10)]],
+            [[(20, 10), (60, 10), (60, 20), (60, 40), (50, 40), (20, 40)]],
+            [[(50, 20), (60, 20), (80, 20), (80, 50), (50, 50), (50, 40)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 2000i64, 20i32, 10i32, [1u64]),
+            accept_cover_problem("Overlap", [0u64, 1u64, 2u64], 400i64, 50i32, 20i32, []),
+            accept_cover_problem("Overlap", [0u64, 2u64], 1400i64, 50i32, 40i32, [2u64]),
+        ],
+    )?
+}
+
+// The hall comes out whole, without a hole.
+test "a locked room in a locked hall" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (100, 0), (100, 100), (0, 100)]],
+            [[(20, 20), (80, 20), (80, 80), (20, 80)]],
+            [[(40, 40), (60, 40), (60, 60), (40, 60)]],
+        ],
+        [0u64, 1u64],
+        0i64,
+        .Smallest,
+        [
+            [[(0, 0), (100, 0), (100, 100), (0, 100)]],
+            [[(20, 20), (80, 20), (80, 80), (20, 80)]],
+            [],
+        ],
+        [],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 6400i64, 20i32, 20i32, []),
+            accept_cover_problem("Overlap", [0u64, 1u64, 2u64], 800i64, 40i32, 40i32, []),
+        ],
+    )?
+}
+
+// They have all their sides in common, and a neighbour shares some.
+test "the same locked area twice" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (50, 0), (50, 50), (0, 50)]],
+            [[(50, 10), (70, 10), (70, 30), (50, 30)]],
+            [[(0, 0), (50, 0), (50, 50), (0, 50)]],
+        ],
+        [0u64, 2u64],
+        5i64,
+        .First,
+        [
+            [[(0, 0), (50, 0), (50, 10), (50, 30), (50, 50), (0, 50)]],
+            [[(50, 10), (70, 10), (70, 30), (50, 30)]],
+            [[(0, 0), (50, 0), (50, 10), (50, 30), (50, 50), (0, 50)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Overlap", [0u64, 2u64], 5000i64, 0i32, 0i32, []),
+        ],
+    )?
+}
+
+// With holes, one of them just around the end of another area.
+test "locked areas in a row that each overlap the next" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (40, 0), (40, 40), (0, 40)], [(10, 10), (30, 10), (30, 30), (10, 30)]],
+            [[(30, 5), (70, 5), (70, 35), (30, 35)]],
+            [[(60, 0), (100, 0), (100, 40), (60, 40)], [(65, 5), (95, 5), (95, 35), (65, 35)]],
+            [[(10, 15), (95, 15), (95, 20), (10, 20)]],
+        ],
+        [0u64, 1u64, 2u64, 3u64],
+        3i64,
+        .Largest,
+        [
+            [[(0, 0), (40, 0), (40, 5), (40, 15), (40, 20), (40, 35), (40, 40), (0, 40)], [(10, 10), (10, 15), (10, 20), (10, 30), (30, 30), (30, 20), (30, 15), (30, 10)]],
+            [[(30, 5), (40, 5), (60, 5), (65, 5), (70, 5), (70, 15), (70, 20), (70, 35), (65, 35), (60, 35), (40, 35), (30, 35), (30, 30), (30, 20), (30, 15), (30, 10)]],
+            [[(60, 0), (100, 0), (100, 40), (60, 40), (60, 35), (60, 20), (60, 15), (60, 5)], [(65, 5), (65, 15), (65, 20), (65, 35), (70, 35), (95, 35), (95, 20), (95, 15), (95, 5), (70, 5)]],
+            [[(10, 15), (30, 15), (40, 15), (60, 15), (65, 15), (70, 15), (95, 15), (95, 20), (70, 20), (65, 20), (60, 20), (40, 20), (30, 20), (10, 20)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 200i64, 30i32, 5i32, []),
+            accept_cover_problem("Overlap", [0u64, 1u64, 3u64], 100i64, 30i32, 15i32, []),
+            accept_cover_problem("Overlap", [0u64, 1u64], 300i64, 30i32, 20i32, []),
+            accept_cover_problem("Overlap", [1u64, 3u64], 200i64, 40i32, 15i32, []),
+            accept_cover_problem("Overlap", [1u64, 2u64], 100i64, 60i32, 5i32, []),
+            accept_cover_problem("Overlap", [1u64, 2u64, 3u64], 50i64, 60i32, 15i32, []),
+            accept_cover_problem("Overlap", [1u64, 2u64], 150i64, 60i32, 20i32, []),
+            accept_cover_problem("Overlap", [1u64, 3u64], 50i64, 65i32, 15i32, []),
+        ],
+    )?
+}
+
+// It has the longest side along it.
+test "a locked area doesn't get the gap beside it" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (200, 0), (200, 50), (0, 50)]],
+            [[(0, 54), (90, 54), (90, 94), (0, 94)]],
+            [[(90, 54), (200, 54), (200, 94), (90, 94)]],
+            [[(-10, 0), (0, 0), (0, 94), (-10, 94)]],
+            [[(200, 0), (210, 0), (210, 94), (200, 94)]],
+        ],
+        [0u64],
+        5i64,
+        .First,
+        [
+            [[(0, 0), (200, 0), (200, 50), (0, 50)]],
+            [[(0, 50), (90, 54), (90, 94), (0, 94), (0, 54)]],
+            [[(0, 50), (200, 50), (200, 54), (200, 94), (90, 94), (90, 54)]],
+            [[(-10, 0), (0, 0), (0, 50), (0, 54), (0, 94), (-10, 94)]],
+            [[(200, 0), (210, 0), (210, 94), (200, 94), (200, 54), (200, 50)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64, 3u64, 4u64], 1600i64, 0i32, 50i32, [1u64, 2u64]),
+        ],
+    )?
+}
+
+// Two areas below it get their part, and the locked one above gets none.
+test "a gap beside a locked area is shared out" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (100, 0), (100, 50), (0, 50)]],
+            [[(100, 0), (200, 0), (200, 50), (100, 50)]],
+            [[(0, 54), (200, 54), (200, 94), (0, 94)]],
+            [[(-10, 0), (0, 0), (0, 94), (-10, 94)]],
+            [[(200, 0), (210, 0), (210, 94), (200, 94)]],
+        ],
+        [2u64],
+        5i64,
+        .First,
+        [
+            [[(0, 0), (100, 0), (100, 50), (200, 54), (0, 54), (0, 50)]],
+            [[(100, 0), (200, 0), (200, 50), (200, 54), (100, 50)]],
+            [[(0, 54), (200, 54), (200, 94), (0, 94)]],
+            [[(-10, 0), (0, 0), (0, 50), (0, 54), (0, 94), (-10, 94)]],
+            [[(200, 0), (210, 0), (210, 94), (200, 94), (200, 54), (200, 50)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64, 3u64, 4u64], 1600i64, 0i32, 50i32, [0u64, 1u64]),
+        ],
+    )?
+}
+
+// A short side is enough for all of it.
+test "a gap with one area that may grow" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (200, 0), (200, 50), (0, 50)]],
+            [[(0, 54), (90, 54), (90, 94), (0, 94)]],
+            [[(90, 54), (200, 54), (200, 94), (90, 94)]],
+            [[(-10, 0), (0, 0), (0, 94), (-10, 94)]],
+            [[(200, 0), (210, 0), (210, 94), (200, 94)]],
+        ],
+        [4u64, 0u64, 1u64, 2u64],
+        5i64,
+        .First,
+        [
+            [[(0, 0), (200, 0), (200, 50), (0, 50)]],
+            [[(0, 54), (90, 54), (90, 94), (0, 94)]],
+            [[(90, 54), (200, 54), (200, 94), (90, 94)]],
+            [[(-10, 0), (0, 0), (0, 50), (200, 50), (200, 54), (90, 54), (0, 54), (0, 94), (-10, 94)]],
+            [[(200, 0), (210, 0), (210, 94), (200, 94), (200, 54), (200, 50)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64, 3u64, 4u64], 1600i64, 0i32, 50i32, [3u64]),
+        ],
+    )?
+}
+
+// It is listed all the same.
+test "a gap between locked areas only stays" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (200, 0), (200, 50), (0, 50)]],
+            [[(0, 54), (90, 54), (90, 94), (0, 94)]],
+            [[(90, 54), (200, 54), (200, 94), (90, 94)]],
+            [[(-10, 0), (0, 0), (0, 94), (-10, 94)]],
+            [[(200, 0), (210, 0), (210, 94), (200, 94)]],
+        ],
+        [0u64, 1u64, 2u64, 3u64, 4u64],
+        5i64,
+        .First,
+        [
+            [[(0, 0), (200, 0), (200, 50), (0, 50)]],
+            [[(0, 54), (90, 54), (90, 94), (0, 94)]],
+            [[(90, 54), (200, 54), (200, 94), (90, 94)]],
+            [[(-10, 0), (0, 0), (0, 50), (0, 54), (0, 94), (-10, 94)]],
+            [[(200, 0), (210, 0), (210, 94), (200, 94), (200, 54), (200, 50)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64, 3u64, 4u64], 1600i64, 0i32, 50i32, []),
+        ],
+    )?
+}
+
+// And one in its neighbour is filled.
+test "a narrow hole in a locked area stays" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (50, 0), (50, 50), (0, 50)], [(10, 10), (13, 10), (13, 40), (10, 40)]],
+            [[(50, 0), (100, 0), (100, 50), (50, 50)], [(60, 10), (63, 10), (63, 40), (60, 40)]],
+        ],
+        [0u64],
+        5i64,
+        .First,
+        [
+            [[(0, 0), (50, 0), (50, 50), (0, 50)], [(10, 10), (10, 40), (13, 40), (13, 10)]],
+            [[(50, 0), (100, 0), (100, 50), (50, 50)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Gap", [0u64], 180i64, 10i32, 10i32, []),
+            accept_cover_problem("Gap", [1u64], 180i64, 60i32, 10i32, [1u64]),
+        ],
+    )?
+}
+
+// Area 1 is named beside the gap, but the ground there belongs to area 0.
+test "a side that was lost to a locked area doesn't count" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (30, 0), (30, 30), (0, 30)]],
+            [[(10, 5), (30, 5), (30, 25), (10, 25)]],
+            [[(33, 0), (63, 0), (63, 30), (33, 30)]],
+            [[(0, 30), (63, 30), (63, 40), (0, 40)]],
+            [[(0, -10), (63, -10), (63, 0), (0, 0)]],
+        ],
+        [0u64, 2u64, 3u64, 4u64],
+        5i64,
+        .Smallest,
+        [
+            [[(0, 0), (30, 0), (30, 5), (30, 25), (30, 30), (0, 30)]],
+            [],
+            [[(33, 0), (63, 0), (63, 30), (33, 30)]],
+            [[(0, 30), (30, 30), (33, 30), (63, 30), (63, 40), (0, 40)]],
+            [[(0, -10), (63, -10), (63, 0), (33, 0), (30, 0), (0, 0)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 800i64, 10i32, 5i32, [0u64]),
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64, 3u64, 4u64], 180i64, 30i32, 0i32, []),
+        ],
+    )?
+}
+
+// Area 1 lost most of its side to area 0, and what is left wins the whole gap.
+test "a side that is left over counts" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (30, 0), (30, 30), (0, 30)]],
+            [[(10, 5), (30, 5), (30, 45), (10, 45)]],
+            [[(33, 0), (63, 0), (63, 45), (33, 45)]],
+            [[(0, 45), (63, 45), (63, 55), (0, 55)]],
+            [[(0, -10), (63, -10), (63, 0), (0, 0)]],
+        ],
+        [0u64, 2u64, 3u64, 4u64],
+        5i64,
+        .Smallest,
+        [
+            [[(0, 0), (30, 0), (30, 5), (30, 30), (10, 30), (0, 30)]],
+            [[(10, 30), (30, 30), (30, 5), (30, 0), (33, 0), (33, 45), (30, 45), (10, 45)]],
+            [[(33, 0), (63, 0), (63, 45), (33, 45)]],
+            [[(0, 45), (10, 45), (30, 45), (33, 45), (63, 45), (63, 55), (0, 55)]],
+            [[(0, -10), (63, -10), (63, 0), (33, 0), (30, 0), (0, 0)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Overlap", [0u64, 1u64], 1000i64, 10i32, 5i32, [0u64]),
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64, 3u64, 4u64], 270i64, 30i32, 0i32, [1u64]),
+        ],
+    )?
+}
+
+// A hall is locked, and the other two share the gap.
+test "a gap that touches itself beside a locked area" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (30, 0), (30, 10), (20, 10), (20, 30), (30, 30), (30, 40), (0, 40)]],
+            [[(30, 0), (60, 0), (60, 40), (30, 40), (30, 30), (40, 30), (40, 10), (30, 10)]],
+            [[(30, 10), (36, 20), (24, 20)]],
+        ],
+        [0u64],
+        14i64,
+        .First,
+        [
+            [[(0, 0), (30, 0), (30, 10), (20, 10), (20, 30), (30, 30), (30, 40), (0, 40)]],
+            [[(30, 0), (60, 0), (60, 40), (30, 40), (30, 30), (36, 20), (40, 10), (30, 10)]],
+            [[(20, 10), (30, 10), (40, 10), (36, 20), (30, 30), (20, 30)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64], 680i64, 20i32, 10i32, [1u64, 2u64]),
+        ],
+    )?
+}
+
+// Nobody gets it.
+test "a gap that touches itself between locked areas" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (30, 0), (30, 10), (20, 10), (20, 30), (30, 30), (30, 40), (0, 40)]],
+            [[(30, 0), (60, 0), (60, 40), (30, 40), (30, 30), (40, 30), (40, 10), (30, 10)]],
+            [[(30, 10), (36, 20), (24, 20)]],
+        ],
+        [1u64, 2u64, 0u64],
+        14i64,
+        .First,
+        [
+            [[(0, 0), (30, 0), (30, 10), (20, 10), (20, 30), (30, 30), (30, 40), (0, 40)]],
+            [[(30, 0), (60, 0), (60, 40), (30, 40), (30, 30), (40, 30), (40, 10), (30, 10)]],
+            [[(24, 20), (30, 10), (36, 20)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64], 680i64, 20i32, 10i32, []),
+        ],
+    )?
+}
+
+// The corner of area 1 lies half a unit beside it, so area 0 is moved and area 2 isn't.
+test "a corner that pulls a locked side" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (11, 1), (0, 20)]],
+            [[(5, 0), (11, -9), (9, 0)]],
+            [[(30, 0), (39, 0), (39, 9), (30, 9)]],
+        ],
+        [2u64, 0u64],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (5, 0), (11, 1), (0, 20)]],
+            [[(5, 0), (11, -9), (9, 0)]],
+            [[(30, 0), (39, 0), (39, 9), (30, 9)]],
+        ],
+        [0u64],
+        [
+        ],
+    )?
+}
+
+// Both are moved by their crossings, and the one with straight sides isn't.
+test "locked areas that cross between the steps" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (50, 21), (0, 40)]],
+            [[(20, -10), (33, 50), (60, 50)]],
+            [[(-20, -20), (80, -20), (80, 60), (-20, 60)]],
+        ],
+        [0u64, 1u64, 2u64],
+        0i64,
+        .Largest,
+        [
+            [[(0, 0), (24, 10), (37, 16), (50, 21), (43, 24), (28, 29), (0, 40)]],
+            [[(20, -10), (37, 16), (43, 24), (60, 50), (33, 50), (28, 29), (24, 10)]],
+            [[(-20, -20), (80, -20), (80, 60), (-20, 60)]],
+        ],
+        [0u64, 1u64],
+        [
+            accept_cover_problem("Overlap", [0u64, 2u64], 1536i64, 0i32, 0i32, []),
+            accept_cover_problem("Overlap", [1u64, 2u64], 236i64, 20i32, -10i32, []),
+            accept_cover_problem("Overlap", [0u64, 1u64, 2u64], 373i64, 24i32, 10i32, []),
+            accept_cover_problem("Overlap", [1u64, 2u64], 1042i64, 28i32, 29i32, []),
+            accept_cover_problem("Overlap", [0u64, 2u64], 74i64, 37i32, 16i32, []),
+        ],
+    )?
+}
+
+// On an upright side, a level one and a slanted one.
+test "new corners on a straight line move nothing" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (30, 0), (30, 30)]],
+            [[(10, 10), (20, 20), (0, 20)]],
+            [[(10, 0), (20, 0), (15, -9)]],
+            [[(30, 7), (40, 7), (40, 9)]],
+        ],
+        [0u64],
+        0i64,
+        .First,
+        [
+            [[(0, 0), (10, 0), (20, 0), (30, 0), (30, 7), (30, 30), (20, 20), (10, 10)]],
+            [[(0, 20), (10, 10), (20, 20)]],
+            [[(10, 0), (15, -9), (20, 0)]],
+            [[(30, 7), (40, 7), (40, 9)]],
+        ],
+        [],
+        [
+        ],
+    )?
+}
+
+// Area 0 has a spike that folds back on itself, and area 1 has a corner beside it.
+test "a bent edge that is there twice moves nothing" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (11, 1), (0, 0), (0, 20), (-20, 20), (-20, 0)]],
+            [[(5, 0), (11, -9), (9, 0)]],
+        ],
+        [0u64],
+        0i64,
+        .First,
+        [
+            [[(-20, 0), (0, 0), (0, 20), (-20, 20)]],
+            [[(5, 0), (11, -9), (9, 0)]],
+        ],
+        [],
+        [
+        ],
+    )?
+}
+
+// It is moved and has no rings left.
+test "a locked area that rounding flattens" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (10, 1), (5, 0)]],
+            [[(0, 5), (9, 5), (9, 14), (0, 14)]],
+        ],
+        [0u64, 1u64],
+        0i64,
+        .First,
+        [
+            [],
+            [[(0, 5), (9, 5), (9, 14), (0, 14)]],
+        ],
+        [0u64],
+        [
+        ],
+    )?
+}
+
+// Two gaps that are equal in all else, but area 0 lost its side along the upper one.
+test "a problem that stays comes before one that is solved" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (20, -4), (20, 4)]],
+            [[(-20, -30), (40, -30), (40, 30), (-20, 30)], [(0, 0), (20, -10), (20, 4), (10, 8)]],
+            [[(0, 0), (15, 0), (20, 4)], [(0, 0), (10, -20), (20, -10)]],
+        ],
+        [1u64, 2u64],
+        9i64,
+        .First,
+        [
+            [[(0, 0), (20, -10), (20, -4), (20, 4), (15, 0)]],
+            [[(-20, -30), (40, -30), (40, 30), (-20, 30)], [(0, 0), (10, 8), (20, 4), (20, -4), (20, -10)]],
+            [[(0, 0), (10, -20), (20, -10)], [(0, 0), (15, 0), (20, 4)]],
+        ],
+        [],
+        [
+            accept_cover_problem("Overlap", [0u64, 2u64], 60i64, 0i32, 0i32, [2u64]),
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64], 120i64, 0i32, 0i32, []),
+            accept_cover_problem("Gap", [0u64, 1u64, 2u64], 120i64, 0i32, 0i32, [0u64]),
+            accept_cover_problem("Overlap", [1u64, 2u64], 300i64, 0i32, 0i32, []),
+        ],
+    )?
+}
+
+// All three are moved, and listed once each.
+test "locked numbers in any order and more than once" {
+    accept_locked_fits(
+        [
+            [[(0, 0), (50, 21), (0, 40)]],
+            [[(20, -10), (33, 50), (60, 50)]],
+            [[(-3, 7), (70, 12), (70, 30)]],
+        ],
+        [2u64, 0u64, 2u64, 1u64, 0u64],
+        4i64,
+        .First,
+        [
+            [[(0, 0), (20, 9), (24, 10), (37, 16), (50, 21), (46, 22), (43, 24), (28, 29), (0, 40), (0, 8), (0, 7)]],
+            [[(20, -10), (33, 9), (37, 16), (40, 21), (43, 24), (60, 50), (33, 50), (28, 29), (26, 16), (24, 10), (24, 9)]],
+            [[(-3, 7), (0, 7), (20, 9), (24, 9), (33, 9), (70, 12), (70, 30), (46, 22), (40, 21), (26, 16), (0, 8)]],
+        ],
+        [0u64, 1u64, 2u64],
+        [
+            accept_cover_problem("Overlap", [0u64, 2u64], 176i64, 0i32, 7i32, []),
+            accept_cover_problem("Overlap", [1u64, 2u64], 76i64, 24i32, 9i32, []),
+            accept_cover_problem("Overlap", [0u64, 1u64, 2u64], 121i64, 24i32, 10i32, []),
+            accept_cover_problem("Overlap", [0u64, 1u64], 232i64, 26i32, 16i32, []),
+            accept_cover_problem("Overlap", [0u64, 2u64], 60i64, 37i32, 16i32, []),
+        ],
+    )?
+}
+
+// Corners off by up to 20 units.
+test "2,000 plots with every third one locked" {
+    let map = accept_cover_plots(2000i32, 2500i32, 20i32)
+    accept_locked_fits_large(map, 3u64, 1u64, 100i64, .First, [27581u64, 2035u64, 5555u64, 665u64], 18353870952370880820u64)?
+}
+
+// Errors as large as half a plot, so many locked ones overlap.
+test "400 plots on single units with every second one locked" {
+    let map = accept_cover_plots(400i32, 12i32, 6i32)
+    accept_locked_fits_large(map, 2u64, 0u64, 30i64, .Smallest, [5269u64, 448u64, 989u64, 200u64], 2533000472392492912u64)?
+}
+
+// It must not take the time of the whole map for each of them.
+test "30,000 locked plots that all overlap their neighbours" {
+    let map = accept_cover_plots(30000i32, 2500i32, 20i32)
+    accept_locked_fits_large(map, 1u64, 0u64, 100i64, .Largest, [358817u64, 30000u64, 85064u64, 29930u64], 6391075341436042365u64)?
+}
+
+// A number that no area has is the last of the errors.
+test "locked areas that aren't there" {
+    accept_locked_refused([(0, 0), (10, 0), (10, 10)], [3u64], [1u64], [1u64], 5i64, "InvalidOption")
+    accept_locked_refused([(0, 0), (10, 0), (10, 10)], [3u64], [1u64], [0u64, 18446744073709551615u64], 5i64, "InvalidOption")
+    accept_locked_refused([], [], [], [0u64], 5i64, "InvalidOption")
+    accept_locked_refused([(0, 0), (10, 0), (10, 10)], [3u64], [1u64], [0u64], -1i64, "InvalidOption")
+    accept_locked_refused([(500000001, 0), (0, 5), (0, 0)], [3u64], [1u64], [7u64], 5i64, "CoordinateOutOfRange")
+    accept_locked_refused([(0, 0), (10, 0), (10, 10)], [3u64], [2u64], [7u64], 5i64, "InvalidRings")
+}

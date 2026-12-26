@@ -1,0 +1,244 @@
+// Steps 2 and 3 of `cover_clean`: the pieces between the borders, the areas that each one is
+// inside of, and who gets the pieces that several areas claim.
+namespace marrow
+
+// The number of the endless face, which is no piece.
+priv const COVER_OUTSIDE: u64 = 0
+
+// The pieces that the borders cut the plane into. An arrow belongs to the face on its left.
+priv struct CoverFaces {
+    // For each arrow, the next one around the same face.
+    after: Vec<u64>
+    // For each arrow, the loop that it is part of.
+    loop_of: Vec<u64>
+    loops: Vec<CoverLoop>
+    faces: Vec<CoverFace>
+    // For each face, the areas that it is inside of.
+    inside: CoverLists
+}
+
+// Arrows that follow each other around a face. A face has one loop around it, and one more around
+// each group of borders that lies in it.
+@derive(Copy)
+priv struct CoverLoop {
+    // One of the arrows that leave its lowest node.
+    first: u64
+    // Above zero when it goes around its face, below when it goes around borders in it.
+    double_area: i64
+    face: u64
+}
+
+@derive(Copy)
+priv struct CoverFace {
+    double_area: i64
+    // The loop around it. `COVER_NONE` for the endless one.
+    outline: u64
+}
+
+// The face on the left of an arrow.
+priv fn cover_face_of(faces: CoverFaces, arrow: u64) -> u64 {
+    faces.loops[faces.loop_of[arrow]].face
+}
+
+// Adds the arrows of a loop, from its first one on.
+priv fn cover_push_arrows(faces: CoverFaces, number: u64, mut arrows: Vec<u64>) {
+    let first = faces.loops[number].first
+    let arrow = first
+    while true {
+        arrows.push(arrow)
+        arrow = faces.after[arrow]
+        if arrow == first { return }
+    }
+}
+
+// Orders the directions from `center` to `a` and to `b` counter-clockwise, from just after
+// straight down.
+priv fn cover_by_direction(center: CoverSpot, a: CoverSpot, b: CoverSpot) -> Ordering {
+    let left_a = a < center
+    let left_b = b < center
+    if left_a != left_b { return if left_a { .Greater } else { .Less } }
+    Ord.cmp(0i64, cover_turn(center, a, b))
+}
+
+// A loop around a group of borders, and its lowest node.
+@derive(Copy, Eq, Ord)
+priv struct CoverGroup {
+    lowest: u64
+    number: u64
+}
+
+priv fn cover_find_faces(net: CoverNet) -> CoverFaces {
+    let after = cover_arrows_after(net)
+    let loop_of = Vec.filled(after.len(), COVER_NONE)
+    let loops = cover_find_loops(net, after, mut loop_of)
+
+    // Every connected group of borders has one loop around it on the outside. The groups come from
+    // left to right, so that the one around another comes first.
+    let groups: Vec<CoverGroup> = []
+    for number in 0..loops.len() {
+        if loops[number].double_area < 0 {
+            groups.push(CoverGroup { lowest: cover_tail(net, loops[number].first), number })
+        }
+    }
+    groups.sort_unstable()
+    let arrows_below = cover_find_arrows_below(net, groups)
+
+    let faces: Vec<CoverFace> = [CoverFace { double_area: 0, outline: COVER_NONE }]
+    let inside = cover_no_lists()
+    let areas: Vec<u64> = []
+    cover_push_odd(mut inside, mut areas)
+    let waiting: Vec<u64> = []
+    for i in 0..groups.len() {
+        let group = groups[i].number
+        let below = arrows_below[i]
+        let face = if below == COVER_NONE { COVER_OUTSIDE } else { loops[loop_of[below]].face }
+        loops[group].face = face
+        faces[face].double_area += loops[group].double_area
+        waiting.push(group)
+        // Across a border, exactly the areas that it belongs to change.
+        while waiting.try_pop() is .Some(from) {
+            let first = loops[from].first
+            let arrow = first
+            while true {
+                let next = loop_of[arrow ^ 1]
+                if loops[next].face == COVER_NONE {
+                    areas.clear()
+                    for area in cover_list(inside, loops[from].face) { areas.push(area) }
+                    for area in cover_list(net.borders.areas, arrow >> 1) { areas.push(area) }
+                    cover_push_odd(mut inside, mut areas)
+                    loops[next].face = faces.len()
+                    faces.push(CoverFace { double_area: loops[next].double_area, outline: next })
+                    waiting.push(next)
+                }
+                arrow = after[arrow]
+                if arrow == first { break }
+            }
+        }
+    }
+    faces[COVER_OUTSIDE].double_area = 0
+    CoverFaces { after, loop_of, loops, faces, inside }
+}
+
+// For each arrow, the next one around the face on its left.
+priv fn cover_arrows_after(net: CoverNet) -> Vec<u64> {
+    // The arrows that leave each node, sorted by node first.
+    let count = 2 * net.borders.sides.len()
+    let ends = Vec.filled(net.nodes.len() + 1, 0u64)
+    for arrow in 0..count { ends[cover_tail(net, arrow) + 1] += 1 }
+    for i in 1..ends.len() { ends[i] += ends[i - 1] }
+    let free = ends.clone()
+    let leaving = Vec.filled(count, 0u64)
+    for arrow in 0..count {
+        let tail = cover_tail(net, arrow)
+        leaving[free[tail]] = arrow
+        free[tail] += 1
+    }
+
+    let after = Vec.filled(count, 0u64)
+    for node in 0..net.nodes.len() {
+        let from = ends[node]
+        let to = ends[node + 1]
+        if from == to { continue }
+        let center = net.nodes[node]
+        let around = leaving.slice_mut(from, to)
+        around.sort_unstable_by({ a, b =>
+            cover_by_direction(center, net.nodes[cover_head(net, a)], net.nodes[cover_head(net, b)])
+        })
+        // Whoever arrives here goes on with the next arrow clockwise.
+        let previous = leaving[to - 1]
+        for arrow in leaving[from..to] {
+            after[arrow ^ 1] = previous
+            previous = arrow
+        }
+    }
+    after
+}
+
+// Finds all loops, and fills in the number of the loop that each arrow is part of.
+priv fn cover_find_loops(net: CoverNet, after: Vec<u64>, mut loop_of: Vec<u64>) -> Vec<CoverLoop> {
+    let loops: Vec<CoverLoop> = []
+    for start in 0..after.len() {
+        if loop_of[start] != COVER_NONE { continue }
+        let origin = net.nodes[cover_tail(net, start)]
+        let first = start
+        let double_area = 0i64
+        let arrow = start
+        while loop_of[arrow] == COVER_NONE {
+            loop_of[arrow] = loops.len()
+            let tail = cover_tail(net, arrow)
+            if tail < cover_tail(net, first) { first = arrow }
+            // The sum fits in the end, even if it doesn't on the way.
+            let part = cover_turn(origin, net.nodes[tail], net.nodes[cover_head(net, arrow)])
+            double_area = double_area.wrapping_add(part)
+            arrow = after[arrow]
+        }
+        loops.push(CoverLoop { first, double_area, face: COVER_NONE })
+    }
+    loops
+}
+
+// For the lowest node of each group, an arrow of another group that has the node in the face on
+// its left. `COVER_NONE` where the node lies outside.
+priv fn cover_find_arrows_below(net: CoverNet, groups: Vec<CoverGroup>) -> Vec<u64> {
+    let finder = CoverNests { sides: [], stops: [], arrows: Vec.filled(groups.len(), COVER_NONE) }
+    // Most data hangs together.
+    if groups.len() > 1 {
+        let lines: Vec<CoverLine> = []
+        for number in 0..net.borders.sides.len() {
+            let side = net.borders.sides[number]
+            let line = CoverLine { a: net.nodes[side.low], b: net.nodes[side.high] }
+            if line.a.x < line.b.x {
+                lines.push(line)
+                finder.sides.push(number)
+            }
+        }
+        for group in groups { finder.stops.push(net.nodes[group.lowest]) }
+        let stops = finder.stops.clone()
+        cover_sweep(move lines, stops, mut finder)
+    }
+    let CoverNests { arrows, .. } = move finder
+    arrows
+}
+
+priv struct CoverNests {
+    // The side of each line.
+    sides: Vec<u64>
+    stops: Vec<CoverSpot>
+    arrows: Vec<u64>
+}
+
+impl CoverVisitor for CoverNests {
+    fn meets(mut finder: Self, line: CoverLine, along: CoverShare) {}
+
+    fn stop(mut finder: Self, order: CoverOrder, stop: u64) {
+        // Its own group doesn't get in the way, because all of it starts here or later.
+        let slot = cover_around(order, finder.stops[stop]).below
+        if slot != COVER_NONE {
+            // From the low to the high end, the upper face is on the left.
+            finder.arrows[stop] = 2 * finder.sides[order.slots[slot].line]
+        }
+    }
+}
+
+// For each face, the area that keeps it. `COVER_NONE` for gaps and the endless one.
+priv fn cover_find_owners(faces: CoverFaces, areas: u64, rule: OverlapRule) -> Vec<u64> {
+    let surface = Vec.filled(areas, 0i64)
+    for face in 0..faces.faces.len() {
+        for area in cover_list(faces.inside, face) { surface[area] += faces.faces[face].double_area }
+    }
+    let owners: Vec<u64> = Vec.with_capacity(faces.faces.len())
+    for face in 0..faces.faces.len() {
+        let owner = COVER_NONE
+        // The numbers rise, so the first one stays when two are the same.
+        for area in cover_list(faces.inside, face) {
+            let is_better = owner == COVER_NONE || match rule {
+                .First => false,
+                .Smallest => surface[area] < surface[owner],
+                .Largest => surface[area] > surface[owner],
+            }
+            if is_better { owner = area }
+        }
+        owners.push(owner)
+    }
+    owners
+}

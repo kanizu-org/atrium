@@ -45,9 +45,10 @@ def measure(language, part, step):
     for _ in range(TRIES):
         home = Path(tempfile.mkdtemp(prefix="times-"))
         folder = home / "package"
-        source = (trial.ROOT / part["package"] / part["source"]).read_text()
-        tests = [trial.ROOT / part["acceptance"], trial.ROOT / part["package"] / part["tests"]]
-        staged = trial.stage(language, part, source, tests)
+        trial.copy_package(language, part, home / "finished")
+        code = trial.code_of(part, home / "finished")
+        tests = [*(trial.tests_of(part, "acceptance") if "acceptance" in part else []), trial.ROOT / part["package"] / part["tests"]]
+        staged = trial.stage(language, part, code, tests)
         shutil.move(staged, folder)
         staged.parent.rmdir()
         env = {**os.environ, "BLOOD_CACHE_DIR": str(home / "cache")}
@@ -55,8 +56,8 @@ def measure(language, part, step):
         fresh.append(seconds(command, folder, env))
         again.append(seconds(command, folder, env))
         before, after = part["edit"]
-        assert source.count(before) == 1, before
-        (folder / part["source"]).write_text(source.replace(before, after))
+        [path] = [path for path, text in code.items() if text.count(before) == 1]
+        (folder / path).write_text(code[path].replace(before, after))
         edited.append(seconds(command, folder, env))
         shutil.rmtree(home)
     return [statistics.median(times) for times in (fresh, edited, again)]

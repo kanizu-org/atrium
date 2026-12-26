@@ -50,6 +50,19 @@ pub const MAX_GRID: i32 = 500_000_000;
 /// ring edges in one by one in a random order, and collect the triangles between the rings. Each
 /// step takes about `n log n` time whatever the shape, and every sum in it is exact.
 pub fn triangulate(points: &[GridPoint], ring_ends: &[usize]) -> Result<Vec<Triangle>, MeshError> {
+    cut(points, ring_ends, false)
+}
+
+/// Like `triangulate`, for rings that may touch themselves and each other in corners, as the border
+/// around a piece of a map does. They must not cross there, which isn't checked.
+///
+/// Where corners are in the same place, a triangle names the first of them. Never fails with
+/// `DuplicatePoint`.
+pub fn triangulate_touching(points: &[GridPoint], ring_ends: &[usize]) -> Result<Vec<Triangle>, MeshError> {
+    cut(points, ring_ends, true)
+}
+
+fn cut(points: &[GridPoint], ring_ends: &[usize], may_touch: bool) -> Result<Vec<Triangle>, MeshError> {
     check_ring_ends(points.len(), ring_ends)?;
     let fits = |c: i32| (-MAX_GRID..=MAX_GRID).contains(&c);
     if !points.iter().all(|p| fits(p.x) && fits(p.y)) {
@@ -62,16 +75,28 @@ pub fn triangulate(points: &[GridPoint], ring_ends: &[usize]) -> Result<Vec<Tria
         .map(|(source, p)| Corner { x: p.x.into(), y: p.y.into(), source })
         .collect();
     corners.sort_unstable();
-    if corners.windows(2).any(|pair| (pair[0].x, pair[0].y) == (pair[1].x, pair[1].y)) {
-        return Err(MeshError::DuplicatePoint);
-    }
     let mut place = vec![0; corners.len()];
-    for (i, c) in corners.iter().enumerate() {
-        place[c.source] = i;
+    let mut places = 0;
+    for i in 0..corners.len() {
+        let c = corners[i];
+        if places > 0 && (corners[places - 1].x, corners[places - 1].y) == (c.x, c.y) {
+            if !may_touch {
+                return Err(MeshError::DuplicatePoint);
+            }
+        } else {
+            corners[places] = c;
+            places += 1;
+        }
+        place[c.source] = places - 1;
+    }
+    corners.truncate(places);
+    // Two of them can't hold a triangle, and `join_all` needs that many.
+    if places < 3 {
+        return Err(MeshError::CrossingEdges);
     }
 
     let mut web = EdgeWeb::new(corners);
-    web.join_all(0, points.len());
+    web.join_all(0, places);
 
     let mut sides = ring_sides(&place, ring_ends);
     shuffle(&mut sides);
@@ -387,6 +412,10 @@ impl EdgeWeb {
         loop {
             let c = self.head(start);
             if c == b {
+                // Only a ring that goes back the way it came has the same side twice.
+                if self.ring[start >> 1] != NO_RING {
+                    return Err(MeshError::CrossingEdges);
+                }
                 self.ring[start >> 1] = ring;
                 return Ok(());
             }

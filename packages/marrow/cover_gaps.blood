@@ -1,0 +1,493 @@
+// Step 4 of `cover_clean`: which empty pieces are narrow gaps, and how a gap is shared out among
+// its neighbours.
+namespace marrow
+
+// How close `label_point` has to get to the largest circle, and how long it may look.
+priv const COVER_TOLERANCE: f64 = 0.25
+priv const COVER_MAX_CELLS: u64 = 100000
+
+// How often the triangles of a gap are cut in two at most, to find out how far from the border they
+// get. The second one is for each triangle.
+priv const COVER_MAX_CUTS: u64 = 10000
+priv const COVER_MORE_CUTS: u64 = 20
+
+// What rounding can add to a distance.
+priv const COVER_ROUNDING: f64 = 0.0005
+
+// An empty piece with a border on all sides.
+priv struct CoverGap {
+    face: u64
+    // The arrows around it, one ring after another, with the outline first. The gap is on their
+    // left.
+    border: Vec<u64>
+    // Where each ring ends in `border`.
+    ring_ends: Vec<u64>
+    mesh: CoverMesh
+}
+
+// A gap cut into triangles.
+//
+// The sides of the triangle `t` are `3 * t`, `3 * t + 1` and `3 * t + 2`, each from its corner to
+// the next one. After those of all triangles come the arrows of the border.
+priv struct CoverMesh {
+    // Three nodes for each triangle, counter-clockwise, the lowest one first.
+    corners: Vec<u64>
+    // For each side, the same one seen from the other side of it.
+    other_side: Vec<u64>
+}
+
+// A loop around or in an empty face. The one around it sorts before those around borders in it.
+@derive(Copy, Eq, Ord)
+priv struct CoverRim {
+    face: u64
+    is_hole: bool
+    lowest: u64
+    number: u64
+}
+
+// The gaps that are at most `max_gap` wide.
+priv fn cover_find_gaps(net: CoverNet, faces: CoverFaces, max_gap: i64) -> Vec<CoverGap> {
+    let gaps: Vec<CoverGap> = []
+    if max_gap == 0 { return gaps }
+    let rims: Vec<CoverRim> = []
+    for number in 0..faces.loops.len() {
+        let rim = faces.loops[number]
+        if rim.face != COVER_OUTSIDE && cover_list(faces.inside, rim.face).len() == 0 {
+            let lowest = cover_tail(net, rim.first)
+            rims.push(CoverRim { face: rim.face, is_hole: rim.double_area < 0, lowest, number })
+        }
+    }
+    rims.sort_unstable()
+
+    let border: Vec<u64> = []
+    let ring_ends: Vec<u64> = []
+    for i in 0..rims.len() {
+        cover_push_arrows(faces, rims[i].number, mut border)
+        ring_ends.push(border.len())
+        if i + 1 == rims.len() || rims[i + 1].face != rims[i].face {
+            // Always there: the border of a piece can be cut into triangles.
+            if cover_cut(net, border, ring_ends) is .Some(mesh) {
+                let gap = CoverGap { face: rims[i].face, border, ring_ends, mesh }
+                if cover_is_narrow(net, gap, max_gap) { gaps.push(gap) }
+            }
+            border = []
+            ring_ends = []
+        }
+    }
+    gaps
+}
+
+// The areas along the border, rising.
+priv fn cover_neighbours(net: CoverNet, gap: CoverGap) -> Vec<u64> {
+    let areas: Vec<u64> = []
+    for arrow in gap.border {
+        for area in cover_list(net.borders.areas, arrow >> 1) { areas.push(area) }
+    }
+    areas.sort_unstable()
+    areas.dedup()
+    areas
+}
+
+priv fn cover_is_narrow(net: CoverNet, gap: CoverGap, max_gap: i64) -> bool {
+    // The triangles settle it for most gaps. Without them, the search in a gap of 1 cm by 1 km
+    // would run out of cells, and the one in a gap with many corners would take long.
+    let width = max_gap.to_f64()
+    if cover_is_within(net, gap.mesh, gap.border, width / 2.0) is .Some(answer) { return answer }
+
+    let points: Vec<Point2> = gap.border.map({ arrow => cover_place(net.nodes[cover_tail(net, arrow)]) })
+    let options = LabelOptions { tolerance: COVER_TOLERANCE, max_cells: COVER_MAX_CELLS }
+    let .Ok(found) = try label_point(points, gap.ring_ends, options) else { return false }
+    // `gap` tells how much larger a circle can be. It is only above the tolerance where the search ran
+    // out of cells.
+    2.0 * (found.distance + found.gap) <= width
+        || found.gap <= COVER_TOLERANCE && 2.0 * (found.distance - COVER_ROUNDING) <= width
+}
+
+// An offer to take the triangle behind a side. The largest one stays closest to the side of the border
+// that it comes from. Otherwise one area could go on through a long gap, past all its neighbours.
+@derive(Copy, Eq, Ord)
+priv struct CoverOffer {
+    // How far the triangle reaches from there, squared, and below zero.
+    reach: i64
+    // The pair of both ends of `side` with all bits turned over, so that a lower one is larger.
+    turned_ends: u64
+    side: u64
+}
+
+priv fn cover_offer(net: CoverNet, mesh: CoverMesh, side: u64, arrow: u64) -> CoverOffer {
+    let ends = cover_mesh_side(mesh, side)
+    let reach = -cover_reach(net, mesh, side / 3, arrow)
+    CoverOffer { reach, turned_ends: cover_pair(ends.low, ends.high) ^ COVER_NONE, side }
+}
+
+// How far the farthest corner of a triangle lies from a side of the border, squared and rounded down.
+priv fn cover_reach(net: CoverNet, mesh: CoverMesh, triangle: u64, arrow: u64) -> i64 {
+    let a = net.nodes[cover_tail(net, arrow)]
+    let b = net.nodes[cover_head(net, arrow)]
+    let reach = 0i64
+    for node in mesh.corners[(3 * triangle)..(3 * triangle + 3)] {
+        reach = std.num.max(reach, cover_squared_distance(net.nodes[node], a, b))
+    }
+    reach
+}
+
+// The squared distance from `p` to the line between `a` and `b`, rounded down.
+priv fn cover_squared_distance(p: CoverSpot, a: CoverSpot, b: CoverSpot) -> i64 {
+    let length = cover_length_squared(a, b)
+    let along = (p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)
+    if along <= 0 { return cover_length_squared(a, p) }
+    if along >= length { return cover_length_squared(b, p) }
+    let area = cover_turn(a, b, p).abs().to_u64()
+    // Never `.None`: `length` isn't 0 here, and the distance is no larger than that from `a` to `p`.
+    let (squared, _) = std.u64.div_rem_wide(area.mul_wide(area), length.to_u64()) ?? (0, 0)
+    squared.to_i64()
+}
+
+// Gives the gap to its neighbours, and returns those that got some of it, rising.
+//
+// `owners` holds the area on the left of each arrow. This fills it in along the border, and adds
+// the new borders in the middle of the gap to `inner`.
+priv fn cover_share_out(
+    net: CoverNet,
+    gap: CoverGap,
+    mut owners: Vec<u64>,
+    mut inner: CoverBorders,
+) -> Vec<u64> {
+    let mesh = gap.mesh
+    let sides = mesh.corners.len()
+    let taken = Vec.filled(sides / 3, COVER_NONE)
+    // For each side, the border that its triangle can be reached from across it.
+    let offers = Vec.filled(sides, COVER_NONE)
+    let waiting = std.BinaryHeap.new<CoverOffer>()
+    for i in 0..gap.border.len() {
+        let side = mesh.other_side[sides + i]
+        offers[side] = gap.border[i]
+        waiting.push(cover_offer(net, mesh, side, gap.border[i]))
+    }
+    while waiting.pop() is .Some(offer) {
+        let triangle = offer.side / 3
+        if taken[triangle] != COVER_NONE { continue }
+        let arrow = offers[offer.side]
+        taken[triangle] = owners[arrow ^ 1]
+        for across in mesh.other_side[(3 * triangle)..(3 * triangle + 3)] {
+            if across < sides && taken[across / 3] == COVER_NONE {
+                offers[across] = arrow
+                waiting.push(cover_offer(net, mesh, across, arrow))
+            }
+        }
+    }
+
+    for i in 0..gap.border.len() { owners[gap.border[i]] = taken[mesh.other_side[sides + i] / 3] }
+    for side in 0..sides {
+        let across = mesh.other_side[side]
+        // Each side is there twice.
+        if across < side && taken[across / 3] != taken[side / 3] {
+            let both: Vec<u64> = [taken[across / 3], taken[side / 3]]
+            cover_push_side(mut inner, cover_mesh_side(mesh, side), mut both)
+        }
+    }
+    taken.sort_unstable()
+    taken.dedup()
+    taken
+}
+
+priv fn cover_length_squared(a: CoverSpot, b: CoverSpot) -> i64 {
+    (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)
+}
+
+// Cuts a gap into triangles, always the same ones for the same shape.
+priv fn cover_cut(net: CoverNet, border: Vec<u64>, ring_ends: Vec<u64>) -> Option<CoverMesh> {
+    let points: Vec<fibrin.GridPoint> = border.map({ arrow => cover_grid_point(net, cover_tail(net, arrow)) })
+    let .Ok(triangles) = try fibrin.triangulate_touching(points, ring_ends) else { return .None }
+    let corners: Vec<u64> = Vec.with_capacity(3 * triangles.len())
+    for t in triangles {
+        let a = cover_tail(net, border[t.a])
+        let b = cover_tail(net, border[t.b])
+        let c = cover_tail(net, border[t.c])
+        // The lowest one goes first.
+        if a < b && a < c {
+            corners.append_copy([a, b, c])
+        } else if b < c {
+            corners.append_copy([b, c, a])
+        } else {
+            corners.append_copy([c, a, b])
+        }
+    }
+    let mesh = cover_new_mesh(net, border, move corners)
+    if cover_settle_circles(net, mesh) is .Some(settled) {
+        return .Some(cover_new_mesh(net, border, settled.clone()))
+    }
+    .Some(move mesh)
+}
+
+priv fn cover_new_mesh(net: CoverNet, border: Vec<u64>, move corners: Vec<u64>) -> CoverMesh {
+    // Each side is there twice: from two triangles, or from a triangle and the border.
+    let count = corners.len()
+    let sides: Vec<CoverPart> = Vec.with_capacity(count + border.len())
+    for number in 0..count {
+        let next = if number % 3 == 2 { number - 2 } else { number + 1 }
+        let side = cover_side(corners[number], corners[next])
+        sides.push(CoverPart { ends: cover_pair(side.low, side.high), number })
+    }
+    for i in 0..border.len() {
+        let side = net.borders.sides[border[i] >> 1]
+        sides.push(CoverPart { ends: cover_pair(side.low, side.high), number: count + i })
+    }
+    sides.sort_unstable()
+    let other_side = Vec.filled(sides.len(), COVER_NONE)
+    for i in 0..(sides.len() / 2) {
+        let one = sides[2 * i].number
+        let other = sides[2 * i + 1].number
+        other_side[one] = other
+        other_side[other] = one
+    }
+    CoverMesh { corners: move corners, other_side }
+}
+
+// The nodes that a side of a triangle runs between.
+priv fn cover_mesh_side(mesh: CoverMesh, side: u64) -> CoverSide {
+    cover_side(mesh.corners[side], mesh.corners[if side % 3 == 2 { side - 2 } else { side + 1 }])
+}
+
+// Where more than three corners lie on a circle, `triangulate` may cut between them in any way.
+// This cuts from the lowest one to all others. `.None` when there is no such place.
+priv fn cover_settle_circles(net: CoverNet, mesh: CoverMesh) -> Option<Vec<u64>> {
+    let count = mesh.corners.len() / 3
+    let on_circle: Vec<bool> = Vec.with_capacity(3 * count)
+    for side in 0..(3 * count) { on_circle.push(cover_is_on_circle(net, mesh, side)) }
+    if !on_circle.contains(true) { return .None }
+
+    let settled: Vec<u64> = Vec.with_capacity(3 * count)
+    let done = Vec.filled(count, false)
+    let waiting: Vec<u64> = []
+    let corners: Vec<u64> = []
+    for start in 0..count {
+        if done[start] { continue }
+        done[start] = true
+        waiting.push(start)
+        corners.clear()
+        while waiting.try_pop() is .Some(triangle) {
+            for side in (3 * triangle)..(3 * triangle + 3) {
+                corners.push(mesh.corners[side])
+                if on_circle[side] {
+                    let next = mesh.other_side[side] / 3
+                    if !done[next] {
+                        done[next] = true
+                        waiting.push(next)
+                    }
+                }
+            }
+        }
+        corners.sort_unstable()
+        corners.dedup()
+        let lowest = corners[0]
+        let center = net.nodes[lowest]
+        let others = corners.slice_mut(1, corners.len())
+        others.sort_unstable_by({ a, b => Ord.cmp(0i64, cover_turn(center, net.nodes[a], net.nodes[b])) })
+        for i in 2..corners.len() {
+            settled.push(lowest)
+            settled.push(corners[i - 1])
+            settled.push(corners[i])
+        }
+    }
+    .Some(settled)
+}
+
+// Whether the triangles on both sides of a side lie on the same circle.
+priv fn cover_is_on_circle(net: CoverNet, mesh: CoverMesh, side: u64) -> bool {
+    let across = mesh.other_side[side]
+    if across >= mesh.corners.len() { return false }
+    let first = side - side % 3
+    let far = across - across % 3 + (across + 2) % 3
+    cover_share_circle(
+        net.nodes[mesh.corners[first]],
+        net.nodes[mesh.corners[first + 1]],
+        net.nodes[mesh.corners[first + 2]],
+        net.nodes[mesh.corners[far]],
+    )
+}
+
+// Whether `d` lies on the circle through `a`, `b` and `c`.
+priv fn cover_share_circle(a: CoverSpot, b: CoverSpot, c: CoverSpot, d: CoverSpot) -> bool {
+    let ax = a.x - d.x
+    let ay = a.y - d.y
+    let bx = b.x - d.x
+    let by = b.y - d.y
+    let cx = c.x - d.x
+    let cy = c.y - d.y
+    let sum = std.u64.Wide { hi: 0, lo: 0 }
+    sum = cover_add_product(sum, ax * ax + ay * ay, bx * cy - by * cx)
+    sum = cover_add_product(sum, bx * bx + by * by, cx * ay - cy * ax)
+    sum = cover_add_product(sum, cx * cx + cy * cy, ax * by - ay * bx)
+    sum.hi == 0 && sum.lo == 0
+}
+
+// Adds `size * factor` to a signed number in two halves. `size` isn't negative.
+@overflow(wrap)
+priv fn cover_add_product(sum: std.u64.Wide, size: i64, factor: i64) -> std.u64.Wide {
+    let product = size.to_u64().mul_wide(factor.to_u64())
+    // Below zero, `factor` counts as 2^64 more than it is, and that adds `size` to `hi`.
+    let too_much = if factor < 0 { size.to_u64() } else { 0u64 }
+    let lo = sum.lo + product.lo
+    let carry: u64 = if lo < product.lo { 1 } else { 0 }
+    std.u64.Wide { hi: sum.hi + product.hi + carry - too_much, lo }
+}
+
+@derive(Copy)
+priv struct CoverTriangle {
+    a: Point2
+    b: Point2
+    c: Point2
+}
+
+// Compares the largest circle in the gap with one of the radius `reach`. `.None` when the two are
+// too close to tell.
+priv fn cover_is_within(net: CoverNet, mesh: CoverMesh, border: Vec<u64>, reach: f64) -> Option<bool> {
+    let .Some(walls) = cover_walls(net, border) else { return .None }
+    // Neither answer may hang on the last digit of a float.
+    let close = reach + COVER_ROUNDING
+    let far = reach + 2.0 * COVER_ROUNDING
+    let answer: Option<bool> = .Some(true)
+    let cuts_left = COVER_MAX_CUTS + COVER_MORE_CUTS * (mesh.corners.len() / 3)
+    let waiting: Vec<CoverTriangle> = []
+    for i in 0..(mesh.corners.len() / 3) {
+        waiting.clear()
+        waiting.push(CoverTriangle {
+            a: cover_place(net.nodes[mesh.corners[3 * i]]),
+            b: cover_place(net.nodes[mesh.corners[3 * i + 1]]),
+            c: cover_place(net.nodes[mesh.corners[3 * i + 2]]),
+        })
+        // In turn, so that a wide place turns up before the cuts run out somewhere else.
+        let next = 0u64
+        while next < waiting.len() {
+            let t = waiting[next]
+            next += 1
+            let middle = Point2 { x: (t.a.x + t.b.x + t.c.x) / 3.0, y: (t.a.y + t.b.y + t.c.y) / 3.0 }
+            let near = cover_walls_near(walls, middle, far)
+            if near.len() == 0 { return .Some(false) }
+            // When its corners are close enough to one side, all of the triangle is.
+            let way = cover_way_to(walls, near[0], middle)
+            let together = CoverTogether { ab: false, bc: false, ca: false }
+            let is_close = false
+            for wall in near {
+                let other = cover_way_to(walls, wall, middle)
+                if cover_length_of(other) < cover_length_of(way) { way = other }
+                let at_a = cover_length_of(cover_way_to(walls, wall, t.a)) <= close
+                let at_b = cover_length_of(cover_way_to(walls, wall, t.b)) <= close
+                let at_c = cover_length_of(cover_way_to(walls, wall, t.c)) <= close
+                is_close = is_close || at_a && at_b && at_c
+                together.ab = together.ab || at_a && at_b
+                together.bc = together.bc || at_b && at_c
+                together.ca = together.ca || at_c && at_a
+            }
+            if is_close { continue }
+            // Straight away from the nearest side is the best place to look for a wide spot. If
+            // nothing is near it, there is no border on the way there, so it's in the gap.
+            let more = (far + COVER_ROUNDING) / cover_length_of(way) - 1.0
+            let spot = Point2 { x: middle.x + more * way.x, y: middle.y + more * way.y }
+            if more.is_finite() && cover_walls_near(walls, spot, far).len() == 0 { return .Some(false) }
+            if cuts_left == 0 {
+                // Goes on, because a wide place in another triangle still settles it.
+                answer = .None
+                break
+            }
+            cuts_left -= 1
+            cover_cut_in_two(t, together, mut waiting)
+        }
+    }
+    answer
+}
+
+priv fn cover_place(spot: CoverSpot) -> Point2 {
+    Point2 { x: spot.x.to_f64(), y: spot.y.to_f64() }
+}
+
+@inline
+priv fn cover_length_of(way: Point2) -> f64 {
+    (way.x * way.x + way.y * way.y).sqrt()
+}
+
+// The sides of a border in floats, with an index.
+priv struct CoverWalls {
+    ends: Vec<CoverWall>
+    index: BoxIndex
+}
+
+@derive(Copy)
+priv struct CoverWall {
+    a: Point2
+    b: Point2
+}
+
+// Never `.None`, because all coordinates are finite.
+priv fn cover_walls(net: CoverNet, border: Vec<u64>) -> Option<CoverWalls> {
+    let ends: Vec<CoverWall> = border.map({ arrow =>
+        CoverWall {
+            a: cover_place(net.nodes[cover_tail(net, arrow)]),
+            b: cover_place(net.nodes[cover_head(net, arrow)]),
+        }
+    })
+    let boxes: Vec<Box2> = ends.map({ wall => box_around([box_at(wall.a), box_at(wall.b)]) })
+    let .Ok(index) = try BoxIndex.build(boxes) else { return .None }
+    .Some(CoverWalls { ends, index: move index })
+}
+
+// The numbers of all sides that are at most `reach` away from `p`.
+priv fn cover_walls_near(walls: CoverWalls, p: Point2, reach: f64) -> Vec<u64> {
+    let found = walls.index.search(Box2 {
+        min_x: p.x - reach,
+        min_y: p.y - reach,
+        max_x: p.x + reach,
+        max_y: p.y + reach,
+    })
+    found.retain({ wall => cover_length_of(cover_way_to(walls, wall, p)) <= reach })
+    found
+}
+
+// The way to `p` from the nearest place on a side.
+priv fn cover_way_to(walls: CoverWalls, wall: u64, p: Point2) -> Point2 {
+    let ends = walls.ends[wall]
+    let way_x = ends.b.x - ends.a.x
+    let way_y = ends.b.y - ends.a.y
+    let x = p.x - ends.a.x
+    let y = p.y - ends.a.y
+    let part = (x * way_x + y * way_y) / (way_x * way_x + way_y * way_y)
+    let along = if part < 0.0 { 0.0 } else if part > 1.0 { 1.0 } else { part }
+    Point2 { x: x - along * way_x, y: y - along * way_y }
+}
+
+// For each side of a triangle, whether both of its ends are close to the same side of the border.
+@derive(Copy)
+priv struct CoverTogether {
+    ab: bool
+    bc: bool
+    ca: bool
+}
+
+// Cuts a triangle through the middle of one of its sides, and adds both parts to `parts`. That is
+// the longest side whose ends aren't close to the border `together`, or else the longest one.
+//
+// A long and thin triangle is close to one side of the gap here and to the other one there. This
+// cuts it along its length, where cutting the longest side would take a lot of cuts.
+priv fn cover_cut_in_two(whole: CoverTriangle, together: CoverTogether, mut parts: Vec<CoverTriangle>) {
+    let t = whole
+    let is_apart = !together.ab
+    let length = cover_distance(whole.a, whole.b)
+    let bc = cover_distance(whole.b, whole.c)
+    if !together.bc && !is_apart || !together.bc == is_apart && bc > length {
+        t = CoverTriangle { a: whole.b, b: whole.c, c: whole.a }
+        is_apart = !together.bc
+        length = bc
+    }
+    let ca = cover_distance(whole.c, whole.a)
+    if !together.ca && !is_apart || !together.ca == is_apart && ca > length {
+        t = CoverTriangle { a: whole.c, b: whole.a, c: whole.b }
+    }
+    let middle = Point2 { x: (t.a.x + t.b.x) / 2.0, y: (t.a.y + t.b.y) / 2.0 }
+    parts.push(CoverTriangle { a: t.a, b: middle, c: t.c })
+    parts.push(CoverTriangle { a: middle, b: t.b, c: t.c })
+}
+
+priv fn cover_distance(p: Point2, q: Point2) -> f64 {
+    cover_length_of(Point2 { x: q.x - p.x, y: q.y - p.y })
+}

@@ -1,0 +1,36 @@
+namespace platelet
+
+/// A file of the new set.
+pub struct NewFile {
+    /// A plain file name, without a path.
+    pub name: str
+    pub bytes: Vec<u8>
+}
+
+/// Why a set wasn't replaced or put right.
+@derive(Show)
+pub enum SaveError {
+    /// A name that isn't a plain file name.
+    InvalidName(str)
+    /// A name given twice, also when only upper and lower case differ.
+    DuplicateName(str)
+    /// Something other than a file, such as a folder or a link, has this name.
+    NotAFile(str)
+    /// Another `replace_set` or `open_set` is at work in this folder.
+    Busy
+    /// The disk is full or failed, or the folder can't be used.
+    Io(std.sys.IoError)
+}
+
+/// Puts `files` into `folder` and takes the files named in `remove` out of it, all or nothing.
+/// See SPEC.md.
+pub fn replace_set(folder: str, files: [NewFile], remove: [str]) needs { std.sys.Fs } fails { SaveError } {
+    // Not written yet.
+    fail .Busy
+}
+
+/// Puts `folder` right after a crash, a power cut or an error. Says whether it changed anything.
+pub fn open_set(folder: str) -> bool needs { std.sys.Fs } fails { SaveError } {
+    // Not written yet.
+    fail .Busy
+}

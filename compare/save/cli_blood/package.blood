@@ -1,0 +1,8 @@
+Package {
+    name: "save_cli"
+    version: "0.1.0"
+    entry: "save_cli.main"
+    deps: [
+        Dep { name: "platelet", source: .Path { path: "../../../packages/platelet" }, caps: [.Fs] }
+    ]
+}
