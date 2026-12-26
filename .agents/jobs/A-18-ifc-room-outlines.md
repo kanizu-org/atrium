@@ -1,9 +1,9 @@
 ---
 id: A-18
 title: plasma draws the outline of an IFC room seen from above
-status: waiting
+status: done
 waits_on: A-15
-agent:
+agent: Antigravity, 2026-12-26T04:46:07Z
 ---
 
 # A-18: Draw IFC room outlines
