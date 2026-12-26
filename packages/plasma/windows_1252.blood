@@ -1,0 +1,14 @@
+namespace plasma
+
+// Windows-1252, the code page of Windows for western Europe.
+
+/// The code page 1252 of Windows. It has printed signs such as `€` and `“` where ISO 8859-1 has
+/// control characters, and is the same from A0 on.
+///
+/// The bytes 81, 8D, 8F, 90 and 9D have no character.
+pub fn windows_1252() -> CodePage {
+    CodePage.from_table("Windows-1252", 0x80u8, WINDOWS_1252_SINGLE, "")
+}
+
+// The characters of the bytes 80 to FF. A space stands for a byte without a character.
+const WINDOWS_1252_SINGLE: str = "€ ‚ƒ„…†‡ˆ‰Š‹Œ Ž  ‘’“”•–—˜™š›œ žŸ\u{A0}¡¢£¤¥¦§¨©ª«¬\u{AD}®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ"

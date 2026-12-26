@@ -1,9 +1,9 @@
 ---
 id: A-41
 title: fibrin turns outlines into 3D models that any viewer opens
-status: claimed
+status: done
 waits_on:
-agent: Claude Code, 2026-12-26T10:43Z
+agent: Claude Code, 2026-12-26T10:59Z
 ---
 
 # A-41: Extrude outlines and write glTF

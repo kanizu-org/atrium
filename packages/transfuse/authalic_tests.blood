@@ -1,0 +1,70 @@
+namespace transfuse
+
+/// A cell on the ellipsoid, 1 degree by 1 degree, by its south-west corner.
+@derive(Copy)
+priv struct AreaCell {
+    lat_deg: f64
+    lon_deg: f64
+    /// From `pyproj.Geod` (PROJ 9.8.1), with 4,000 points on each side.
+    area_m2: f64
+}
+
+/// Corner `i` of a cell's outline with `side` points on each side, counter-clockwise.
+priv fn area_cell_corner(cell: AreaCell, side: u64, i: u64) -> GeoCoord {
+    let along = (i % side).to_f64() / side.to_f64()
+    let offset: (f64, f64) = match i / side {
+        0 => (0.0, along),
+        1 => (along, 1.0),
+        2 => (1.0, 1.0 - along),
+        _ => (1.0 - along, 0.0),
+    }
+    geo_2d(cell.lat_deg + offset.0, cell.lon_deg + offset.1)
+}
+
+/// Twice the signed area of the triangle between the first point of an outline and two others.
+priv fn twice_area_m2(origin: ProjectedCoord, p: ProjectedCoord, q: ProjectedCoord) -> f64 {
+    (p.x - origin.x) * (q.y - origin.y) - (q.x - origin.x) * (p.y - origin.y)
+}
+
+test "authalic latitude keeps its digits at the equator, at the poles and on a round ellipsoid" {
+    // Inverse flattening and latitude, then the sine and cosine of `beta` from EPSG's formula in 80
+    // digits.
+    let cases: [(f64, f64, f64, f64); 8] = [
+        (298.257222101, 1.0e-9, 1.73752778455069248e-11, 1.0),
+        (1.0e12, 1.0e-9, 1.74532925199200271e-11, 1.0),
+        (1.0e12, 30.0, 0.499999999999500011, 0.866025403784727366),
+        (298.257222101, 30.0, 0.498321253457643332, 0.866992461531473246),
+        (298.257222101, -60.0, -0.865053243934400085, 0.501680062548404804),
+        (298.257222101, 89.9999999, 1.0, 1.75316036787784660e-9),
+        (10.208, 70.0, 0.922849561015951725, 0.385160599922506564),
+        (2.0001, -50.0, -0.414955186254755193, 0.909841850763241977),
+    ]
+    for c in cases {
+        let (inv_f, lat_deg, sin_beta, cos_beta) = c
+        let authalic = authalic_of(Ellipsoid.new(6378137.0, inv_f) ?? { assert false; return })
+        let p = authalic_parallel(authalic, lat_deg)
+        assert (p.sin_beta / sin_beta - 1.0).abs() < 2.0e-15
+        assert (p.cos_beta / cos_beta - 1.0).abs() < 2.0e-15
+    }
+
+    // A sphere is its own authalic sphere.
+    let sphere = authalic_of(Ellipsoid.new(6371000.0, 1.0e300) ?? { assert false; return })
+    assert sphere.q_pole == 2.0
+    let p = authalic_parallel(sphere, 30.0)
+    assert (p.sin_beta - 0.5).abs() < 1.0e-15
+    assert (authalic_stretch(sphere, p) - 1.0).abs() < 1.0e-15
+}
+
+test "authalic latitude and back on ellipsoids from round to the flattest" {
+    for inv_f in [1.0e300f64, 1.0e12, 298.257222101, 10.208, 3.0, 2.1, 2.0000001] {
+        let authalic = authalic_of(Ellipsoid.new(6378137.0, inv_f) ?? { assert false; return })
+        for i in 0u64..=1800u64 {
+            let lat_deg = (i.to_f64() - 900.0) / 10.0
+            let p = authalic_parallel(authalic, lat_deg)
+            assert (authalic_latitude_deg(authalic, p.sin_beta, p.cos_beta) - lat_deg).abs() < 1.0e-12
+        }
+        assert authalic_latitude_deg(authalic, 1.0, 0.0) == 90.0
+        assert authalic_latitude_deg(authalic, -1.0, 0.0) == -90.0
+        assert authalic_latitude_deg(authalic, 0.0, 1.0) == 0.0
+    }
+}
