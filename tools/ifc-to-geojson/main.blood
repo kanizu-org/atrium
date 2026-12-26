@@ -19,6 +19,16 @@ pub enum CliError {
     Projection(str)
 }
 
+/// How to read the bytes from 80 on in the file's texts.
+@derive(Eq, Copy, Show)
+priv enum CliEncoding {
+    /// By the standard, unless the whole file shows that it was written another way.
+    Auto
+    Standard
+    Utf8
+    ShiftJis
+}
+
 priv struct CliArgs {
     show_help: bool
     input_path: Option<str>
@@ -31,10 +41,11 @@ priv struct CliArgs {
     epsg: Option<u32>
     tmerc: Option<transfuse.TransverseMercatorParams>
     similarity: Option<transfuse.Similarity2D>
+    encoding: CliEncoding
 }
 
 priv fn cli_help_text() -> str {
-    "Usage: ifc-to-geojson [OPTIONS] <INPUT.ifc>\n\nConvert IFC floors and rooms into RFC 7946 GeoJSON (WGS84 longitude, latitude).\nWrites GeoJSON to stdout (or -o FILE) and writes CRS/datum info, counts, and any\nrooms left without an outline to stderr.\n\nOptions:\n  -h, --help                 Show this help text\n  -o, --output <FILE>        Write GeoJSON to FILE instead of stdout\n  --decimals <0..15>         Coordinate decimal places (default: 9; 6 is ~10 cm)\n  --sagitta <METRES>         Max circular-arc deviation in metres (default: 0.01)\n  --epsg <CODE>              WGS84 UTM EPSG code (32601..32660 or 32701..32760)\n  --tmerc <A,INV_F,LAT0,LON0,K0,FE,FN>\n                             Transverse Mercator parameters (metres & decimal degrees):\n                             semi_major_m,inv_flattening,origin_lat,origin_lon,scale,false_e,false_n\n  --similarity <TX,TY,ROT_RAD,SCALE>\n                             Caller 2D similarity transform (project metres -> map metres);\n                             must be paired with --epsg or --tmerc\n  --rough                    Use rough IFCSITE RefLatitude/RefLongitude + TrueNorth placement\n  --site-id <ID>             STEP record #id of IFCSITE when multiple sites carry lat/lon\n  --ifc2x3-lon <east|west>   Longitude positive direction for rough placement on IFC2X3 files\n\nPositioning:\n  Without --rough or --similarity, uses the file's IFCMAPCONVERSION. WGS84 UTM codes\n  EPSG:32601-32660 and EPSG:32701-32760 are picked automatically via UtmZone.from_wgs84_epsg;\n  for any other projected grid pass --tmerc. A file without a map conversion fails and lists\n  what position records it does contain unless you pass --rough or --similarity.\n\nDatum note:\n  transfuse never shifts between datums, whereas RFC 7946 GeoJSON expects WGS84. For a grid\n  on another datum, output coordinates differ from WGS84 by the datum shift (well under a\n  metre for many modern datums, around 100 m for others such as the British National Grid).\n"
+    "Usage: ifc-to-geojson [OPTIONS] <INPUT.ifc>\n\nConvert IFC floors and rooms into RFC 7946 GeoJSON (WGS84 longitude, latitude).\nWrites GeoJSON to stdout (or -o FILE) and writes CRS/datum info, counts, and any\nrooms left without an outline to stderr.\n\nOptions:\n  -h, --help                 Show this help text\n  -o, --output <FILE>        Write GeoJSON to FILE instead of stdout\n  --decimals <0..15>         Coordinate decimal places (default: 9; 6 is ~10 cm)\n  --sagitta <METRES>         Max circular-arc deviation in metres (default: 0.01)\n  --epsg <CODE>              WGS84 UTM EPSG code (32601..32660 or 32701..32760)\n  --tmerc <A,INV_F,LAT0,LON0,K0,FE,FN>\n                             Transverse Mercator parameters (metres & decimal degrees):\n                             semi_major_m,inv_flattening,origin_lat,origin_lon,scale,false_e,false_n\n  --similarity <TX,TY,ROT_RAD,SCALE>\n                             Caller 2D similarity transform (project metres -> map metres);\n                             must be paired with --epsg or --tmerc\n  --rough                    Use rough IFCSITE RefLatitude/RefLongitude + TrueNorth placement\n  --site-id <ID>             STEP record #id of IFCSITE when multiple sites carry lat/lon\n  --ifc2x3-lon <east|west>   Longitude positive direction for rough placement on IFC2X3 files\n  --encoding <auto|standard|utf-8|shift-jis>\n                             How names with letters beyond ASCII were written (default: auto)\n\nPositioning:\n  Without --rough or --similarity, uses the file's IFCMAPCONVERSION. WGS84 UTM codes\n  EPSG:32601-32660 and EPSG:32701-32760 are picked automatically via UtmZone.from_wgs84_epsg;\n  for any other projected grid pass --tmerc. A file without a map conversion fails and lists\n  what position records it does contain unless you pass --rough or --similarity.\n\nNames:\n  Some programs write names in the wrong encoding, so that they come out garbled. With auto,\n  names are read as UTF-8 or Shift-JIS only where the whole file shows that it was written\n  that way, and stderr says so. standard turns this off. utf-8 and shift-jis read every name\n  in that encoding if it can be read in it.\n\nDatum note:\n  transfuse never shifts between datums, whereas RFC 7946 GeoJSON expects WGS84. For a grid\n  on another datum, output coordinates differ from WGS84 by the datum shift (well under a\n  metre for many modern datums, around 100 m for others such as the British National Grid).\n"
 }
 
 priv fn cli_parse_csv_f64s(raw: str, expected: u64, flag: str) -> Vec<f64> fails { CliError } {
@@ -69,6 +80,7 @@ priv fn cli_parse_args(argv: [str]) -> CliArgs fails { CliError } {
     let epsg: Option<u32> = .None
     let tmerc: Option<transfuse.TransverseMercatorParams> = .None
     let similarity: Option<transfuse.Similarity2D> = .None
+    let encoding = CliEncoding.Auto
 
     let i = 0u64
     let n = argv.len()
@@ -136,6 +148,23 @@ priv fn cli_parse_args(argv: [str]) -> CliArgs fails { CliError } {
                 ifc2x3_lon = .Some(atrium.Ifc2x3LongitudeSign.WestPositive)
             } else {
                 fail CliError.Usage("--ifc2x3-lon must be 'east' or 'west', got '${v}'")
+            }
+            i += 2u64
+        } else if arg == "--encoding" {
+            if i + 1u64 >= n {
+                fail CliError.Usage("--encoding requires auto, standard, utf-8 or shift-jis")
+            }
+            let v = argv[i + 1u64]
+            encoding = if v == "auto" {
+                CliEncoding.Auto
+            } else if v == "standard" {
+                CliEncoding.Standard
+            } else if v == "utf-8" {
+                CliEncoding.Utf8
+            } else if v == "shift-jis" {
+                CliEncoding.ShiftJis
+            } else {
+                fail CliError.Usage("--encoding must be auto, standard, utf-8 or shift-jis, got '${v}'")
             }
             i += 2u64
         } else if arg == "--epsg" {
@@ -224,6 +253,7 @@ priv fn cli_parse_args(argv: [str]) -> CliArgs fails { CliError } {
         epsg,
         tmerc,
         similarity,
+        encoding,
     }
 }
 
@@ -336,8 +366,59 @@ priv fn cli_resolve_position(
     atrium.PositionSource.MapConversion { projection: proj }
 }
 
-/// Reads the file. If a text in it is damaged, reads what can be read and warns about the rest.
-priv fn cli_read_step(bytes: [u8]) -> plasma.StepFile needs { std.sys.Stdio } fails { CliError } {
+/// Reads the file, with its texts in the encoding that they were written in. If a text is damaged,
+/// reads what can be read and warns about the rest.
+priv fn cli_read_step(bytes: [u8], encoding: CliEncoding) -> plasma.StepFile needs { std.sys.Stdio } fails { CliError } {
+    let recoded: Vec<u8> = []
+    if cli_recode(bytes, encoding) is .Some(recoding) {
+        std.sys.Stdio.eprintln(recoding.note)
+        recoded = recoding.bytes.clone()
+    }
+    if recoded.len() > 0u64 { cli_read_repaired(recoded.view_of())? } else { cli_read_repaired(bytes)? }
+}
+
+priv struct CliRecoding {
+    bytes: Vec<u8>
+    note: str
+}
+
+/// The file with its texts in UTF-8 and a line for the user about it. Without bytes the file stays
+/// as it is, and `.None` says that there's nothing to tell either.
+priv fn cli_recode(bytes: [u8], choice: CliEncoding) -> Option<CliRecoding> {
+    let candidates: Vec<plasma.TextEncoding> = match choice {
+        CliEncoding.Standard => return .None,
+        CliEncoding.Utf8 => [plasma.TextEncoding.Utf8],
+        CliEncoding.ShiftJis => [plasma.TextEncoding.Page(plasma.shift_jis())],
+        CliEncoding.Auto => [plasma.TextEncoding.Utf8, plasma.TextEncoding.Page(plasma.shift_jis())],
+    }
+    let auto = choice == CliEncoding.Auto
+    let pick = 0u64
+    if auto {
+        let check = plasma.check_step_encoding(bytes, candidates)
+        pick = check.found ?? {
+            if check.garbled_texts == 0u64 {
+                return .None
+            }
+            return .Some(CliRecoding {
+                bytes: [],
+                note: "warning: ${check.garbled_texts} text(s) in the file have codes that are no letters, and it isn't clear what they were; if names look wrong, try --encoding utf-8 or --encoding shift-jis",
+            })
+        }
+    }
+    let name = candidates[pick].name()
+    let recoding = plasma.recode_step_texts(bytes, candidates[pick], auto)
+    let note = "encoding: ${recoding.recoded_texts} text(s) read as ${name}"
+    if auto {
+        note = "${note}, because the whole file is written that way; --encoding standard turns this off"
+    }
+    if recoding.kept_texts > 0u64 {
+        let why = if auto { "could also be Latin-1" } else { "can't be read as ${name}" }
+        note = "${note}. ${recoding.kept_texts} more ${why} and stay as they are"
+    }
+    .Some(CliRecoding { bytes: recoding.bytes, note })
+}
+
+priv fn cli_read_repaired(bytes: [u8]) -> plasma.StepFile needs { std.sys.Stdio } fails { CliError } {
     match try plasma.read_step(bytes) {
         .Ok(file) => return file,
         .Err(e) => {
@@ -352,9 +433,16 @@ priv fn cli_read_step(bytes: [u8]) -> plasma.StepFile needs { std.sys.Stdio } fa
     } catch {
         e => fail CliError.Step(e)
     }
-    std.sys.Stdio.eprintln(
-        "warning: ${repair.damaged_texts} text(s) in the file are damaged, the first at byte ${repair.first_at ?? 0u64}; \u{FFFD} stands for what can't be read"
-    )
+    if repair.restored_texts > 0u64 {
+        std.sys.Stdio.eprintln(
+            "encoding: ${repair.restored_texts} text(s) have the byte order marks that old versions of BIMserver write; they are read without them"
+        )
+    }
+    if repair.damaged_texts > 0u64 {
+        std.sys.Stdio.eprintln(
+            "warning: ${repair.damaged_texts} text(s) in the file are damaged, the first at byte ${repair.first_at ?? 0u64}; \u{FFFD} stands for what can't be read"
+        )
+    }
     file
 }
 
@@ -376,7 +464,7 @@ priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { C
         e => fail CliError.Io("failed to read '${path}': ${std.text.show(e)}")
     }
 
-    let step = cli_read_step(bytes.view_of())?
+    let step = cli_read_step(bytes.view_of(), args.encoding)?
 
     let map_pos = try {
         plasma.read_ifc_map_position(step)?

@@ -25,8 +25,9 @@ priv fn step_repair_test_text(text: [u8], damaged: u64) -> str fails { StepError
 }
 
 test "step_repair keeps what is good and marks what isn't" {
-    // Written by a program that put a byte order mark in front of each letter and one byte too few.
-    assert step_repair_test_text(b"1\\X2\\FEFF968E00\\X0\\ F", 1u64)? == "1\u{FEFF}階\u{FFFD} F"
+    // A byte order mark in front is no reason to guess. Only the whole form of old BIMservers is.
+    assert step_repair_test_text(b"1\\X2\\FEFF968E0\\X0\\ F", 1u64)? == "1\u{FEFF}階\u{FFFD} F"
+    assert step_repair_test_text(b"1\\X2\\968E00\\X0\\ F", 1u64)? == "1階\u{FFFD} F"
     // Letters of one code page without an escape: `Büro` in Latin-1, and `階` in Shift-JIS.
     assert step_repair_test_text(b"B\xFCro", 1u64)? == "B\u{FFFD}ro"
     assert step_repair_test_text(b"1\x8AK", 1u64)? == "1\u{FFFD}K"
@@ -50,7 +51,7 @@ test "step_repair leaves good texts as they are" {
     for text in good {
         let bytes = step_repair_test_file(text)
         let _ = read_step(bytes)?
-        assert repair_step_texts(bytes) == StepRepair { bytes: std.slice.to_vec(bytes), damaged_texts: 0u64, first_at: .None }
+        assert repair_step_texts(bytes) == StepRepair { bytes: std.slice.to_vec(bytes), damaged_texts: 0u64, first_at: .None, restored_texts: 0u64 }
     }
     // Small hexadecimal digits are easy to read, so they aren't damage.
     assert step_repair_test_text(b"\\X2\\968e\\X0\\\\X\\e9", 0u64)? == "階é"
@@ -93,4 +94,15 @@ test "step_repair makes every text readable" (seed: u64) {
                 || repair.bytes != bytes,
         }
     }
+}
+
+test "step_repair reads the marked characters of old BIMservers" {
+    assert step_repair_test_text(b"1\\X2\\FEFF968E00\\X0\\ F", 0u64)? == "1階 F"
+    assert step_repair_test_text(b"\\X2\\FEFF968E5BA400\\X0\\\\X2\\FEFF00E900\\X0\\", 0u64)? == "階室é"
+    // The rest of such a text can still be damaged.
+    assert step_repair_test_text(b"\\X2\\FEFF968E00\\X0\\\xFC", 1u64)? == "階\u{FFFD}"
+    let file = step_repair_test_file(b"\\X2\\FEFF968E00\\X0\\ \\X2\\FEFF5BA400\\X0\\")
+    assert repair_step_texts(file).restored_texts == 1u64
+    // This is right as it is.
+    assert step_repair_test_text(b"\\X2\\FEFF968E\\X0\\", 0u64)? == "\u{FEFF}階"
 }
