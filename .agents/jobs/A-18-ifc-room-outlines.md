@@ -1,7 +1,7 @@
 ---
 id: A-18
 title: plasma draws the outline of an IFC room seen from above
-status: claimed
+status: done
 waits_on: A-15
 agent: Antigravity, 2026-12-26T04:46:07Z
 ---

@@ -1,0 +1,1622 @@
+namespace plasma
+
+// IFC 2D room outline reader (seen from above) for footprints, extruded solids, clipped solids,
+// and mapped items (ISO 16739: IFC2X3, IFC4, IFC4X3).
+//
+// Reads an already-parsed `StepFile` using `IfcTransform` from `ifc_place.blood`, without
+// modifying `step.blood`, `lib.blood`, or `ifc_place.blood`. All coordinates and heights stay
+// in the IFC file's own project length unit, in the project's geometry context X/Y/Z axes.
+
+/// Hard upper bound on straight segments used to approximate any single circle or arc,
+/// preventing a tiny `max_arc_sagitta` on a huge radius from exhausting memory.
+pub const IFC_OUTLINE_MAX_ARC_SEGMENTS: u64 = 1024u64
+
+/// Maximum nesting depth for `IFCMAPPEDITEM`, `IFCBOOLEANCLIPPINGRESULT`, and `IFCGEOMETRICCURVESET`.
+pub const IFC_OUTLINE_MAX_DEPTH: u64 = 32u64
+
+/// A 2D point `(x, y)` in the project geometry context's horizontal plane, in the file's length unit.
+@derive(Copy, Eq, Show)
+pub struct IfcPoint2D {
+    pub x: f64
+    pub y: f64
+}
+
+/// A 2D polygon with optional holes in project X and Y, in the file's length unit.
+///
+/// - `outer` is a closed ring (`first == last`) oriented **counter-clockwise** (positive signed area).
+/// - Each ring in `holes` is a closed ring (`first == last`) oriented **clockwise** (negative signed area).
+@derive(Eq, Show)
+pub struct IfcPolygon2D {
+    pub outer: Vec<IfcPoint2D>
+    pub holes: Vec<Vec<IfcPoint2D>>
+}
+
+/// Caller-supplied options for reading an IFC room outline. Neither field has a default.
+@derive(Copy, Eq, Show)
+pub struct IfcOutlineOptions {
+    /// Maximum allowed distance (sagitta) between a circular arc and the straight segments
+    /// approximating it, in the file's own length unit. Must be finite and `> 0.0`.
+    /// Also used as the endpoint-matching tolerance when joining `IFCCOMPOSITECURVE` segments.
+    pub max_arc_sagitta: f64
+    /// Radians per project plane-angle unit (e.g. `std.f64.PI / 180.0` for degrees, `1.0` for radians),
+    /// or `.None` if the file has no `PLANEANGLEUNIT`. Required only when an `IFCTRIMMEDCURVE` on a
+    /// circle trims by parameter value; missing it then fails with `IfcOutlineErrorKind.MissingAngleUnit`.
+    pub radians_per_angle_unit: Option<f64>
+}
+
+/// Which representation produced an `IfcRoomOutline`.
+@derive(Copy, Eq, Show)
+pub enum IfcOutlineKind {
+    /// Derived from the `'FootPrint'` representation.
+    Footprint
+    /// Derived from the `'Body'` representation without clipping.
+    Body
+    /// Derived from the `'Body'` representation through `IFCBOOLEANCLIPPINGRESULT` (first operand used,
+    /// clipping half-space ignored; a clip may cut the room's side as well as its ceiling).
+    Uncut
+}
+
+/// Outlines and lowest height of an IFC room (or product shape) seen from above.
+///
+/// All coordinates and `min_z` are in the project geometry context's X/Y/Z axes and the file's
+/// own length unit. Multiple items yield multiple polygons, which may overlap (not joined here).
+@derive(Eq, Show)
+pub struct IfcRoomOutline {
+    /// Whether the outline came from `'FootPrint'`, `'Body'`, or clipped (`Uncut`) `'Body'`.
+    pub kind: IfcOutlineKind
+    /// Polygons with holes in project X and Y, each with CCW `outer` and CW `holes`.
+    pub polygons: Vec<IfcPolygon2D>
+    /// Lowest project Z coordinate over the shape, in the file's own length unit.
+    pub min_z: f64
+}
+
+/// What went wrong when extracting a room outline from an IFC shape.
+@derive(Copy, Eq, Show)
+pub enum IfcOutlineErrorKind {
+    /// `max_arc_sagitta` is non-positive/non-finite, or `radians_per_angle_unit` is `Some(<= 0 or non-finite)`.
+    InvalidOptions
+    /// `IFCPRODUCTDEFINITIONSHAPE` has no usable `'FootPrint'` or `'Body'` representation.
+    NoUsableRepresentation
+    /// An `IFCEXTRUDEDAREASOLID` does not have a horizontal profile or does not extrude along project Z.
+    TiltedShape
+    /// A parameter-trimmed `IFCCIRCLE` needed `radians_per_angle_unit`, which was `.None`.
+    MissingAngleUnit
+    /// A profile/footprint curve is not closed, or adjacent `IFCCOMPOSITECURVE` segments do not meet.
+    OpenCurve
+    /// Zero/negative depth, radius, or dimension, fewer than 3 distinct points, or zero-area ring.
+    DegenerateShape
+    /// An unsupported solid, mesh (`IFCFACETEDBREP`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, etc.),
+    /// profile, or curve (`IFCELLIPSE`, `IFCBSPLINECURVE`, etc.). `detail` holds the entity name.
+    UnsupportedEntity
+    /// An `IFCAXIS2PLACEMENT*` or `IFCMAPPEDITEM` transform failed to resolve.
+    PlacementError
+    /// A cycle or excessive nesting depth in mapped items, boolean clips, or curve sets.
+    Cycle
+    /// A `#id` reference does not point to any entity in the `StepFile`.
+    MissingRef
+    /// A `#id` reference points to an entity of the wrong IFC type or a complex multi-record entity.
+    WrongEntity
+    /// A record has fewer attributes than the IFC schema requires.
+    RecordTooShort
+    /// An attribute has the wrong STEP value kind, out-of-range 1-based index, or non-finite number.
+    UnexpectedValue
+}
+
+/// Error returned by `read_ifc_room_outline`.
+@derive(Eq, Show)
+pub struct IfcOutlineError {
+    pub kind: IfcOutlineErrorKind
+    /// STEP record number (`#id`) where the error occurred.
+    pub record_id: u64
+    /// Referenced STEP record number (`#id`) when relevant, otherwise `.None`.
+    pub target_id: Option<u64>
+    /// Entity name (for `UnsupportedEntity`, exact uppercase STEP entity name) or short explanation.
+    pub detail: str
+}
+
+/// Extracts the 2D horizontal outline(s) and lowest height of an IFC shape (`IFCPRODUCTDEFINITIONSHAPE`
+/// at `shape_id`) seen from above, placed by `placement` (`IfcTransform` from `ifc_place.blood`).
+///
+/// - Coordinates and `min_z` are in project X/Y/Z in the file's own length unit.
+/// - Prefers `'FootPrint'` if one is present and usable, otherwise falls back to `'Body'`.
+/// - Every returned polygon has a counter-clockwise `outer` ring and clockwise `holes`.
+/// - Multiple items produce multiple polygons (not joined, may overlap).
+/// - Unsupported meshes (`IFCFACETEDBREP`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, etc.),
+///   profiles, and curves fail with `IfcOutlineErrorKind.UnsupportedEntity` naming the record and entity type.
+pub fn read_ifc_room_outline(
+    file: StepFile,
+    shape_id: u64,
+    placement: IfcTransform,
+    options: IfcOutlineOptions,
+) -> IfcRoomOutline fails { IfcOutlineError } {
+    if !options.max_arc_sagitta.is_finite() || options.max_arc_sagitta <= 0.0 {
+        fail ifc_outline_err(.InvalidOptions, shape_id, "max_arc_sagitta must be finite and > 0")
+    }
+    if options.radians_per_angle_unit is .Some(rpu) {
+        if !rpu.is_finite() || rpu <= 0.0 {
+            fail ifc_outline_err(.InvalidOptions, shape_id, "radians_per_angle_unit must be finite and > 0")
+        }
+    }
+
+    let entity = file.find(shape_id) ?? {
+        fail ifc_outline_ref_err(.MissingRef, shape_id, shape_id, "IFCPRODUCTDEFINITIONSHAPE")
+    }
+    if entity.records.len() != 1u64 || entity.records[0u64].name != "IFCPRODUCTDEFINITIONSHAPE" {
+        fail ifc_outline_ref_err(.WrongEntity, shape_id, shape_id, ifc_outline_entity_label(entity))
+    }
+    let rec = entity.records[0u64]
+    if rec.values.len() < 3u64 {
+        fail ifc_outline_err(.RecordTooShort, shape_id, "IFCPRODUCTDEFINITIONSHAPE")
+    }
+    let rep_ids = ifc_outline_expect_ref_list(rec.values[2u64], shape_id, "Representations")?
+
+    let footprint_reps: Vec<u64> = []
+    let body_reps: Vec<u64> = []
+    for rid in rep_ids {
+        let rep_ent = file.find(rid) ?? {
+            fail ifc_outline_ref_err(.MissingRef, shape_id, rid, "Representations")
+        }
+        if rep_ent.records.len() != 1u64 || rep_ent.records[0u64].name != "IFCSHAPEREPRESENTATION" {
+            continue
+        }
+        let rrec = rep_ent.records[0u64]
+        if rrec.values.len() < 4u64 {
+            fail ifc_outline_err(.RecordTooShort, rid, "IFCSHAPEREPRESENTATION")
+        }
+        if rrec.values[1u64] is .Text(ident) {
+            if ifc_outline_eq_ascii_ci(ident, "footprint") {
+                footprint_reps.push(rid)
+            } else if ifc_outline_eq_ascii_ci(ident, "body") {
+                body_reps.push(rid)
+            }
+        }
+    }
+
+    // 1. Try 'FootPrint' representations first.
+    let fp_err: Option<IfcOutlineError> = .None
+    for rid in footprint_reps {
+        let res = try ifc_outline_read_footprint_rep(file, rid, placement, options)
+        match res {
+            .Ok(outline) => return outline,
+            .Err(e) => {
+                if fp_err is .None {
+                    fp_err = .Some(move e)
+                }
+            }
+        }
+    }
+
+    // 2. Otherwise try 'Body' representations.
+    let body_err: Option<IfcOutlineError> = .None
+    for rid in body_reps {
+        let res = try ifc_outline_read_body_rep(file, rid, placement, options)
+        match res {
+            .Ok(outline) => return outline,
+            .Err(e) => {
+                if body_err is .None {
+                    body_err = .Some(move e)
+                }
+            }
+        }
+    }
+
+    if body_err is .Some(e) {
+        fail e
+    }
+    if fp_err is .Some(e) {
+        fail e
+    }
+    fail ifc_outline_err(.NoUsableRepresentation, shape_id, "no FootPrint or Body representation")
+}
+
+// --- Private helpers (prefixed with `ifc_outline_` so parallel plasma jobs cannot clash) ---
+
+const IFC_OUTLINE_TILT_TOL: f64 = 1.0e-6
+const IFC_OUTLINE_EPS: f64 = 1.0e-12
+
+priv struct IfcOutlineBodyAcc {
+    polygons: Vec<IfcPolygon2D>
+    has_z: bool
+    min_z: f64
+    was_clipped: bool
+}
+
+priv struct IfcOutlineFootprintAcc {
+    rings: Vec<Vec<IfcPoint2D>>
+    has_z: bool
+    min_z: f64
+}
+
+@derive(Copy)
+priv struct IfcOutlineTrimSel {
+    point: Option<IfcVec3>
+    param: Option<f64>
+}
+
+priv fn ifc_outline_err(kind: IfcOutlineErrorKind, record_id: u64, detail: str) -> IfcOutlineError {
+    IfcOutlineError { kind, record_id, target_id: .None, detail: detail.clone() }
+}
+
+priv fn ifc_outline_ref_err(kind: IfcOutlineErrorKind, record_id: u64, target_id: u64, detail: str) -> IfcOutlineError {
+    IfcOutlineError { kind, record_id, target_id: .Some(target_id), detail: detail.clone() }
+}
+
+priv fn ifc_outline_from_place_err(e: IfcPlaceError) -> IfcOutlineError {
+    IfcOutlineError {
+        kind: .PlacementError,
+        record_id: e.record_id,
+        target_id: e.target_id,
+        detail: e.detail.clone(),
+    }
+}
+
+priv fn ifc_outline_entity_label(entity: StepEntity) -> str {
+    if entity.records.len() == 1u64 { entity.records[0u64].name.clone() } else { "complex entity" }
+}
+
+priv fn ifc_outline_eq_ascii_ci(a: str, lower_target: str) -> bool {
+    if a.len() != lower_target.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let b = a.byte(i)
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lb != lower_target.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ifc_outline_abs(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn ifc_outline_dist3(a: IfcVec3, b: IfcVec3) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+priv fn ifc_outline_dist2(a: IfcPoint2D, b: IfcPoint2D) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    (dx * dx + dy * dy).sqrt()
+}
+
+priv fn ifc_outline_xy_scale(t: IfcTransform) -> f64 {
+    let sx = (t.x_axis.x * t.x_axis.x + t.x_axis.y * t.x_axis.y).sqrt()
+    let sy = (t.y_axis.x * t.y_axis.x + t.y_axis.y * t.y_axis.y).sqrt()
+    let m = if sx > sy { sx } else { sy }
+    if m > 0.0 && m.is_finite() { m } else { 1.0 }
+}
+
+priv fn ifc_outline_expect_ref(value: StepValue, record_id: u64, attr: str) -> u64 fails { IfcOutlineError } {
+    match value {
+        .Ref(id) => id,
+        _ => fail ifc_outline_err(.UnexpectedValue, record_id, attr),
+    }
+}
+
+priv fn ifc_outline_expect_ref_list(value: StepValue, record_id: u64, attr: str) -> Vec<u64> fails { IfcOutlineError } {
+    match value {
+        .List(items) => {
+            let out = Vec.with_capacity<u64>(items.len())
+            for item in items {
+                out.push(ifc_outline_expect_ref(item, record_id, attr)?)
+            }
+            out
+        }
+        _ => fail ifc_outline_err(.UnexpectedValue, record_id, attr),
+    }
+}
+
+priv fn ifc_outline_expect_number(value: StepValue, record_id: u64, attr: str) -> f64 fails { IfcOutlineError } {
+    match value {
+        .Real(v) => {
+            if !v.is_finite() {
+                fail ifc_outline_err(.UnexpectedValue, record_id, attr)
+            }
+            v
+        }
+        .Integer(i) => i.to_f64(),
+        _ => fail ifc_outline_err(.UnexpectedValue, record_id, attr),
+    }
+}
+
+priv fn ifc_outline_expect_positive_number(value: StepValue, record_id: u64, attr: str) -> f64 fails { IfcOutlineError } {
+    let v = ifc_outline_expect_number(value, record_id, attr)?
+    if v <= 0.0 {
+        fail ifc_outline_err(.DegenerateShape, record_id, attr)
+    }
+    v
+}
+
+priv fn ifc_outline_expect_bool_enum(value: StepValue, record_id: u64, attr: str) -> bool fails { IfcOutlineError } {
+    match value {
+        .Enum(s) => {
+            if s == "T" { true } else if s == "F" { false } else {
+                fail ifc_outline_err(.UnexpectedValue, record_id, attr)
+            }
+        }
+        _ => fail ifc_outline_err(.UnexpectedValue, record_id, attr),
+    }
+}
+
+priv fn ifc_outline_read_point(file: StepFile, id: u64, referrer_id: u64) -> IfcVec3 fails { IfcOutlineError } {
+    let entity = file.find(id) ?? {
+        fail ifc_outline_ref_err(.MissingRef, referrer_id, id, "IFCCARTESIANPOINT")
+    }
+    if entity.records.len() != 1u64 || entity.records[0u64].name != "IFCCARTESIANPOINT" {
+        fail ifc_outline_ref_err(.WrongEntity, referrer_id, id, ifc_outline_entity_label(entity))
+    }
+    let rec = entity.records[0u64]
+    if rec.values.len() < 1u64 {
+        fail ifc_outline_err(.RecordTooShort, id, "IFCCARTESIANPOINT")
+    }
+    match rec.values[0u64] {
+        .List(coords) => {
+            if coords.len() != 2u64 && coords.len() != 3u64 {
+                fail ifc_outline_err(.UnexpectedValue, id, "Coordinates")
+            }
+            let x = ifc_outline_expect_number(coords[0u64], id, "Coordinates")?
+            let y = ifc_outline_expect_number(coords[1u64], id, "Coordinates")?
+            let z = if coords.len() == 3u64 {
+                ifc_outline_expect_number(coords[2u64], id, "Coordinates")?
+            } else {
+                0.0
+            }
+            IfcVec3 { x, y, z }
+        }
+        _ => fail ifc_outline_err(.UnexpectedValue, id, "Coordinates"),
+    }
+}
+
+priv fn ifc_outline_read_direction(file: StepFile, id: u64, referrer_id: u64) -> IfcVec3 fails { IfcOutlineError } {
+    let entity = file.find(id) ?? {
+        fail ifc_outline_ref_err(.MissingRef, referrer_id, id, "IFCDIRECTION")
+    }
+    if entity.records.len() != 1u64 || entity.records[0u64].name != "IFCDIRECTION" {
+        fail ifc_outline_ref_err(.WrongEntity, referrer_id, id, ifc_outline_entity_label(entity))
+    }
+    let rec = entity.records[0u64]
+    if rec.values.len() < 1u64 {
+        fail ifc_outline_err(.RecordTooShort, id, "IFCDIRECTION")
+    }
+    match rec.values[0u64] {
+        .List(ratios) => {
+            if ratios.len() != 2u64 && ratios.len() != 3u64 {
+                fail ifc_outline_err(.UnexpectedValue, id, "DirectionRatios")
+            }
+            let x = ifc_outline_expect_number(ratios[0u64], id, "DirectionRatios")?
+            let y = ifc_outline_expect_number(ratios[1u64], id, "DirectionRatios")?
+            let z = if ratios.len() == 3u64 {
+                ifc_outline_expect_number(ratios[2u64], id, "DirectionRatios")?
+            } else {
+                0.0
+            }
+            let len = (x * x + y * y + z * z).sqrt()
+            if !len.is_finite() || len == 0.0 {
+                fail ifc_outline_err(.DegenerateShape, id, "direction has zero length")
+            }
+            IfcVec3 { x: x / len, y: y / len, z: z / len }
+        }
+        _ => fail ifc_outline_err(.UnexpectedValue, id, "DirectionRatios"),
+    }
+}
+
+priv fn ifc_outline_read_opt_axis_placement(
+    file: StepFile,
+    value: StepValue,
+    record_id: u64,
+    attr: str,
+) -> IfcTransform fails { IfcOutlineError } {
+    match value {
+        .Null => IfcTransform.identity(),
+        .Ref(pid) => {
+            match try read_ifc_axis_placement(file, pid) {
+                .Ok(t) => t,
+                .Err(e) => fail ifc_outline_from_place_err(e),
+            }
+        }
+        _ => fail ifc_outline_err(.UnexpectedValue, record_id, attr),
+    }
+}
+
+// --- Arc discretization ---
+
+priv fn ifc_outline_arc_steps(radius_out: f64, sweep_abs: f64, sagitta: f64, is_full_circle: bool) -> u64 {
+    let min_steps: u64 = if is_full_circle {
+        4u64
+    } else if sweep_abs > std.f64.PI {
+        2u64
+    } else {
+        1u64
+    }
+    if radius_out <= 0.0 || !radius_out.is_finite() || sagitta >= radius_out {
+        return min_steps
+    }
+    let cos_half = 1.0 - sagitta / radius_out
+    let clamped = if cos_half < -1.0 { -1.0 } else if cos_half > 1.0 { 1.0 } else { cos_half }
+    let max_step = 2.0 * clamped.acos()
+    if !max_step.is_finite() || max_step <= 0.0 {
+        return IFC_OUTLINE_MAX_ARC_SEGMENTS
+    }
+    let raw = (sweep_abs / max_step).ceil()
+    if !raw.is_finite() || raw >= IFC_OUTLINE_MAX_ARC_SEGMENTS.to_f64() {
+        return IFC_OUTLINE_MAX_ARC_SEGMENTS
+    }
+    let n = raw.to_u64()
+    if n < min_steps { min_steps } else { n }
+}
+
+priv fn ifc_outline_wrap_pos_2pi(ang: f64) -> f64 {
+    let two_pi = 2.0 * std.f64.PI
+    let a = ang
+    while a < 0.0 {
+        a += two_pi
+    }
+    while a >= two_pi {
+        a -= two_pi
+    }
+    a
+}
+
+priv fn ifc_outline_sample_arc(
+    pos: IfcTransform,
+    radius: f64,
+    start_rad: f64,
+    sweep_rad: f64,
+    is_full_circle: bool,
+    xy_scale: f64,
+    sagitta: f64,
+) -> Vec<IfcVec3> {
+    let sweep_abs = ifc_outline_abs(sweep_rad)
+    let n = ifc_outline_arc_steps(radius * xy_scale, sweep_abs, sagitta, is_full_circle)
+    let pts = Vec.with_capacity<IfcVec3>(n + 1u64)
+    let p_start = pos.apply_point(IfcVec3 {
+        x: radius * start_rad.cos(),
+        y: radius * start_rad.sin(),
+        z: 0.0,
+    })
+    pts.push(p_start)
+    for i in 1u64..n {
+        let t = start_rad + sweep_rad * (i.to_f64() / n.to_f64())
+        pts.push(pos.apply_point(IfcVec3 {
+            x: radius * t.cos(),
+            y: radius * t.sin(),
+            z: 0.0,
+        }))
+    }
+    if is_full_circle {
+        pts.push(p_start)
+    } else {
+        let end_rad = start_rad + sweep_rad
+        pts.push(pos.apply_point(IfcVec3 {
+            x: radius * end_rad.cos(),
+            y: radius * end_rad.sin(),
+            z: 0.0,
+        }))
+    }
+    pts
+}
+
+// --- Curve sampling (returns points in the curve's own coordinate space) ---
+
+priv fn ifc_outline_sample_curve(
+    file: StepFile,
+    curve_id: u64,
+    referrer_id: u64,
+    xy_scale: f64,
+    options: IfcOutlineOptions,
+    mut visiting: Set<u64>,
+    depth: u64,
+) -> Vec<IfcVec3> fails { IfcOutlineError } {
+    if depth > IFC_OUTLINE_MAX_DEPTH || visiting.contains(curve_id) {
+        fail ifc_outline_ref_err(.Cycle, referrer_id, curve_id, "curve nesting cycle or depth limit")
+    }
+    let entity = file.find(curve_id) ?? {
+        fail ifc_outline_ref_err(.MissingRef, referrer_id, curve_id, "curve")
+    }
+    if entity.records.len() != 1u64 {
+        fail ifc_outline_ref_err(.WrongEntity, referrer_id, curve_id, "complex curve entity")
+    }
+    let rec = entity.records[0u64]
+    let _ = visiting.insert(curve_id)
+
+    let result: Vec<IfcVec3> = if rec.name == "IFCPOLYLINE" {
+        ifc_outline_sample_polyline(file, curve_id, rec)?
+    } else if rec.name == "IFCINDEXEDPOLYCURVE" {
+        ifc_outline_sample_indexed_polycurve(file, curve_id, rec, xy_scale, options)?
+    } else if rec.name == "IFCCIRCLE" {
+        ifc_outline_sample_full_circle(file, curve_id, rec, xy_scale, options)?
+    } else if rec.name == "IFCTRIMMEDCURVE" {
+        ifc_outline_sample_trimmed_curve(file, curve_id, rec, xy_scale, options)?
+    } else if rec.name == "IFCCOMPOSITECURVE" {
+        ifc_outline_sample_composite_curve(file, curve_id, rec, xy_scale, options, mut visiting, depth + 1u64)?
+    } else {
+        let _ = visiting.remove(curve_id)
+        fail ifc_outline_err(.UnsupportedEntity, curve_id, rec.name)
+    }
+
+    let _ = visiting.remove(curve_id)
+    result
+}
+
+priv fn ifc_outline_sample_polyline(
+    file: StepFile,
+    id: u64,
+    rec: StepRecord,
+) -> Vec<IfcVec3> fails { IfcOutlineError } {
+    if rec.values.len() < 1u64 {
+        fail ifc_outline_err(.RecordTooShort, id, "IFCPOLYLINE")
+    }
+    let pt_ids = ifc_outline_expect_ref_list(rec.values[0u64], id, "Points")?
+    if pt_ids.len() < 2u64 {
+        fail ifc_outline_err(.DegenerateShape, id, "IFCPOLYLINE has fewer than 2 points")
+    }
+    let out = Vec.with_capacity<IfcVec3>(pt_ids.len())
+    for pid in pt_ids {
+        out.push(ifc_outline_read_point(file, pid, id)?)
+    }
+    out
+}
+
+priv fn ifc_outline_read_point_list(file: StepFile, id: u64, referrer_id: u64) -> Vec<IfcVec3> fails { IfcOutlineError } {
+    let entity = file.find(id) ?? {
+        fail ifc_outline_ref_err(.MissingRef, referrer_id, id, "IFCCARTESIANPOINTLIST2D")
+    }
+    if entity.records.len() != 1u64 {
+        fail ifc_outline_ref_err(.WrongEntity, referrer_id, id, "complex point list")
+    }
+    let rec = entity.records[0u64]
+    if rec.name != "IFCCARTESIANPOINTLIST2D" && rec.name != "IFCCARTESIANPOINTLIST3D" {
+        fail ifc_outline_ref_err(.WrongEntity, referrer_id, id, rec.name)
+    }
+    if rec.values.len() < 1u64 {
+        fail ifc_outline_err(.RecordTooShort, id, rec.name)
+    }
+    let is_3d = rec.name == "IFCCARTESIANPOINTLIST3D"
+    match rec.values[0u64] {
+        .List(rows) => {
+            let out = Vec.with_capacity<IfcVec3>(rows.len())
+            for row in rows {
+                match row {
+                    .List(coords) => {
+                        let expected = if is_3d { 3u64 } else { 2u64 }
+                        if coords.len() != expected {
+                            fail ifc_outline_err(.UnexpectedValue, id, "CoordList")
+                        }
+                        let x = ifc_outline_expect_number(coords[0u64], id, "CoordList")?
+                        let y = ifc_outline_expect_number(coords[1u64], id, "CoordList")?
+                        let z = if is_3d { ifc_outline_expect_number(coords[2u64], id, "CoordList")? } else { 0.0 }
+                        out.push(IfcVec3 { x, y, z })
+                    }
+                    _ => fail ifc_outline_err(.UnexpectedValue, id, "CoordList"),
+                }
+            }
+            out
+        }
+        _ => fail ifc_outline_err(.UnexpectedValue, id, "CoordList"),
+    }
+}
+
+priv fn ifc_outline_read_1based_index(value: StepValue, count: u64, record_id: u64, attr: str) -> u64 fails { IfcOutlineError } {
+    match value {
+        .Integer(i) => {
+            if i < 1i64 || i.to_u64() > count {
+                fail ifc_outline_err(.UnexpectedValue, record_id, attr)
+            }
+            i.to_u64() - 1u64
+        }
+        _ => fail ifc_outline_err(.UnexpectedValue, record_id, attr),
+    }
+}
+
+priv fn ifc_outline_append_3pt_arc(
+    mut out: Vec<IfcVec3>,
+    p1: IfcVec3,
+    p2: IfcVec3,
+    p3: IfcVec3,
+    xy_scale: f64,
+    sagitta: f64,
+) {
+    let ax = p2.x - p1.x
+    let ay = p2.y - p1.y
+    let bx = p3.x - p1.x
+    let by = p3.y - p1.y
+    let cross_ab = ax * by - ay * bx
+    let len_a = (ax * ax + ay * ay).sqrt()
+    let len_b = (bx * bx + by * by).sqrt()
+    let col_scale = len_a * len_b
+
+    // Three points on one line -> straight piece.
+    if col_scale <= IFC_OUTLINE_EPS || ifc_outline_abs(cross_ab) <= 1.0e-9 * col_scale {
+        if out.len() == 0u64 {
+            out.push(p1)
+        }
+        out.push(p3)
+        return
+    }
+
+    let a2 = ax * ax + ay * ay
+    let b2 = bx * bx + by * by
+    let denom = 2.0 * cross_ab
+    let ux = (a2 * by - b2 * ay) / denom
+    let uy = (b2 * ax - a2 * bx) / denom
+    let cx = p1.x + ux
+    let cy = p1.y + uy
+    let radius = (ux * ux + uy * uy).sqrt()
+    if !radius.is_finite() || radius <= 0.0 {
+        if out.len() == 0u64 {
+            out.push(p1)
+        }
+        out.push(p3)
+        return
+    }
+
+    let ang1 = (p1.y - cy).atan2(p1.x - cx)
+    let ang3 = (p3.y - cy).atan2(p3.x - cx)
+    let sweep = if cross_ab > 0.0 {
+        ifc_outline_wrap_pos_2pi(ang3 - ang1)
+    } else {
+        -ifc_outline_wrap_pos_2pi(ang1 - ang3)
+    }
+    let n = ifc_outline_arc_steps(radius * xy_scale, ifc_outline_abs(sweep), sagitta, false)
+    if out.len() == 0u64 {
+        out.push(p1)
+    }
+    for i in 1u64..n {
+        let frac = i.to_f64() / n.to_f64()
+        let t = ang1 + sweep * frac
+        out.push(IfcVec3 {
+            x: cx + radius * t.cos(),
+            y: cy + radius * t.sin(),
+            z: p1.z + (p3.z - p1.z) * frac,
+        })
+    }
+    out.push(p3)
+}
+
+priv fn ifc_outline_sample_indexed_polycurve(
+    file: StepFile,
+    id: u64,
+    rec: StepRecord,
+    xy_scale: f64,
+    options: IfcOutlineOptions,
+) -> Vec<IfcVec3> fails { IfcOutlineError } {
+    if rec.values.len() < 1u64 {
+        fail ifc_outline_err(.RecordTooShort, id, "IFCINDEXEDPOLYCURVE")
+    }
+    let pl_id = ifc_outline_expect_ref(rec.values[0u64], id, "Points")?
+    let pts = ifc_outline_read_point_list(file, pl_id, id)?
+    if pts.len() < 2u64 {
+        fail ifc_outline_err(.DegenerateShape, id, "IFCINDEXEDPOLYCURVE has fewer than 2 points")
+    }
+
+    if rec.values.len() < 2u64 || rec.values[1u64] is .Null {
+        return pts
+    }
+
+    match rec.values[1u64] {
+        .List(segs) => {
+            if segs.len() == 0u64 {
+                return pts
+            }
+            let tol = options.max_arc_sagitta / xy_scale
+            let out: Vec<IfcVec3> = []
+            for seg in segs {
+                match seg {
+                    .Typed { name, value } => {
+                        let inner_list = match value.view_of()[0u64] {
+                            .List(idx_vals) => idx_vals,
+                            _ => fail ifc_outline_err(.UnexpectedValue, id, "Segments"),
+                        }
+                        if name == "IFCLINEINDEX" {
+                            if inner_list.len() < 2u64 {
+                                fail ifc_outline_err(.UnexpectedValue, id, "IFCLINEINDEX")
+                            }
+                            for j in 0u64..inner_list.len() {
+                                let k = ifc_outline_read_1based_index(inner_list[j], pts.len(), id, "IFCLINEINDEX")?
+                                let p = pts[k]
+                                if out.len() > 0u64 && j == 0u64 {
+                                    if ifc_outline_dist3(out[out.len() - 1u64], p) > tol {
+                                        fail ifc_outline_err(.OpenCurve, id, "IFCINDEXEDPOLYCURVE segments do not meet")
+                                    }
+                                    continue
+                                }
+                                out.push(p)
+                            }
+                        } else if name == "IFCARCINDEX" {
+                            if inner_list.len() != 3u64 {
+                                fail ifc_outline_err(.UnexpectedValue, id, "IFCARCINDEX")
+                            }
+                            let k1 = ifc_outline_read_1based_index(inner_list[0u64], pts.len(), id, "IFCARCINDEX")?
+                            let k2 = ifc_outline_read_1based_index(inner_list[1u64], pts.len(), id, "IFCARCINDEX")?
+                            let k3 = ifc_outline_read_1based_index(inner_list[2u64], pts.len(), id, "IFCARCINDEX")?
+                            let p1 = pts[k1]
+                            if out.len() > 0u64 && ifc_outline_dist3(out[out.len() - 1u64], p1) > tol {
+                                fail ifc_outline_err(.OpenCurve, id, "IFCINDEXEDPOLYCURVE segments do not meet")
+                            }
+                            ifc_outline_append_3pt_arc(mut out, p1, pts[k2], pts[k3], xy_scale, options.max_arc_sagitta)
+                        } else {
+                            fail ifc_outline_err(.UnsupportedEntity, id, name)
+                        }
+                    }
+                    _ => fail ifc_outline_err(.UnexpectedValue, id, "Segments"),
+                }
+            }
+            out
+        }
+        _ => fail ifc_outline_err(.UnexpectedValue, id, "Segments"),
+    }
+}
+
+priv fn ifc_outline_sample_full_circle(
+    file: StepFile,
+    id: u64,
+    rec: StepRecord,
+    xy_scale: f64,
+    options: IfcOutlineOptions,
+) -> Vec<IfcVec3> fails { IfcOutlineError } {
+    if rec.values.len() < 2u64 {
+        fail ifc_outline_err(.RecordTooShort, id, "IFCCIRCLE")
+    }
+    let pos_id = ifc_outline_expect_ref(rec.values[0u64], id, "Position")?
+    let pos = match try read_ifc_axis_placement(file, pos_id) {
+        .Ok(t) => t,
+        .Err(e) => fail ifc_outline_from_place_err(e),
+    }
+    let radius = ifc_outline_expect_positive_number(rec.values[1u64], id, "Radius")?
+    ifc_outline_sample_arc(pos, radius, 0.0, 2.0 * std.f64.PI, true, xy_scale, options.max_arc_sagitta)
+}
+
+priv fn ifc_outline_read_trim_sel(
+    file: StepFile,
+    value: StepValue,
+    record_id: u64,
+    attr: str,
+) -> IfcOutlineTrimSel fails { IfcOutlineError } {
+    match value {
+        .List(items) => {
+            if items.len() == 0u64 || items.len() > 2u64 {
+                fail ifc_outline_err(.UnexpectedValue, record_id, attr)
+            }
+            let pt_opt: Option<IfcVec3> = .None
+            let param_opt: Option<f64> = .None
+            for item in items {
+                match item {
+                    .Ref(pid) => {
+                        pt_opt = .Some(ifc_outline_read_point(file, pid, record_id)?)
+                    }
+                    .Typed { name, value: inner } => {
+                        if name == "IFCPARAMETERVALUE" {
+                            param_opt = .Some(ifc_outline_expect_number(inner.view_of()[0u64], record_id, attr)?)
+                        } else {
+                            fail ifc_outline_err(.UnexpectedValue, record_id, attr)
+                        }
+                    }
+                    _ => fail ifc_outline_err(.UnexpectedValue, record_id, attr),
+                }
+            }
+            IfcOutlineTrimSel { point: pt_opt, param: param_opt }
+        }
+        _ => fail ifc_outline_err(.UnexpectedValue, record_id, attr),
+    }
+}
+
+priv fn ifc_outline_circle_trim_angle(
+    sel: IfcOutlineTrimSel,
+    master_rep: str,
+    pos: IfcTransform,
+    options: IfcOutlineOptions,
+    record_id: u64,
+) -> f64 fails { IfcOutlineError } {
+    let use_param = if master_rep == "PARAMETER" {
+        sel.param is .Some(_)
+    } else if master_rep == "CARTESIAN" {
+        sel.point is .None
+    } else {
+        // UNSPECIFIED: prefer cartesian point when present so angle unit is only needed when parameter-only.
+        sel.point is .None
+    }
+
+    if use_param {
+        let param = sel.param ?? {
+            fail ifc_outline_err(.UnexpectedValue, record_id, "Trim")
+        }
+        let rpu = options.radians_per_angle_unit ?? {
+            fail ifc_outline_err(.MissingAngleUnit, record_id, "circle trimmed by parameter requires angle unit")
+        }
+        return param * rpu
+    }
+
+    let pt = sel.point ?? {
+        fail ifc_outline_err(.UnexpectedValue, record_id, "Trim")
+    }
+    let dx = pt.x - pos.origin.x
+    let dy = pt.y - pos.origin.y
+    let dz = pt.z - pos.origin.z
+    let lx = dx * pos.x_axis.x + dy * pos.x_axis.y + dz * pos.x_axis.z
+    let ly = dx * pos.y_axis.x + dy * pos.y_axis.y + dz * pos.y_axis.z
+    ly.atan2(lx)
+}
+
+priv fn ifc_outline_line_trim_point(
+    sel: IfcOutlineTrimSel,
+    master_rep: str,
+    origin: IfcVec3,
+    vec: IfcVec3,
+    record_id: u64,
+) -> IfcVec3 fails { IfcOutlineError } {
+    let use_param = if master_rep == "PARAMETER" {
+        sel.param is .Some(_)
+    } else if master_rep == "CARTESIAN" {
+        sel.point is .None
+    } else {
+        sel.point is .None
+    }
+
+    if use_param {
+        let u = sel.param ?? {
+            fail ifc_outline_err(.UnexpectedValue, record_id, "Trim")
+        }
+        return IfcVec3 {
+            x: origin.x + u * vec.x,
+            y: origin.y + u * vec.y,
+            z: origin.z + u * vec.z,
+        }
+    }
+
+    sel.point ?? {
+        fail ifc_outline_err(.UnexpectedValue, record_id, "Trim")
+    }
+}
+
+priv fn ifc_outline_sample_trimmed_curve(
+    file: StepFile,
+    id: u64,
+    rec: StepRecord,
+    xy_scale: f64,
+    options: IfcOutlineOptions,
+) -> Vec<IfcVec3> fails { IfcOutlineError } {
+    if rec.values.len() < 5u64 {
+        fail ifc_outline_err(.RecordTooShort, id, "IFCTRIMMEDCURVE")
+    }
+    let basis_id = ifc_outline_expect_ref(rec.values[0u64], id, "BasisCurve")?
+    let trim1 = ifc_outline_read_trim_sel(file, rec.values[1u64], id, "Trim1")?
+    let trim2 = ifc_outline_read_trim_sel(file, rec.values[2u64], id, "Trim2")?
+    let sense = ifc_outline_expect_bool_enum(rec.values[3u64], id, "SenseAgreement")?
+    let master_rep = match rec.values[4u64] {
+        .Enum(s) => s,
+        _ => fail ifc_outline_err(.UnexpectedValue, id, "MasterRepresentation"),
+    }
+
+    let basis_ent = file.find(basis_id) ?? {
+        fail ifc_outline_ref_err(.MissingRef, id, basis_id, "BasisCurve")
+    }
+    if basis_ent.records.len() != 1u64 {
+        fail ifc_outline_ref_err(.WrongEntity, id, basis_id, "complex BasisCurve")
+    }
+    let brec = basis_ent.records[0u64]
+
+    if brec.name == "IFCCIRCLE" {
+        if brec.values.len() < 2u64 {
+            fail ifc_outline_err(.RecordTooShort, basis_id, "IFCCIRCLE")
+        }
+        let pos_id = ifc_outline_expect_ref(brec.values[0u64], basis_id, "Position")?
+        let pos = match try read_ifc_axis_placement(file, pos_id) {
+            .Ok(t) => t,
+            .Err(e) => fail ifc_outline_from_place_err(e),
+        }
+        let radius = ifc_outline_expect_positive_number(brec.values[1u64], basis_id, "Radius")?
+        let a1 = ifc_outline_circle_trim_angle(trim1, master_rep, pos, options, id)?
+        let a2 = ifc_outline_circle_trim_angle(trim2, master_rep, pos, options, id)?
+        let two_pi = 2.0 * std.f64.PI
+        let sweep = if sense {
+            let d = ifc_outline_wrap_pos_2pi(a2 - a1)
+            if d <= 1.0e-12 || ifc_outline_abs(d - two_pi) <= 1.0e-12 { two_pi } else { d }
+        } else {
+            let d = ifc_outline_wrap_pos_2pi(a1 - a2)
+            if d <= 1.0e-12 || ifc_outline_abs(d - two_pi) <= 1.0e-12 { -two_pi } else { -d }
+        }
+        let is_full = ifc_outline_abs(ifc_outline_abs(sweep) - two_pi) <= 1.0e-12
+        return ifc_outline_sample_arc(pos, radius, a1, sweep, is_full, xy_scale, options.max_arc_sagitta)
+    }
+
+    if brec.name == "IFCLINE" {
+        if brec.values.len() < 2u64 {
+            fail ifc_outline_err(.RecordTooShort, basis_id, "IFCLINE")
+        }
+        let pnt_id = ifc_outline_expect_ref(brec.values[0u64], basis_id, "Pnt")?
+        let dir_id = ifc_outline_expect_ref(brec.values[1u64], basis_id, "Dir")?
+        let origin = ifc_outline_read_point(file, pnt_id, basis_id)?
+
+        let vec_ent = file.find(dir_id) ?? {
+            fail ifc_outline_ref_err(.MissingRef, basis_id, dir_id, "IFCVECTOR")
+        }
+        if vec_ent.records.len() != 1u64 || vec_ent.records[0u64].name != "IFCVECTOR" {
+            fail ifc_outline_ref_err(.WrongEntity, basis_id, dir_id, ifc_outline_entity_label(vec_ent))
+        }
+        let vrec = vec_ent.records[0u64]
+        if vrec.values.len() < 2u64 {
+            fail ifc_outline_err(.RecordTooShort, dir_id, "IFCVECTOR")
+        }
+        let ori_id = ifc_outline_expect_ref(vrec.values[0u64], dir_id, "Orientation")?
+        let unit_dir = ifc_outline_read_direction(file, ori_id, dir_id)?
+        let mag = ifc_outline_expect_positive_number(vrec.values[1u64], dir_id, "Magnitude")?
+        let step_vec = IfcVec3 { x: unit_dir.x * mag, y: unit_dir.y * mag, z: unit_dir.z * mag }
+
+        let p1 = ifc_outline_line_trim_point(trim1, master_rep, origin, step_vec, id)?
+        let p2 = ifc_outline_line_trim_point(trim2, master_rep, origin, step_vec, id)?
+        return [p1, p2]
+    }
+
+    fail ifc_outline_err(.UnsupportedEntity, basis_id, brec.name)
+}
+
+priv fn ifc_outline_sample_composite_curve(
+    file: StepFile,
+    id: u64,
+    rec: StepRecord,
+    xy_scale: f64,
+    options: IfcOutlineOptions,
+    mut visiting: Set<u64>,
+    depth: u64,
+) -> Vec<IfcVec3> fails { IfcOutlineError } {
+    if rec.values.len() < 1u64 {
+        fail ifc_outline_err(.RecordTooShort, id, "IFCCOMPOSITECURVE")
+    }
+    let seg_ids = ifc_outline_expect_ref_list(rec.values[0u64], id, "Segments")?
+    if seg_ids.len() == 0u64 {
+        fail ifc_outline_err(.DegenerateShape, id, "IFCCOMPOSITECURVE has no segments")
+    }
+
+    let pieces: Vec<Vec<IfcVec3>> = Vec.with_capacity<Vec<IfcVec3>>(seg_ids.len())
+    for sid in seg_ids {
+        let sent = file.find(sid) ?? {
+            fail ifc_outline_ref_err(.MissingRef, id, sid, "IFCCOMPOSITECURVESEGMENT")
+        }
+        if sent.records.len() != 1u64 || sent.records[0u64].name != "IFCCOMPOSITECURVESEGMENT" {
+            fail ifc_outline_ref_err(.WrongEntity, id, sid, ifc_outline_entity_label(sent))
+        }
+        let srec = sent.records[0u64]
+        if srec.values.len() < 3u64 {
+            fail ifc_outline_err(.RecordTooShort, sid, "IFCCOMPOSITECURVESEGMENT")
+        }
+        let same_sense = ifc_outline_expect_bool_enum(srec.values[1u64], sid, "SameSense")?
+        let parent_id = ifc_outline_expect_ref(srec.values[2u64], sid, "ParentCurve")?
+        let pts = ifc_outline_sample_curve(file, parent_id, sid, xy_scale, options, mut visiting, depth + 1u64)?
+        if pts.len() < 2u64 {
+            fail ifc_outline_err(.DegenerateShape, sid, "composite curve segment has fewer than 2 points")
+        }
+        if !same_sense {
+            let rev = Vec.with_capacity<IfcVec3>(pts.len())
+            let k = pts.len()
+            while k > 0u64 {
+                k -= 1u64
+                rev.push(pts[k])
+            }
+            pieces.push(move rev)
+        } else {
+            pieces.push(move pts)
+        }
+    }
+
+    if pieces.len() == 1u64 {
+        let only = Vec.with_capacity<IfcVec3>(pieces[0u64].len())
+        for p in pieces[0u64] {
+            only.push(p)
+        }
+        return only
+    }
+
+    // Orient piece 0 so its end meets either end of piece 1 (handles exporters disagreeing on SameSense).
+    let tol = options.max_arc_sagitta / xy_scale
+    let p0_start = pieces[0u64][0u64]
+    let p0_end = pieces[0u64][pieces[0u64].len() - 1u64]
+    let p1_start = pieces[1u64][0u64]
+    let p1_end = pieces[1u64][pieces[1u64].len() - 1u64]
+
+    let end_meets = ifc_outline_dist3(p0_end, p1_start) <= tol || ifc_outline_dist3(p0_end, p1_end) <= tol
+    let start_meets = ifc_outline_dist3(p0_start, p1_start) <= tol || ifc_outline_dist3(p0_start, p1_end) <= tol
+    if !end_meets && !start_meets {
+        fail ifc_outline_err(.OpenCurve, id, "composite curve segments do not meet")
+    }
+
+    let out: Vec<IfcVec3> = []
+    if end_meets {
+        for p in pieces[0u64] {
+            out.push(p)
+        }
+    } else {
+        let k = pieces[0u64].len()
+        while k > 0u64 {
+            k -= 1u64
+            out.push(pieces[0u64][k])
+        }
+    }
+
+    // Append each subsequent piece in whichever direction meets the previous end.
+    for i in 1u64..pieces.len() {
+        let cur_end = out[out.len() - 1u64]
+        let plen = pieces[i].len()
+        let d_start = ifc_outline_dist3(cur_end, pieces[i][0u64])
+        let d_end = ifc_outline_dist3(cur_end, pieces[i][plen - 1u64])
+        if d_start <= tol && d_start <= d_end {
+            for j in 1u64..plen {
+                out.push(pieces[i][j])
+            }
+        } else if d_end <= tol {
+            let j = plen - 1u64
+            while j > 0u64 {
+                j -= 1u64
+                out.push(pieces[i][j])
+            }
+        } else {
+            fail ifc_outline_err(.OpenCurve, id, "composite curve segments do not meet")
+        }
+    }
+    out
+}
+
+// --- Ring normalization, orientation, and footprint nesting ---
+
+priv fn ifc_outline_signed_twice_area(ring: [IfcPoint2D]) -> f64 {
+    if ring.len() < 4u64 {
+        return 0.0
+    }
+    let ox = ring[0u64].x
+    let oy = ring[0u64].y
+    let sum = 0.0
+    let last = ring.len() - 1u64
+    for i in 0u64..last {
+        let ax = ring[i].x - ox
+        let ay = ring[i].y - oy
+        let bx = ring[i + 1u64].x - ox
+        let by = ring[i + 1u64].y - oy
+        sum += ax * by - bx * ay
+    }
+    sum
+}
+
+priv fn ifc_outline_project_closed_ring(
+    pts_local: [IfcVec3],
+    to_project: IfcTransform,
+    options: IfcOutlineOptions,
+    record_id: u64,
+    mut min_z: f64,
+    mut has_z: bool,
+) -> Vec<IfcPoint2D> fails { IfcOutlineError } {
+    if pts_local.len() < 3u64 {
+        fail ifc_outline_err(.DegenerateShape, record_id, "closed curve has fewer than 3 points")
+    }
+    let projected = Vec.with_capacity<IfcPoint2D>(pts_local.len())
+    for p in pts_local {
+        let wp = to_project.apply_point(p)
+        if !has_z || wp.z < min_z {
+            min_z = wp.z
+            has_z = true
+        }
+        projected.push(IfcPoint2D { x: wp.x, y: wp.y })
+    }
+
+    let p_first = projected[0u64]
+    let p_last = projected[projected.len() - 1u64]
+    if ifc_outline_dist2(p_first, p_last) > options.max_arc_sagitta {
+        fail ifc_outline_err(.OpenCurve, record_id, "curve is not closed")
+    }
+
+    // Deduplicate consecutive identical points and snap final point to exact first.
+    let clean = Vec.with_capacity<IfcPoint2D>(projected.len() + 1u64)
+    clean.push(p_first)
+    for i in 1u64..projected.len() {
+        let cur = projected[i]
+        if ifc_outline_dist2(clean[clean.len() - 1u64], cur) > IFC_OUTLINE_EPS {
+            clean.push(cur)
+        }
+    }
+    // Ensure closed: if last point is within tolerance of first, replace it with exact first; else append first.
+    if clean.len() > 1u64 && ifc_outline_dist2(clean[clean.len() - 1u64], p_first) <= options.max_arc_sagitta {
+        clean[clean.len() - 1u64] = p_first
+    } else {
+        clean.push(p_first)
+    }
+
+    if clean.len() < 4u64 {
+        fail ifc_outline_err(.DegenerateShape, record_id, "closed ring has fewer than 3 distinct points")
+    }
+    let area2 = ifc_outline_signed_twice_area(clean.view_of())
+    if ifc_outline_abs(area2) <= IFC_OUTLINE_EPS {
+        fail ifc_outline_err(.DegenerateShape, record_id, "closed ring has zero area")
+    }
+    clean
+}
+
+priv fn ifc_outline_orient_ring(move ring: Vec<IfcPoint2D>, want_ccw: bool) -> Vec<IfcPoint2D> {
+    let area2 = ifc_outline_signed_twice_area(ring.view_of())
+    let need_flip = if want_ccw { area2 < 0.0 } else { area2 > 0.0 }
+    if !need_flip {
+        return ring
+    }
+    let rev = Vec.with_capacity<IfcPoint2D>(ring.len())
+    let i = ring.len()
+    while i > 0u64 {
+        i -= 1u64
+        rev.push(ring[i])
+    }
+    rev
+}
+
+priv fn ifc_outline_point_in_ring(p: IfcPoint2D, ring: [IfcPoint2D]) -> bool {
+    let inside = false
+    let n = ring.len() - 1u64
+    for i in 0u64..n {
+        let a = ring[i]
+        let b = ring[i + 1u64]
+        let crosses = (a.y > p.y) != (b.y > p.y)
+        if crosses {
+            let x_int = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)
+            if p.x < x_int {
+                inside = !inside
+            }
+        }
+    }
+    inside
+}
+
+priv fn ifc_outline_ring_inside(inner: [IfcPoint2D], outer: [IfcPoint2D]) -> bool {
+    // Test vertices of `inner`; if any vertex lies strictly inside `outer`, `inner` is enclosed.
+    let n = inner.len() - 1u64
+    for i in 0u64..n {
+        if ifc_outline_point_in_ring(inner[i], outer) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ifc_outline_nest_footprint_rings(rings: Vec<Vec<IfcPoint2D>>) -> Vec<IfcPolygon2D> {
+    let n = rings.len()
+    let areas = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        areas.push(ifc_outline_abs(ifc_outline_signed_twice_area(rings[i].view_of())))
+    }
+
+    let depths = Vec.with_capacity<u64>(n)
+    let parents = Vec.with_capacity<Option<u64>>(n)
+    for i in 0u64..n {
+        let d: u64 = 0u64
+        let best_parent: Option<u64> = .None
+        let best_area = 0.0
+        for j in 0u64..n {
+            if i == j || areas[j] <= areas[i] {
+                continue
+            }
+            if ifc_outline_ring_inside(rings[i].view_of(), rings[j].view_of()) {
+                d += 1u64
+                if best_parent is .None || areas[j] < best_area {
+                    best_parent = .Some(j)
+                    best_area = areas[j]
+                }
+            }
+        }
+        depths.push(d)
+        parents.push(best_parent)
+    }
+
+    // Map each even-depth ring index to its polygon slot in `out`.
+    let poly_slot = Vec.with_capacity<Option<u64>>(n)
+    let out: Vec<IfcPolygon2D> = []
+    for i in 0u64..n {
+        if (depths[i] % 2u64) == 0u64 {
+            let slot = out.len()
+            poly_slot.push(.Some(slot))
+            let outer_copy = Vec.with_capacity<IfcPoint2D>(rings[i].len())
+            for p in rings[i] {
+                outer_copy.push(p)
+            }
+            out.push(IfcPolygon2D {
+                outer: ifc_outline_orient_ring(move outer_copy, true),
+                holes: [],
+            })
+        } else {
+            poly_slot.push(.None)
+        }
+    }
+
+    // Attach each odd-depth ring as a CW hole on its immediate even-depth parent.
+    for i in 0u64..n {
+        if (depths[i] % 2u64) == 1u64 {
+            if parents[i] is .Some(p_idx) {
+                if poly_slot[p_idx] is .Some(slot) {
+                    let hole_copy = Vec.with_capacity<IfcPoint2D>(rings[i].len())
+                    for p in rings[i] {
+                        hole_copy.push(p)
+                    }
+                    out[slot].holes.push(ifc_outline_orient_ring(move hole_copy, false))
+                }
+            }
+        }
+    }
+    out
+}
+
+// --- FootPrint representation ---
+
+priv fn ifc_outline_read_footprint_rep(
+    file: StepFile,
+    rep_id: u64,
+    placement: IfcTransform,
+    options: IfcOutlineOptions,
+) -> IfcRoomOutline fails { IfcOutlineError } {
+    let rep_ent = file.find(rep_id) ?? {
+        fail ifc_outline_ref_err(.MissingRef, rep_id, rep_id, "IFCSHAPEREPRESENTATION")
+    }
+    let rec = rep_ent.records[0u64]
+    let item_ids = ifc_outline_expect_ref_list(rec.values[3u64], rep_id, "Items")?
+    if item_ids.len() == 0u64 {
+        fail ifc_outline_err(.NoUsableRepresentation, rep_id, "FootPrint representation has no items")
+    }
+
+    let acc = IfcOutlineFootprintAcc { rings: [], has_z: false, min_z: 0.0 }
+    let visiting = Set.new<u64>()
+    for item_id in item_ids {
+        ifc_outline_collect_footprint_item(file, item_id, rep_id, placement, options, mut acc, mut visiting, 0u64)?
+    }
+    if acc.rings.len() == 0u64 || !acc.has_z {
+        fail ifc_outline_err(.NoUsableRepresentation, rep_id, "FootPrint representation produced no polygons")
+    }
+    let polygons = ifc_outline_nest_footprint_rings(acc.rings)
+    IfcRoomOutline {
+        kind: .Footprint,
+        polygons: move polygons,
+        min_z: acc.min_z,
+    }
+}
+
+priv fn ifc_outline_collect_footprint_item(
+    file: StepFile,
+    item_id: u64,
+    referrer_id: u64,
+    cur_t: IfcTransform,
+    options: IfcOutlineOptions,
+    mut acc: IfcOutlineFootprintAcc,
+    mut visiting: Set<u64>,
+    depth: u64,
+) -> () fails { IfcOutlineError } {
+    if depth > IFC_OUTLINE_MAX_DEPTH || visiting.contains(item_id) {
+        fail ifc_outline_ref_err(.Cycle, referrer_id, item_id, "footprint nesting cycle or depth limit")
+    }
+    let ent = file.find(item_id) ?? {
+        fail ifc_outline_ref_err(.MissingRef, referrer_id, item_id, "footprint item")
+    }
+    if ent.records.len() != 1u64 {
+        fail ifc_outline_ref_err(.WrongEntity, referrer_id, item_id, "complex footprint item")
+    }
+    let rec = ent.records[0u64]
+
+    if rec.name == "IFCMAPPEDITEM" {
+        let _ = visiting.insert(item_id)
+        let mapped = match try read_ifc_mapped_item(file, item_id) {
+            .Ok(m) => m,
+            .Err(e) => {
+                let _ = visiting.remove(item_id)
+                fail ifc_outline_from_place_err(e)
+            }
+        }
+        let child_t = mapped.transform.then(cur_t)
+        let mrep = file.find(mapped.mapped_representation_id) ?? {
+            let _ = visiting.remove(item_id)
+            fail ifc_outline_ref_err(.MissingRef, item_id, mapped.mapped_representation_id, "MappedRepresentation")
+        }
+        if mrep.records.len() != 1u64 || mrep.records[0u64].name != "IFCSHAPEREPRESENTATION" {
+            let _ = visiting.remove(item_id)
+            fail ifc_outline_ref_err(.WrongEntity, item_id, mapped.mapped_representation_id, ifc_outline_entity_label(mrep))
+        }
+        let mrec = mrep.records[0u64]
+        if mrec.values.len() < 4u64 {
+            let _ = visiting.remove(item_id)
+            fail ifc_outline_err(.RecordTooShort, mapped.mapped_representation_id, "IFCSHAPEREPRESENTATION")
+        }
+        let sub_ids = ifc_outline_expect_ref_list(mrec.values[3u64], mapped.mapped_representation_id, "Items")?
+        for sid in sub_ids {
+            ifc_outline_collect_footprint_item(file, sid, mapped.mapped_representation_id, child_t, options, mut acc, mut visiting, depth + 1u64)?
+        }
+        let _ = visiting.remove(item_id)
+        return
+    }
+
+    if rec.name == "IFCGEOMETRICCURVESET" || rec.name == "IFCGEOMETRICSET" {
+        if rec.values.len() < 1u64 {
+            fail ifc_outline_err(.RecordTooShort, item_id, rec.name)
+        }
+        let _ = visiting.insert(item_id)
+        let elem_ids = ifc_outline_expect_ref_list(rec.values[0u64], item_id, "Elements")?
+        for eid in elem_ids {
+            ifc_outline_collect_footprint_item(file, eid, item_id, cur_t, options, mut acc, mut visiting, depth + 1u64)?
+        }
+        let _ = visiting.remove(item_id)
+        return
+    }
+
+    // Otherwise expect a closed curve item.
+    let xy_scale = ifc_outline_xy_scale(cur_t)
+    let curve_vis = Set.new<u64>()
+    let pts = ifc_outline_sample_curve(file, item_id, referrer_id, xy_scale, options, mut curve_vis, 0u64)?
+    let min_z = acc.min_z
+    let has_z = acc.has_z
+    let ring = ifc_outline_project_closed_ring(pts.view_of(), cur_t, options, item_id, mut min_z, mut has_z)?
+    acc.min_z = min_z
+    acc.has_z = has_z
+    acc.rings.push(move ring)
+}
+
+// --- Body representation (extruded solids, clipped solids, mapped items) ---
+
+priv fn ifc_outline_read_body_rep(
+    file: StepFile,
+    rep_id: u64,
+    placement: IfcTransform,
+    options: IfcOutlineOptions,
+) -> IfcRoomOutline fails { IfcOutlineError } {
+    let rep_ent = file.find(rep_id) ?? {
+        fail ifc_outline_ref_err(.MissingRef, rep_id, rep_id, "IFCSHAPEREPRESENTATION")
+    }
+    let rec = rep_ent.records[0u64]
+    let item_ids = ifc_outline_expect_ref_list(rec.values[3u64], rep_id, "Items")?
+    if item_ids.len() == 0u64 {
+        fail ifc_outline_err(.NoUsableRepresentation, rep_id, "Body representation has no items")
+    }
+
+    let acc = IfcOutlineBodyAcc {
+        polygons: [],
+        has_z: false,
+        min_z: 0.0,
+        was_clipped: false,
+    }
+    let visiting = Set.new<u64>()
+    for item_id in item_ids {
+        ifc_outline_collect_body_item(file, item_id, rep_id, placement, options, mut acc, mut visiting, 0u64)?
+    }
+    if acc.polygons.len() == 0u64 || !acc.has_z {
+        fail ifc_outline_err(.NoUsableRepresentation, rep_id, "Body representation produced no polygons")
+    }
+    IfcRoomOutline {
+        kind: if acc.was_clipped { .Uncut } else { .Body },
+        polygons: move acc.polygons,
+        min_z: acc.min_z,
+    }
+}
+
+priv fn ifc_outline_collect_body_item(
+    file: StepFile,
+    item_id: u64,
+    referrer_id: u64,
+    cur_t: IfcTransform,
+    options: IfcOutlineOptions,
+    mut acc: IfcOutlineBodyAcc,
+    mut visiting: Set<u64>,
+    depth: u64,
+) -> () fails { IfcOutlineError } {
+    if depth > IFC_OUTLINE_MAX_DEPTH || visiting.contains(item_id) {
+        fail ifc_outline_ref_err(.Cycle, referrer_id, item_id, "body item cycle or depth limit")
+    }
+    let ent = file.find(item_id) ?? {
+        fail ifc_outline_ref_err(.MissingRef, referrer_id, item_id, "body item")
+    }
+    if ent.records.len() != 1u64 {
+        fail ifc_outline_ref_err(.WrongEntity, referrer_id, item_id, "complex body item")
+    }
+    let rec = ent.records[0u64]
+
+    if rec.name == "IFCMAPPEDITEM" {
+        let _ = visiting.insert(item_id)
+        let mapped = match try read_ifc_mapped_item(file, item_id) {
+            .Ok(m) => m,
+            .Err(e) => {
+                let _ = visiting.remove(item_id)
+                fail ifc_outline_from_place_err(e)
+            }
+        }
+        let child_t = mapped.transform.then(cur_t)
+        let mrep = file.find(mapped.mapped_representation_id) ?? {
+            let _ = visiting.remove(item_id)
+            fail ifc_outline_ref_err(.MissingRef, item_id, mapped.mapped_representation_id, "MappedRepresentation")
+        }
+        if mrep.records.len() != 1u64 || mrep.records[0u64].name != "IFCSHAPEREPRESENTATION" {
+            let _ = visiting.remove(item_id)
+            fail ifc_outline_ref_err(.WrongEntity, item_id, mapped.mapped_representation_id, ifc_outline_entity_label(mrep))
+        }
+        let mrec = mrep.records[0u64]
+        if mrec.values.len() < 4u64 {
+            let _ = visiting.remove(item_id)
+            fail ifc_outline_err(.RecordTooShort, mapped.mapped_representation_id, "IFCSHAPEREPRESENTATION")
+        }
+        let sub_ids = ifc_outline_expect_ref_list(mrec.values[3u64], mapped.mapped_representation_id, "Items")?
+        for sid in sub_ids {
+            ifc_outline_collect_body_item(file, sid, mapped.mapped_representation_id, child_t, options, mut acc, mut visiting, depth + 1u64)?
+        }
+        let _ = visiting.remove(item_id)
+        return
+    }
+
+    if rec.name == "IFCBOOLEANCLIPPINGRESULT" {
+        if rec.values.len() < 3u64 {
+            fail ifc_outline_err(.RecordTooShort, item_id, "IFCBOOLEANCLIPPINGRESULT")
+        }
+        let first_id = ifc_outline_expect_ref(rec.values[1u64], item_id, "FirstOperand")?
+        acc.was_clipped = true
+        let _ = visiting.insert(item_id)
+        ifc_outline_collect_body_item(file, first_id, item_id, cur_t, options, mut acc, mut visiting, depth + 1u64)?
+        let _ = visiting.remove(item_id)
+        return
+    }
+
+    if rec.name == "IFCEXTRUDEDAREASOLID" {
+        ifc_outline_read_extruded_solid(file, item_id, rec, cur_t, options, mut acc)?
+        return
+    }
+
+    // Meshes (IFCFACETEDBREP, IFCTRIANGULATEDFACESET, IFCPOLYGONALFACESET, etc.) and other solids.
+    fail ifc_outline_err(.UnsupportedEntity, item_id, rec.name)
+}
+
+priv fn ifc_outline_read_extruded_solid(
+    file: StepFile,
+    id: u64,
+    rec: StepRecord,
+    cur_t: IfcTransform,
+    options: IfcOutlineOptions,
+    mut acc: IfcOutlineBodyAcc,
+) -> () fails { IfcOutlineError } {
+    if rec.values.len() < 4u64 {
+        fail ifc_outline_err(.RecordTooShort, id, "IFCEXTRUDEDAREASOLID")
+    }
+    let profile_id = ifc_outline_expect_ref(rec.values[0u64], id, "SweptArea")?
+    let solid_pos = ifc_outline_read_opt_axis_placement(file, rec.values[1u64], id, "Position")?
+    let dir_id = ifc_outline_expect_ref(rec.values[2u64], id, "ExtrudedDirection")?
+    let ext_dir_local = ifc_outline_read_direction(file, dir_id, id)?
+    let depth = ifc_outline_expect_positive_number(rec.values[3u64], id, "Depth")?
+
+    let to_project = solid_pos.then(cur_t)
+
+    // 1. Check that the profile plane (local XY) lies flat in project XY.
+    let ux = to_project.x_axis
+    let uy = to_project.y_axis
+    let u_len = (ux.x * ux.x + ux.y * ux.y + ux.z * ux.z).sqrt()
+    let v_len = (uy.x * uy.x + uy.y * uy.y + uy.z * uy.z).sqrt()
+    if !u_len.is_finite() || u_len <= IFC_OUTLINE_EPS || !v_len.is_finite() || v_len <= IFC_OUTLINE_EPS {
+        fail ifc_outline_err(.DegenerateShape, id, "degenerate solid transform")
+    }
+    if ifc_outline_abs(ux.z) / u_len > IFC_OUTLINE_TILT_TOL || ifc_outline_abs(uy.z) / v_len > IFC_OUTLINE_TILT_TOL {
+        fail ifc_outline_err(.TiltedShape, id, "IFCEXTRUDEDAREASOLID profile is not horizontal")
+    }
+
+    // 2. Check that ExtrudedDirection (in solid's Position) runs along project Z.
+    let offset_local = IfcVec3 {
+        x: ext_dir_local.x * depth,
+        y: ext_dir_local.y * depth,
+        z: ext_dir_local.z * depth,
+    }
+    let offset_proj = to_project.apply_direction(offset_local)
+    let olen = (offset_proj.x * offset_proj.x + offset_proj.y * offset_proj.y + offset_proj.z * offset_proj.z).sqrt()
+    if !olen.is_finite() || olen <= IFC_OUTLINE_EPS {
+        fail ifc_outline_err(.DegenerateShape, id, "extrusion offset has zero length")
+    }
+    let xy_off = (offset_proj.x * offset_proj.x + offset_proj.y * offset_proj.y).sqrt()
+    if xy_off / olen > IFC_OUTLINE_TILT_TOL {
+        fail ifc_outline_err(.TiltedShape, id, "IFCEXTRUDEDAREASOLID extrusion is tilted")
+    }
+
+    // 3. Lowest height over both caps of the extrusion.
+    let z0 = to_project.origin.z
+    let z1 = z0 + offset_proj.z
+    let solid_min_z = if z0 < z1 { z0 } else { z1 }
+    if !acc.has_z || solid_min_z < acc.min_z {
+        acc.min_z = solid_min_z
+        acc.has_z = true
+    }
+
+    // 4. Read profile into project XY polygon with holes (outer CCW, holes CW).
+    let poly = ifc_outline_read_profile(file, profile_id, id, to_project, options)?
+    acc.polygons.push(move poly)
+}
+
+priv fn ifc_outline_read_profile(
+    file: StepFile,
+    profile_id: u64,
+    referrer_id: u64,
+    to_project: IfcTransform,
+    options: IfcOutlineOptions,
+) -> IfcPolygon2D fails { IfcOutlineError } {
+    let ent = file.find(profile_id) ?? {
+        fail ifc_outline_ref_err(.MissingRef, referrer_id, profile_id, "SweptArea")
+    }
+    if ent.records.len() != 1u64 {
+        fail ifc_outline_ref_err(.WrongEntity, referrer_id, profile_id, "complex profile entity")
+    }
+    let rec = ent.records[0u64]
+    let xy_scale = ifc_outline_xy_scale(to_project)
+    let dummy_z = 0.0
+    let dummy_has = false
+
+    if rec.name == "IFCRECTANGLEPROFILEDEF" {
+        if rec.values.len() < 5u64 {
+            fail ifc_outline_err(.RecordTooShort, profile_id, "IFCRECTANGLEPROFILEDEF")
+        }
+        let ppos = ifc_outline_read_opt_axis_placement(file, rec.values[2u64], profile_id, "Position")?
+        let xdim = ifc_outline_expect_positive_number(rec.values[3u64], profile_id, "XDim")?
+        let ydim = ifc_outline_expect_positive_number(rec.values[4u64], profile_id, "YDim")?
+        let hx = xdim * 0.5
+        let hy = ydim * 0.5
+        let pts: Vec<IfcVec3> = [
+            IfcVec3 { x: -hx, y: -hy, z: 0.0 },
+            IfcVec3 { x: hx, y: -hy, z: 0.0 },
+            IfcVec3 { x: hx, y: hy, z: 0.0 },
+            IfcVec3 { x: -hx, y: hy, z: 0.0 },
+            IfcVec3 { x: -hx, y: -hy, z: 0.0 },
+        ]
+        let full_t = ppos.then(to_project)
+        let ring = ifc_outline_project_closed_ring(pts.view_of(), full_t, options, profile_id, mut dummy_z, mut dummy_has)?
+        return IfcPolygon2D {
+            outer: ifc_outline_orient_ring(move ring, true),
+            holes: [],
+        }
+    }
+
+    if rec.name == "IFCCIRCLEPROFILEDEF" {
+        if rec.values.len() < 4u64 {
+            fail ifc_outline_err(.RecordTooShort, profile_id, "IFCCIRCLEPROFILEDEF")
+        }
+        let ppos = ifc_outline_read_opt_axis_placement(file, rec.values[2u64], profile_id, "Position")?
+        let radius = ifc_outline_expect_positive_number(rec.values[3u64], profile_id, "Radius")?
+        let pts = ifc_outline_sample_arc(ppos, radius, 0.0, 2.0 * std.f64.PI, true, xy_scale, options.max_arc_sagitta)
+        let ring = ifc_outline_project_closed_ring(pts.view_of(), to_project, options, profile_id, mut dummy_z, mut dummy_has)?
+        return IfcPolygon2D {
+            outer: ifc_outline_orient_ring(move ring, true),
+            holes: [],
+        }
+    }
+
+    if rec.name == "IFCARBITRARYCLOSEDPROFILEDEF" {
+        if rec.values.len() < 3u64 {
+            fail ifc_outline_err(.RecordTooShort, profile_id, "IFCARBITRARYCLOSEDPROFILEDEF")
+        }
+        let outer_id = ifc_outline_expect_ref(rec.values[2u64], profile_id, "OuterCurve")?
+        let curve_vis = Set.new<u64>()
+        let pts = ifc_outline_sample_curve(file, outer_id, profile_id, xy_scale, options, mut curve_vis, 0u64)?
+        let ring = ifc_outline_project_closed_ring(pts.view_of(), to_project, options, outer_id, mut dummy_z, mut dummy_has)?
+        return IfcPolygon2D {
+            outer: ifc_outline_orient_ring(move ring, true),
+            holes: [],
+        }
+    }
+
+    if rec.name == "IFCARBITRARYPROFILEDEFWITHVOIDS" {
+        if rec.values.len() < 4u64 {
+            fail ifc_outline_err(.RecordTooShort, profile_id, "IFCARBITRARYPROFILEDEFWITHVOIDS")
+        }
+        let outer_id = ifc_outline_expect_ref(rec.values[2u64], profile_id, "OuterCurve")?
+        let inner_ids = ifc_outline_expect_ref_list(rec.values[3u64], profile_id, "InnerCurves")?
+
+        let curve_vis = Set.new<u64>()
+        let outer_pts = ifc_outline_sample_curve(file, outer_id, profile_id, xy_scale, options, mut curve_vis, 0u64)?
+        let outer_ring = ifc_outline_project_closed_ring(outer_pts.view_of(), to_project, options, outer_id, mut dummy_z, mut dummy_has)?
+
+        let holes = Vec.with_capacity<Vec<IfcPoint2D>>(inner_ids.len())
+        for iid in inner_ids {
+            let hvis = Set.new<u64>()
+            let hpts = ifc_outline_sample_curve(file, iid, profile_id, xy_scale, options, mut hvis, 0u64)?
+            let hring = ifc_outline_project_closed_ring(hpts.view_of(), to_project, options, iid, mut dummy_z, mut dummy_has)?
+            holes.push(ifc_outline_orient_ring(move hring, false))
+        }
+        return IfcPolygon2D {
+            outer: ifc_outline_orient_ring(move outer_ring, true),
+            holes: move holes,
+        }
+    }
+
+    fail ifc_outline_err(.UnsupportedEntity, profile_id, rec.name)
+}
