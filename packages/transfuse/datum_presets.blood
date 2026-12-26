@@ -3,23 +3,15 @@ namespace transfuse
 // Four entries of the EPSG dataset, with its numbers, areas of use and accuracies. EPSG gives them
 // for latitude and longitude, so the accuracy says nothing about heights.
 
-/// The area that a shift is meant for, as a box in decimal degrees (north and east positive). The box
-/// is EPSG's, and holds sea and neighbouring countries that the shift isn't meant for.
-@derive(Copy)
-pub struct AreaOfUse {
-    pub west_deg: f64
-    pub south_deg: f64
-    pub east_deg: f64
-    pub north_deg: f64
-}
-
 /// A published transformation between two datums, ready to use.
 ///
 /// Its accuracy is in `transformation.shift().accuracy_m()`, and holds inside the area only.
 pub struct DatumPreset {
     /// Code of the coordinate transformation in the EPSG dataset.
     pub epsg: u32
-    pub area: AreaOfUse
+    /// The area that EPSG gives for the shift. The box also holds sea and neighbouring countries that
+    /// the shift isn't meant for.
+    pub area: GeoBox
     pub transformation: DatumTransformation
 }
 
@@ -38,7 +30,7 @@ pub fn DatumPreset.epsg_1314() -> DatumPreset {
     }, ARCSEC_TO_RAD)
     DatumPreset {
         epsg: 1314u32,
-        area: AreaOfUse { west_deg: -8.82, south_deg: 49.79, east_deg: 1.92, north_deg: 60.94 },
+        area: GeoBox { west_deg: -8.82, south_deg: 49.79, east_deg: 1.92, north_deg: 60.94 },
         transformation: DatumTransformation.new(Ellipsoid.airy_1830(), Ellipsoid.wgs84(), shift),
     }
 }
@@ -58,7 +50,7 @@ pub fn DatumPreset.epsg_8048() -> DatumPreset {
     }, -ARCSEC_TO_RAD)
     DatumPreset {
         epsg: 8048u32,
-        area: AreaOfUse { west_deg: 93.41, south_deg: -60.55, east_deg: 173.34, north_deg: -8.47 },
+        area: GeoBox { west_deg: 93.41, south_deg: -60.55, east_deg: 173.34, north_deg: -8.47 },
         transformation: DatumTransformation.new(Ellipsoid.grs80(), Ellipsoid.grs80(), shift),
     }
 }
@@ -72,7 +64,7 @@ pub fn DatumPreset.epsg_8048() -> DatumPreset {
 pub fn DatumPreset.epsg_15483() -> DatumPreset {
     DatumPreset {
         epsg: 15483u32,
-        area: AreaOfUse { west_deg: 122.83, south_deg: 20.37, east_deg: 154.05, north_deg: 45.54 },
+        area: GeoBox { west_deg: 122.83, south_deg: 20.37, east_deg: 154.05, north_deg: 45.54 },
         transformation: DatumTransformation.new(
             Ellipsoid.bessel_1841(),
             Ellipsoid.grs80(),
@@ -88,7 +80,7 @@ pub fn DatumPreset.epsg_1173() -> DatumPreset {
     let clarke_1866 = Ellipsoid { a_m: 6378206.4, inv_f: 294.9786982138982 }
     DatumPreset {
         epsg: 1173u32,
-        area: AreaOfUse { west_deg: -124.79, south_deg: 24.41, east_deg: -66.91, north_deg: 49.38 },
+        area: GeoBox { west_deg: -124.79, south_deg: 24.41, east_deg: -66.91, north_deg: 49.38 },
         transformation: DatumTransformation.new(
             clarke_1866,
             Ellipsoid.wgs84(),
