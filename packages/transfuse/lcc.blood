@@ -1,0 +1,487 @@
+namespace transfuse
+
+// Lambert conformal conic projection: EPSG methods 9802 (two standard parallels) and 9801 (one).
+//
+// Formulas: IOGP Publication 373-7-2 (EPSG Guidance Note 7-2), "Lambert Conic Conformal". It gives
+// the distance from the cone's tip to a parallel as `r = a F t^n`. With the isometric latitude
+// `psi = -ln t` and the known distance `r1` of one parallel, that is `r = r1 exp(-n (psi - psi1))`.
+// The code uses this form, with `expm1` and `log1p` for differences of two distances. Near the
+// equator a cone is almost a cylinder: its tip is so far away that plain differences lose the metres.
+
+// Parallels closer than this (in degrees) to each other's mirror across the equator make no cone.
+const LCC_NO_CONE_DEG: f64 = 1.0e-8
+// Below this difference in isometric latitude, the EPSG quotient for `n` is close to 0 / 0.
+const LCC_CLOSE_PARALLELS: f64 = 1.0e-3
+// The step for the latitude gains two digits each time on the Earth and settles in under 10. This
+// limit is enough for any inverse flattening from 4 up, so for the flattest planets too.
+const LCC_MAX_LATITUDE_STEPS: u64 = 50
+const LCC_LATITUDE_SETTLED_RAD: f64 = 1.0e-14
+// How far past the map's edge (the meridian opposite the origin) rounding may put a point.
+const LCC_EDGE_M: f64 = 1.0e-6
+const LCC_EDGE_RAD: f64 = 1.0e-12
+
+/// Errors returned by Lambert conformal conic construction and projection operations.
+///
+/// `Ellipsoid.new` checks the ellipsoid itself and fails with `TmercError.InvalidEllipsoid`.
+@derive(Copy, Eq, Show)
+pub enum LccError {
+    /// Scale factor at the natural origin is non-finite or `<= 0`.
+    InvalidScale
+    /// A standard parallel, or the latitude of natural origin, is not between the poles
+    /// (`-90 < latitude < 90`).
+    InvalidParallel
+    /// The standard parallels are at the same distance on both sides of the equator, or the only
+    /// parallel is the equator. That makes a cylinder, not a cone.
+    NoCone
+    /// An input coordinate or projection parameter contains `NaN` or infinity.
+    NonFiniteInput
+    /// Latitude is outside `[-90.0, 90.0]` or longitude is outside `[-180.0, 180.0]`.
+    InvalidGeographicCoord
+    /// The point isn't on the map: the pole that the cone opens towards, or a grid position in the
+    /// gap that is left when the cone is laid flat. For `factors`, the pole at the cone's tip too.
+    OutOfRange
+    /// The inverse didn't settle on a latitude within its fixed number of steps. That takes an
+    /// ellipsoid far flatter than any planet (inverse flattening below about 4).
+    LatitudeNotSettled
+    /// Output buffer length does not match input slice length in a batch conversion.
+    BufferLengthMismatch { input_len: u64, output_len: u64 }
+}
+
+/// Parameters of a Lambert conformal conic grid with two standard parallels (EPSG method 9802).
+///
+/// All angles are in decimal degrees (north and east positive) and all distances are in metres.
+/// The parallels may come in either order, and may be the same one.
+@derive(Copy)
+pub struct LccTwoParallelsParams {
+    pub ellipsoid: Ellipsoid
+    /// Latitude of false origin (EPSG 8821).
+    pub false_origin_lat_deg: f64
+    /// Longitude of false origin (EPSG 8822).
+    pub false_origin_lon_deg: f64
+    /// Latitude of 1st standard parallel (EPSG 8823).
+    pub first_parallel_deg: f64
+    /// Latitude of 2nd standard parallel (EPSG 8824).
+    pub second_parallel_deg: f64
+    /// Easting at false origin (EPSG 8826), in metres also for a grid in feet.
+    pub false_origin_easting_m: f64
+    /// Northing at false origin (EPSG 8827), in metres also for a grid in feet.
+    pub false_origin_northing_m: f64
+}
+
+/// Parameters of a Lambert conformal conic grid with one standard parallel (EPSG method 9801).
+///
+/// All angles are in decimal degrees (north and east positive) and all distances are in metres.
+@derive(Copy)
+pub struct LccOneParallelParams {
+    pub ellipsoid: Ellipsoid
+    /// Latitude of natural origin (EPSG 8801), which is also the standard parallel.
+    pub natural_origin_lat_deg: f64
+    /// Longitude of natural origin (EPSG 8802).
+    pub natural_origin_lon_deg: f64
+    /// Scale factor at natural origin (EPSG 8805).
+    pub scale_factor: f64
+    /// False easting (EPSG 8806), in metres also for a grid in feet.
+    pub false_easting_m: f64
+    /// False northing (EPSG 8807), in metres also for a grid in feet.
+    pub false_northing_m: f64
+}
+
+/// A validated Lambert conformal conic projection, with its cone computed once.
+///
+/// Projects geographic coordinates (`lat_deg`, `lon_deg` in decimal degrees on the caller's datum)
+/// to planar coordinates (`x = easting`, `y = northing` in metres) and back without shifting datums.
+///
+/// The map holds the whole ellipsoid except one pole: a cone over the northern hemisphere has the
+/// north pole at its tip and leaves the south pole out, and one over the southern hemisphere the
+/// other way round.
+pub struct LambertConformalConic {
+    priv ellipsoid: Ellipsoid
+    priv origin_lat_deg: f64
+    priv origin_lon_deg: f64
+    priv false_easting_m: f64
+    priv false_northing_m: f64
+    priv e: f64
+    /// `n`, negative when the cone's tip is over the south pole.
+    priv cone_constant: f64
+    /// Signed distance (the sign of `n`) from the cone's tip to a reference parallel, which is the
+    /// one through the origin, or a standard parallel when the origin is at the tip.
+    priv ref_radius_m: f64
+    /// Isometric latitude of the reference parallel.
+    priv ref_psi: f64
+    /// Northing where the reference parallel meets the origin's meridian.
+    priv ref_northing_m: f64
+}
+
+/// Makes a projection from two standard parallels (EPSG method 9802).
+///
+/// Fails on non-finite values, parallels that aren't between the poles (`InvalidParallel`) or that
+/// mirror each other across the equator (`NoCone`), an invalid false origin
+/// (`InvalidGeographicCoord`), and a false origin at the pole that isn't on the map (`OutOfRange`).
+pub fn LambertConformalConic.from_two_parallels(
+    params: LccTwoParallelsParams,
+) -> LambertConformalConic fails { LccError } {
+    let lat1 = params.first_parallel_deg
+    let lat2 = params.second_parallel_deg
+    if !lat1.is_finite() || !lat2.is_finite() {
+        fail LccError.NonFiniteInput
+    }
+    if lat1.abs() >= 90.0 || lat2.abs() >= 90.0 {
+        fail LccError.InvalidParallel
+    }
+    if (lat1 + lat2).abs() < LCC_NO_CONE_DEG {
+        fail LccError.NoCone
+    }
+    let e = lcc_eccentricity(params.ellipsoid)
+    lcc_build(
+        params.ellipsoid,
+        params.false_origin_lat_deg,
+        params.false_origin_lon_deg,
+        params.false_origin_easting_m,
+        params.false_origin_northing_m,
+        lcc_parallel(lat1, e),
+        lcc_cone_constant(lat1, lat2, e),
+        1.0,
+    )?
+}
+
+/// Makes a projection from one standard parallel and the scale factor on it (EPSG method 9801).
+///
+/// Fails on non-finite values, a scale factor that isn't positive (`InvalidScale`), a latitude of
+/// natural origin that isn't between the poles (`InvalidParallel`) or is the equator (`NoCone`), and
+/// an invalid longitude (`InvalidGeographicCoord`).
+pub fn LambertConformalConic.from_one_parallel(
+    params: LccOneParallelParams,
+) -> LambertConformalConic fails { LccError } {
+    let lat0 = params.natural_origin_lat_deg
+    if !params.scale_factor.is_finite() || params.scale_factor <= 0.0 {
+        fail LccError.InvalidScale
+    }
+    if !lat0.is_finite() {
+        fail LccError.NonFiniteInput
+    }
+    if lat0.abs() >= 90.0 {
+        fail LccError.InvalidParallel
+    }
+    if lat0.abs() < LCC_NO_CONE_DEG {
+        fail LccError.NoCone
+    }
+    let parallel = lcc_parallel(lat0, lcc_eccentricity(params.ellipsoid))
+    lcc_build(
+        params.ellipsoid,
+        lat0,
+        params.natural_origin_lon_deg,
+        params.false_easting_m,
+        params.false_northing_m,
+        parallel,
+        parallel.sin_lat,
+        params.scale_factor,
+    )?
+}
+
+/// Returns the projection's reference ellipsoid.
+pub fn LambertConformalConic.ellipsoid(lcc: LambertConformalConic) -> Ellipsoid {
+    lcc.ellipsoid
+}
+
+/// Returns the false or natural origin (`origin_lat_deg`, `origin_lon_deg`, `height_m = 0.0`).
+pub fn LambertConformalConic.origin(lcc: LambertConformalConic) -> GeoCoord {
+    GeoCoord {
+        lat_deg: lcc.origin_lat_deg,
+        lon_deg: lcc.origin_lon_deg,
+        height_m: 0.0,
+    }
+}
+
+/// Returns the easting at the origin in metres.
+pub fn LambertConformalConic.false_easting_m(lcc: LambertConformalConic) -> f64 {
+    lcc.false_easting_m
+}
+
+/// Returns the northing at the origin in metres.
+pub fn LambertConformalConic.false_northing_m(lcc: LambertConformalConic) -> f64 {
+    lcc.false_northing_m
+}
+
+/// Returns the cone constant `n`: degrees of convergence for each degree of longitude from the
+/// origin. Positive when the cone's tip is over the north pole, negative over the south pole.
+pub fn LambertConformalConic.cone_constant(lcc: LambertConformalConic) -> f64 {
+    lcc.cone_constant
+}
+
+/// Converts geographic coordinates (decimal degrees, caller's datum) to projected grid
+/// coordinates in metres (`x = easting`, `y = northing`). `height_m` passes through into `z`.
+///
+/// Never shifts between datums. Fails on non-finite values, invalid geographic angles, and the pole
+/// that isn't on the map (`OutOfRange`). The scale grows without limit towards that pole.
+pub fn LambertConformalConic.forward(
+    lcc: LambertConformalConic,
+    coord: GeoCoord,
+) -> ProjectedCoord fails { LccError } {
+    let dlon_deg = lcc_validate_geo(lcc, coord)?
+    let theta = lcc.cone_constant * dlon_deg * DEG_TO_RAD
+    let u = -lcc.cone_constant * (lcc_parallel(coord.lat_deg, lcc.e).psi - lcc.ref_psi)
+    let r = lcc.ref_radius_m * u.exp()
+
+    // r1 - r cos(theta), as (r1 - r) + r (1 - cos(theta)).
+    let half_sin = (0.5 * theta).sin()
+    let easting = lcc.false_easting_m + r * theta.sin()
+    let northing = lcc.ref_northing_m + (2.0 * r * half_sin * half_sin - lcc.ref_radius_m * u.expm1())
+    ProjectedCoord { x: easting, y: northing, z: coord.height_m }
+}
+
+/// Converts projected grid coordinates in metres (`x = easting`, `y = northing`) back to
+/// geographic coordinates in decimal degrees on the same ellipsoid/datum. `z` passes through
+/// into `height_m`.
+///
+/// The pole at the cone's tip comes back with the origin's longitude. Fails on non-finite values, on
+/// positions in the gap that the flat cone leaves open (`OutOfRange`), and when the latitude doesn't
+/// settle (`LatitudeNotSettled`).
+pub fn LambertConformalConic.inverse(
+    lcc: LambertConformalConic,
+    coord: ProjectedCoord,
+) -> GeoCoord fails { LccError } {
+    if !coord.x.is_finite() || !coord.y.is_finite() || !coord.z.is_finite() {
+        fail LccError.NonFiniteInput
+    }
+    let n = lcc.cone_constant
+    let r1 = lcc.ref_radius_m
+    let x = coord.x - lcc.false_easting_m
+    let y = coord.y - lcc.ref_northing_m
+    let ratio = x.hypot(r1 - y) / r1.abs()
+    if ratio == 0.0 {
+        return GeoCoord {
+            lat_deg: 90.0f64.copysign(n),
+            lon_deg: lcc.origin_lon_deg,
+            height_m: coord.z,
+        }
+    }
+
+    // The signs follow EPSG: both arguments take the sign of n.
+    let sign = 1.0f64.copysign(n)
+    let dlon_rad = (sign * x).atan2(sign * (r1 - y)) / n
+    let past_edge_rad = dlon_rad.abs() - std.f64.PI
+    if past_edge_rad > LCC_EDGE_RAD && past_edge_rad * (n * r1).abs() * ratio > LCC_EDGE_M {
+        fail LccError.OutOfRange
+    }
+    let dlon_deg = (dlon_rad * RAD_TO_DEG).clamp(-180.0, 180.0)
+
+    // ln(r / r1), from (r / r1)^2 - 1 when the two are close.
+    let ln_ratio = if (ratio - 1.0).abs() < 0.5 {
+        0.5 * ((x / r1) * (x / r1) + (y / r1) * (y / r1) - 2.0 * (y / r1)).log1p()
+    } else {
+        ratio.ln()
+    }
+    let psi = lcc.ref_psi - ln_ratio / n
+    let lat_deg = (lcc_latitude_rad(psi, lcc.e)? * RAD_TO_DEG).clamp(-90.0, 90.0)
+    if lat_deg == -90.0 * sign {
+        fail LccError.OutOfRange
+    }
+    GeoCoord {
+        lat_deg,
+        lon_deg: wrap_delta_lon_deg(lcc.origin_lon_deg + dlon_deg),
+        height_m: coord.z,
+    }
+}
+
+/// Returns the meridian convergence in decimal degrees at `coord`.
+///
+/// Sign convention (matching PROJ's `meridian_convergence`): positive east of the origin's meridian
+/// when the cone's tip is over the north pole, and negative there when it is over the south pole.
+pub fn LambertConformalConic.convergence_deg(
+    lcc: LambertConformalConic,
+    coord: GeoCoord,
+) -> f64 fails { LccError } {
+    let f = lcc.factors(coord)?
+    f.convergence_deg
+}
+
+/// Returns the point grid scale factor `k` at `coord` (1 on both standard parallels, or
+/// `scale_factor` on the only one).
+pub fn LambertConformalConic.grid_scale(
+    lcc: LambertConformalConic,
+    coord: GeoCoord,
+) -> f64 fails { LccError } {
+    let f = lcc.factors(coord)?
+    f.grid_scale
+}
+
+/// Computes both meridian convergence (decimal degrees, signed as `convergence_deg` says) and point
+/// grid scale factor `k` at `coord` in one pass.
+///
+/// Fails like `forward`, and with `OutOfRange` at the pole at the cone's tip too, where neither has
+/// a value.
+pub fn LambertConformalConic.factors(
+    lcc: LambertConformalConic,
+    coord: GeoCoord,
+) -> GridFactors fails { LccError } {
+    let dlon_deg = lcc_validate_geo(lcc, coord)?
+    if coord.lat_deg.abs() == 90.0 {
+        fail LccError.OutOfRange
+    }
+    let n = lcc.cone_constant
+    let p = lcc_parallel(coord.lat_deg, lcc.e)
+    let r = lcc.ref_radius_m * (-n * (p.psi - lcc.ref_psi)).exp()
+    GridFactors {
+        convergence_deg: n * dlon_deg,
+        grid_scale: n * r / (lcc.ellipsoid.a_m * p.m),
+    }
+}
+
+/// Converts a slice of geographic coordinates into `output` (metres) without heap allocation.
+pub fn LambertConformalConic.forward_batch(
+    lcc: LambertConformalConic,
+    input: [GeoCoord],
+    mut output: [ProjectedCoord],
+) -> () fails { LccError } {
+    let len = input.len()
+    if len != output.len() {
+        fail LccError.BufferLengthMismatch { input_len: len, output_len: output.len() }
+    }
+    for i in 0u64..len {
+        output[i] = lcc.forward(input[i])?
+    }
+}
+
+/// Converts a slice of projected coordinates (metres) into `output` (degrees) without heap allocation.
+pub fn LambertConformalConic.inverse_batch(
+    lcc: LambertConformalConic,
+    input: [ProjectedCoord],
+    mut output: [GeoCoord],
+) -> () fails { LccError } {
+    let len = input.len()
+    if len != output.len() {
+        fail LccError.BufferLengthMismatch { input_len: len, output_len: output.len() }
+    }
+    for i in 0u64..len {
+        output[i] = lcc.inverse(input[i])?
+    }
+}
+
+/// What the formulas need of one parallel.
+@derive(Copy)
+priv struct LccParallel {
+    sin_lat: f64
+    /// The parallel's radius over the semi-major axis, EPSG's `m`.
+    m: f64
+    /// Isometric latitude, `-ln t` in EPSG's terms. Infinite at the poles.
+    psi: f64
+}
+
+priv fn lcc_parallel(lat_deg: f64, e: f64) -> LccParallel {
+    // Above 45 degrees from the distance to the pole, which keeps the digits close to it.
+    let (sin_lat, cos_lat) = if lat_deg.abs() > 45.0 {
+        let (s, c) = ((90.0 - lat_deg.abs()) * DEG_TO_RAD).sin_cos()
+        (c.copysign(lat_deg), s)
+    } else {
+        (lat_deg * DEG_TO_RAD).sin_cos()
+    }
+    let e_sin = e * sin_lat
+    LccParallel {
+        sin_lat,
+        m: cos_lat / (1.0 - e_sin * e_sin).sqrt(),
+        psi: asinh(sin_lat / cos_lat) - e * atanh(e_sin),
+    }
+}
+
+/// The cone constant `n` of two parallels that don't mirror each other.
+priv fn lcc_cone_constant(lat1_deg: f64, lat2_deg: f64, e: f64) -> f64 {
+    let p1 = lcc_parallel(lat1_deg, e)
+    let p2 = lcc_parallel(lat2_deg, e)
+    if (p1.psi - p2.psi).abs() >= LCC_CLOSE_PARALLELS {
+        return (p1.m.ln() - p2.m.ln()) / (p2.psi - p1.psi)
+    }
+    // d(ln m) / d(psi) is -sin(lat), so `n` is the mean of sin(lat) over psi from one parallel to
+    // the other. Simpson's rule has no 0 / 0, and gives sin(lat) itself when both are the same.
+    let mid = lcc_parallel(0.5 * (lat1_deg + lat2_deg), e)
+    let w1 = lcc_psi_rate(p1, e)
+    let w2 = lcc_psi_rate(p2, e)
+    let wm = 4.0 * lcc_psi_rate(mid, e)
+    (w1 * p1.sin_lat + wm * mid.sin_lat + w2 * p2.sin_lat) / (w1 + wm + w2)
+}
+
+/// d(psi) / d(lat), without the factor `1 - e^2` that all latitudes share.
+priv fn lcc_psi_rate(p: LccParallel, e: f64) -> f64 {
+    let w2 = 1.0 - e * e * p.sin_lat * p.sin_lat
+    1.0 / (w2 * w2.sqrt() * p.m)
+}
+
+/// Checks the origin and lays out the cone from a standard parallel, its scale factor and `n`.
+priv fn lcc_build(
+    ellipsoid: Ellipsoid,
+    origin_lat_deg: f64,
+    origin_lon_deg: f64,
+    false_easting_m: f64,
+    false_northing_m: f64,
+    parallel: LccParallel,
+    n: f64,
+    scale_factor: f64,
+) -> LambertConformalConic fails { LccError } {
+    if !origin_lat_deg.is_finite()
+        || !origin_lon_deg.is_finite()
+        || !false_easting_m.is_finite()
+        || !false_northing_m.is_finite()
+    {
+        fail LccError.NonFiniteInput
+    }
+    if origin_lat_deg.abs() > 90.0 || origin_lon_deg.abs() > 180.0 {
+        fail LccError.InvalidGeographicCoord
+    }
+    let tip_lat_deg = 90.0f64.copysign(n)
+    if origin_lat_deg == -tip_lat_deg {
+        fail LccError.OutOfRange
+    }
+
+    let e = lcc_eccentricity(ellipsoid)
+    let ref_radius_m = ellipsoid.a_m * scale_factor * parallel.m / n
+    let ref_psi = parallel.psi
+    let ref_northing_m = false_northing_m - ref_radius_m
+    if origin_lat_deg != tip_lat_deg {
+        ref_psi = lcc_parallel(origin_lat_deg, e).psi
+        ref_radius_m = ref_radius_m * (-n * (ref_psi - parallel.psi)).exp()
+        ref_northing_m = false_northing_m
+    }
+    LambertConformalConic {
+        ellipsoid,
+        origin_lat_deg,
+        origin_lon_deg,
+        false_easting_m,
+        false_northing_m,
+        e,
+        cone_constant: n,
+        ref_radius_m,
+        ref_psi,
+        ref_northing_m,
+    }
+}
+
+priv fn lcc_eccentricity(ellipsoid: Ellipsoid) -> f64 {
+    let f = 1.0 / ellipsoid.inv_f
+    (f * (2.0 - f)).sqrt()
+}
+
+/// The latitude in radians with the isometric latitude `psi`, by EPSG's repeated step.
+priv fn lcc_latitude_rad(psi: f64, e: f64) -> f64 fails { LccError } {
+    let lat = psi.sinh().atan()
+    for _ in 0u64..LCC_MAX_LATITUDE_STEPS {
+        let next = (psi + e * atanh(e * lat.sin())).sinh().atan()
+        if (next - lat).abs() <= LCC_LATITUDE_SETTLED_RAD {
+            return next
+        }
+        lat = next
+    }
+    fail LccError.LatitudeNotSettled
+}
+
+/// Checks a point and returns its longitude from the origin's meridian, in `(-180, 180]` degrees.
+priv fn lcc_validate_geo(lcc: LambertConformalConic, coord: GeoCoord) -> f64 fails { LccError } {
+    if !coord.lat_deg.is_finite() || !coord.lon_deg.is_finite() || !coord.height_m.is_finite() {
+        fail LccError.NonFiniteInput
+    }
+    if coord.lat_deg.abs() > 90.0 || coord.lon_deg.abs() > 180.0 {
+        fail LccError.InvalidGeographicCoord
+    }
+    if coord.lat_deg == -(90.0f64.copysign(lcc.cone_constant)) {
+        fail LccError.OutOfRange
+    }
+    wrap_delta_lon_deg(coord.lon_deg - lcc.origin_lon_deg)
+}
