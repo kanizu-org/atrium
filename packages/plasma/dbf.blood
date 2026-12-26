@@ -1,0 +1,427 @@
+namespace plasma
+
+// Reader for dBASE tables (`.dbf`), which hold the attributes of a Shapefile.
+//
+// A table is a header, a description of 32 bytes for each field, and rows of one length. Every value
+// is text, padded with blanks to the width of its field.
+
+/// A date in the Gregorian calendar.
+@derive(Copy, Eq, Show)
+pub struct DbfDate {
+    /// From 0 to 9999.
+    pub year: u16
+    /// From 1 to 12.
+    pub month: u8
+    /// From 1 to 31.
+    pub day: u8
+}
+
+/// One field of a row.
+@derive(Eq, Show)
+pub enum DbfValue {
+    /// No value. A table can't tell an empty text from none, so an empty text is this too.
+    Null
+    /// Text without the blanks after it. Blanks before it are kept.
+    Text(str)
+    /// A whole number in a field without decimals.
+    Integer(i64)
+    /// Any other number: the nearest `f64` to what the table says. A whole number that is too large
+    /// for an `i64` comes out this way too, and can lose digits.
+    Number(f64)
+    /// True or false.
+    Bool(bool)
+    /// A date.
+    Date(DbfDate)
+    /// A value that this reader doesn't interpret: its field has a type other than `C`, `N`, `F`, `L`
+    /// and `D`, or it doesn't fit its field's type, such as `12,5` for a number. It has the type
+    /// letter as a byte, and the bytes as they are, padding included: each is the character with the
+    /// same number, whatever the table's encoding.
+    Raw { letter: u8, text: str }
+}
+
+/// A column of a table.
+@derive(Eq, Show)
+pub struct DbfField {
+    /// The name, which most programs cut to 10 bytes. Names can repeat.
+    pub name: str
+    /// The type letter as a byte: `C` text, `N` and `F` numbers, `L` true or false, `D` dates.
+    pub letter: u8
+    /// How many bytes a value takes.
+    pub width: u8
+    /// How many digits a number has after the point.
+    pub decimals: u8
+}
+
+/// A row that isn't deleted.
+@derive(Eq, Show)
+pub struct DbfRow {
+    /// The row's number in the file, from 1. Deleted rows count.
+    pub number: u64
+    /// A value for each field.
+    pub values: Vec<DbfValue>
+}
+
+/// The contents of a `.dbf`.
+@derive(Eq, Show)
+pub struct DbfTable {
+    pub fields: Vec<DbfField>
+    /// The rows in file order, without the deleted ones.
+    pub rows: Vec<DbfRow>
+    /// How many rows the file has, with the deleted ones.
+    pub row_count: u64
+}
+
+/// What is wrong with a table.
+@derive(Eq, Show)
+pub enum DbfErrorKind {
+    /// The file ends before its header or before the last of the rows that the header promises.
+    UnexpectedEnd
+    /// The header contradicts itself: a field has no width, or the fields don't add up to a row.
+    InvalidHeader
+    /// There is text beyond ASCII, and nothing says in which encoding. The caller has to.
+    EncodingNeeded
+    /// There is text beyond ASCII in an encoding that this package has no table for. This is what the
+    /// `.cpg` or the header calls it.
+    UnsupportedEncoding(str)
+    /// The text isn't in the encoding that it should be in.
+    InvalidText
+}
+
+/// Why a table can't be read, and where.
+@derive(Eq, Show)
+pub struct DbfError {
+    pub kind: DbfErrorKind
+    /// The row's number in the file, from 1. `.None` for the header.
+    pub row: Option<u64>
+    /// The number of the field, from 1, if it's one field.
+    pub field: Option<u64>
+}
+
+const DBF_HEADER: u64 = 32u64
+const DBF_NAME: u64 = 11u64
+
+/// Reads a dBASE table: text (`C`), numbers (`N` and `F`), true or false (`L`) and dates (`D`).
+///
+/// The encoding of the texts is the first of these that is there:
+/// 1. `encoding`, the caller's word.
+/// 2. `cpg`, the text of the `.cpg` file that belongs to the table.
+/// 3. The language byte of the header. Hexadecimal 57 means "the ANSI code page of the computer",
+///    which can be any, so it counts as saying nothing.
+///
+/// Texts in ASCII need none of them. Any other text without a known encoding is an error.
+///
+/// Memo files aren't read. The input isn't trusted: lengths and counts are checked against the bytes,
+/// and no input traps.
+pub fn read_dbf(bytes: [u8], cpg: Option<str>, encoding: Option<TextEncoding>) -> DbfTable fails { DbfError } {
+    if bytes.len() < DBF_HEADER {
+        fail dbf_header_error(.UnexpectedEnd)
+    }
+    let row_count = std.bytes.load_u32_le(bytes, 4u64).to_u64()
+    let header_size = std.bytes.load_u16_le(bytes, 8u64).to_u64()
+    let row_size = std.bytes.load_u16_le(bytes, 10u64).to_u64()
+    if header_size < DBF_HEADER {
+        fail dbf_header_error(.InvalidHeader)
+    }
+    // This holds back a count that would need more memory than the file justifies.
+    if header_size > bytes.len() || row_count * row_size > bytes.len() - header_size {
+        fail dbf_header_error(.UnexpectedEnd)
+    }
+    let known = dbf_encoding(encoding, cpg, bytes[29u64])
+    let units: Vec<u32> = []
+    let fields = dbf_fields(bytes[DBF_HEADER..header_size], known, mut units)?
+    // The byte before the first field marks deleted rows.
+    let used = 1u64
+    for field in fields {
+        used += field.width.to_u64()
+    }
+    if used != row_size {
+        fail dbf_header_error(.InvalidHeader)
+    }
+
+    let rows: Vec<DbfRow> = []
+    for i in 0u64..row_count {
+        let at = header_size + i * row_size
+        if bytes[at] == '*' {
+            continue
+        }
+        at += 1u64
+        let values = Vec.with_capacity<DbfValue>(fields.len())
+        for f in 0u64..fields.len() {
+            let end = at + fields[f].width.to_u64()
+            let value = try {
+                dbf_value(fields[f], bytes[at..end], known, mut units)?
+            } catch {
+                kind => fail DbfError { kind, row: .Some(i + 1u64), field: .Some(f + 1u64) },
+            }
+            values.push(move value)
+            at = end
+        }
+        rows.push(DbfRow { number: i + 1u64, values })
+    }
+    DbfTable { fields, rows, row_count }
+}
+
+priv fn dbf_header_error(move kind: DbfErrorKind) -> DbfError {
+    DbfError { kind, row: .None, field: .None }
+}
+
+priv fn dbf_fields(bytes: [u8], encoding: DbfEncoding, mut units: Vec<u32>) -> Vec<DbfField> fails { DbfError } {
+    let fields: Vec<DbfField> = []
+    let at = 0u64
+    // A carriage return ends the list. Some programs leave it out.
+    while at + 32u64 <= bytes.len() && bytes[at] != '\r' {
+        let name = bytes[at..at + DBF_NAME]
+        let width = bytes[at + 16u64]
+        // Without a width, a row could have any number of values without having the bytes for them.
+        if width == 0u8 {
+            fail dbf_header_error(.InvalidHeader)
+        }
+        let text = try {
+            dbf_text(name, DBF_NAME - 1u64, encoding, mut units)?
+        } catch {
+            kind => fail DbfError { kind, row: .None, field: .Some(fields.len() + 1u64) },
+        }
+        fields.push(DbfField { name: text, letter: bytes[at + 11u64], width, decimals: bytes[at + 17u64] })
+        at += 32u64
+    }
+    fields
+}
+
+// --- Values ---
+
+priv fn dbf_value(
+    field: DbfField,
+    bytes: [u8],
+    encoding: DbfEncoding,
+    mut units: Vec<u32>,
+) -> DbfValue fails { DbfErrorKind } {
+    if field.letter == 'C' {
+        let text = dbf_text(bytes, bytes.len(), encoding, mut units)?
+        return if text.is_empty() { .Null } else { .Text(text) }
+    }
+    let found: Option<DbfValue> = match field.letter {
+        'N' | 'F' => dbf_number(dbf_trim(bytes), field.decimals),
+        'L' => dbf_bool(dbf_trim(bytes)),
+        'D' => dbf_date(bytes),
+        _ => .None,
+    }
+    found ?? DbfValue.Raw { letter: field.letter, text: dbf_raw_text(bytes) }
+}
+
+// Some programs pad with zero bytes in place of blanks.
+priv fn dbf_is_padding(byte: u8) -> bool {
+    byte == ' ' || byte == 0u8
+}
+
+priv fn dbf_trim(bytes: [u8]) -> [u8] {
+    let from = 0u64
+    let to = bytes.len()
+    while from < to && dbf_is_padding(bytes[from]) {
+        from += 1u64
+    }
+    while to > from && dbf_is_padding(bytes[to - 1u64]) {
+        to -= 1u64
+    }
+    bytes[from..to]
+}
+
+priv fn dbf_number(digits: [u8], decimals: u8) -> Option<DbfValue> {
+    // Programs fill a field with asterisks if the number is too wide for it, or if there is none.
+    if digits.all({ b => b == '*' }) {
+        return .Some(.Null)
+    }
+    if decimals == 0u8 {
+        let whole: Option<i64> = try {
+            .Some(std.num.parse_i64_bytes(digits)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow => .None,
+        }
+        if whole is .Some(n) {
+            return .Some(.Integer(n))
+        }
+    }
+    let number = std.num.parse_f64_bytes(digits) ?? std.f64.NAN
+    if number.is_finite() { .Some(.Number(number)) } else { .None }
+}
+
+priv fn dbf_bool(letters: [u8]) -> Option<DbfValue> {
+    if letters.len() == 0u64 {
+        return .Some(.Null)
+    }
+    if letters.len() > 1u64 {
+        return .None
+    }
+    match letters[0u64] {
+        'T' | 't' | 'Y' | 'y' => .Some(.Bool(true)),
+        'F' | 'f' | 'N' | 'n' => .Some(.Bool(false)),
+        '?' => .Some(.Null),
+        _ => .None,
+    }
+}
+
+// Four digits for the year, two for the month and two for the day. Some programs write a year before
+// 1000 with blanks in place of its zeros.
+priv fn dbf_date(bytes: [u8]) -> Option<DbfValue> {
+    let digits = dbf_trim(bytes)
+    if digits.all({ b => b == '0' }) {
+        return .Some(.Null)
+    }
+    if bytes.len() != 8u64 || bytes[7u64] == ' ' || !digits.all({ b => b >= '0' && b <= '9' }) {
+        return .None
+    }
+    let number = 0u32
+    for b in digits {
+        number = number * 10u32 + (b - '0').to_u32()
+    }
+    let year = number / 10000u32
+    let month = number / 100u32 % 100u32
+    let day = number % 100u32
+    let leap = year % 4u32 == 0u32 && (year % 100u32 != 0u32 || year % 400u32 == 0u32)
+    let last = match month {
+        2u32 => if leap { 29u32 } else { 28u32 },
+        4u32 | 6u32 | 9u32 | 11u32 => 30u32,
+        _ => 31u32,
+    }
+    if month < 1u32 || month > 12u32 || day < 1u32 || day > last {
+        return .None
+    }
+    .Some(.Date(DbfDate { year: year.to_u16(), month: month.to_u8(), day: day.to_u8() }))
+}
+
+priv fn dbf_raw_text(bytes: [u8]) -> str {
+    let text = std.text.Builder.new()
+    for b in bytes {
+        let _ = text.push_scalar(b.to_u32())
+    }
+    text.finish()
+}
+
+// --- Text ---
+
+// What is known about the encoding of a table.
+priv enum DbfEncoding {
+    Known(TextEncoding)
+    Unsupported(str)
+    Unknown
+}
+
+priv fn dbf_encoding(caller: Option<TextEncoding>, cpg: Option<str>, language: u8) -> DbfEncoding {
+    if caller is .Some(encoding) {
+        return .Known(encoding.clone())
+    }
+    if cpg is .Some(text) {
+        let name = text.trim()
+        if !name.is_empty() {
+            return dbf_named_encoding(name)
+        }
+    }
+    match language {
+        0x00u8 | 0x57u8 => .Unknown,
+        0x03u8 | 0x58u8 | 0x59u8 => .Known(.Page(windows_1252())),
+        0x13u8 | 0x7Bu8 => .Known(.Page(shift_jis())),
+        other => .Unsupported("language byte $other"),
+    }
+}
+
+// The encoding that a `.cpg` names. Programs write `UTF-8` or `65001`, `932`, `CP932` or `ANSI 932`,
+// and `ISO-8859-1` or `ISO 88591`, so only letters and digits count.
+priv fn dbf_named_encoding(name: str) -> DbfEncoding {
+    let key = ""
+    for c in name.chars() {
+        if c >= 'a' && c <= 'z' {
+            key.push_byte(c.to_u8() - 32u8)
+        } else if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+            key.push_byte(c.to_u8())
+        }
+    }
+    for prefix in ["CP", "ANSI", "WINDOWS", "MS"] {
+        if key.starts_with(prefix) {
+            key = key[prefix.len()..key.len()].clone()
+            break
+        }
+    }
+    if key == "UTF8" || key == "65001" {
+        return .Known(.Utf8)
+    }
+    if key == "932" || key == "SHIFTJIS" || key == "SJIS" || key == "31J" {
+        return .Known(.Page(shift_jis()))
+    }
+    if key == "1252" {
+        return .Known(.Page(windows_1252()))
+    }
+    if key == "ISO88591" || key == "88591" || key == "28591" || key == "LATIN1" {
+        return .Known(.Page(iso_8859_1()))
+    }
+    .Unsupported(name.clone())
+}
+
+// The text of a name or value up to the first zero byte, without the blanks at its end. A text
+// with `full` bytes or more can be cut: half a character at its end is left out then.
+priv fn dbf_text(
+    bytes: [u8],
+    full: u64,
+    encoding: DbfEncoding,
+    mut units: Vec<u32>,
+) -> str fails { DbfErrorKind } {
+    let end = bytes.find_byte(0u64, bytes.len(), 0u8)
+    while end > 0u64 && bytes[end - 1u64] == ' ' {
+        end -= 1u64
+    }
+    let text = bytes[0u64..end]
+    // Every encoding of a table has ASCII below 80.
+    if text.all({ b => b < 128u8 }) {
+        return std.text.from_utf8_slice(text) ?? ""
+    }
+    match encoding {
+        .Unknown => fail .EncodingNeeded,
+        .Unsupported(name) => fail .UnsupportedEncoding(name.clone()),
+        .Known(known) => {
+            units.clear()
+            for b in text {
+                units.push(b.to_u32())
+            }
+            let out = std.text.Builder.new()
+            let at = 0u64
+            while at < units.len() {
+                if decode_at(known, units, at) is .Some(c) {
+                    let _ = out.push_scalar(c.code)
+                    at += c.size
+                } else if end >= full && dbf_starts_char(known, units[at..units.len()]) {
+                    break
+                } else {
+                    fail .InvalidText
+                }
+            }
+            out.finish()
+        }
+    }
+}
+
+// Whether there are bytes that make `units` one character if they follow it.
+priv fn dbf_starts_char(encoding: TextEncoding, units: [u32]) -> bool {
+    match encoding {
+        .Utf8 => {
+            // Which second bytes are good depends on the first byte, but one of these two always is.
+            for more in [0x80u32, 0xBFu32] {
+                let whole = units.to_vec()
+                while whole.len() < 4u64 {
+                    whole.push(more)
+                    if decode_at(encoding, whole, 0u64) is .Some(c) && c.size == whole.len() {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .Page(_) => {
+            if units.len() == 1u64 {
+                for second in 0x40u32..0x100u32 {
+                    if decode_at(encoding, [units[0u64], second], 0u64) is .Some(_) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+    }
+}
