@@ -1,0 +1,1737 @@
+namespace marrow
+
+// Exact snap-rounding polygon union (dissolve) in O((n + k) log n) time.
+//
+// Snaps all corners and edge crossings to a caller-chosen square grid using exact 128-bit
+// integer predicates (no floating-point orientation decisions), resolves each area's own
+// rings by the odd-even rule, merges all areas by positive winding, extracts OGC-valid
+// counter-clockwise outer rings and clockwise holes, and emits a canonical order independent
+// of the input order.
+
+/// Maximum absolute coordinate in grid cells (`10^12`, covering 25x Earth's circumference in mm).
+pub const UNION_MAX_GRID: i64 = 1000000000000i64
+
+/// What is wrong with the input to `union_areas`.
+@derive(Copy, Eq, Show)
+pub enum UnionError {
+    /// `grid_size` is NaN, infinite, or not above zero.
+    InvalidGridSize
+    /// `ring_ends` or `area_ends` do not fit `points`, or a ring has fewer than 3 corners.
+    InvalidRings
+    /// A coordinate is NaN, infinite, or snaps beyond `±UNION_MAX_GRID` grid cells from zero.
+    InvalidCoordinate
+}
+
+/// The joined shape of one or more areas, in the same flat layout as `AreaIndex.build`:
+///
+/// - `points`: corners in the caller's unit, snapped to multiples of `grid_size`. Each ring
+///   closes implicitly from its last corner back to its first (no repeated closing corner).
+/// - `ring_ends`: for each ring, the position in `points` just after its last corner.
+/// - `area_ends`: for each area, the position in `ring_ends` just after its last ring.
+///   The first ring of each area is its counter-clockwise outer boundary; any following rings
+///   are its clockwise holes.
+///
+/// Canonical order (independent of input order): every ring starts at its lexicographically
+/// smallest corner `(min x, then min y)`, holes within an area are sorted lexicographically,
+/// and areas are sorted lexicographically by their outer ring.
+///
+/// Touching corners: shapes that touch only at a single corner remain separate areas, and a
+/// hole that touches its outline (or another hole) at one corner remains a separate hole.
+@derive(Eq, Show)
+pub struct JoinedAreas {
+    pub points: Vec<Point2>
+    pub ring_ends: Vec<u64>
+    pub area_ends: Vec<u64>
+}
+
+/// Joins any number of areas with holes into one OGC-valid shape on a square grid of step `grid_size`.
+///
+/// - `points`, `ring_ends`, `area_ends`: input areas in the same layout as `AreaIndex.build`.
+///   An empty input (`points`, `ring_ends`, `area_ends` all empty) returns an empty `JoinedAreas`.
+///   Input rings may have any winding, repeat corners, cross themselves, or lose all their area
+///   on the grid; none of those is an error. Inside an area means inside an odd number of its own
+///   rings, and a point belongs to the result if it lies inside at least one area.
+/// - `grid_size`: grid spacing in the unit of `points`, strictly above zero (no default; for
+///   example, `0.001` in metres is 1 mm, `1.0` in millimetres is 1 mm, `1e-6` in degrees is ~10 cm).
+pub fn union_areas(
+    points: [Point2],
+    ring_ends: [u64],
+    area_ends: [u64],
+    grid_size: f64,
+) -> JoinedAreas fails { UnionError } {
+    if !grid_size.is_finite() || grid_size <= 0.0 {
+        fail UnionError.InvalidGridSize
+    }
+    if area_ends.len() == 0u64 {
+        if ring_ends.len() != 0u64 || points.len() != 0u64 {
+            fail UnionError.InvalidRings
+        }
+        return JoinedAreas { points: [], ring_ends: [], area_ends: [] }
+    }
+    if !union_ends_fit(ring_ends, 3u64, points.len()) || !union_ends_fit(area_ends, 1u64, ring_ends.len()) {
+        fail UnionError.InvalidRings
+    }
+
+    // Snap all input points to integer grid coordinates.
+    let snapped = Vec.with_capacity<UnionPt>(points.len())
+    let max_f = UNION_MAX_GRID.to_f64()
+    for p in points {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            fail UnionError.InvalidCoordinate
+        }
+        let gx = (p.x / grid_size + 0.5).floor()
+        let gy = (p.y / grid_size + 0.5).floor()
+        if !gx.is_finite() || !gy.is_finite() || gx.abs() > max_f || gy.abs() > max_f {
+            fail UnionError.InvalidCoordinate
+        }
+        snapped.push(UnionPt { x: gx.to_i64(), y: gy.to_i64() })
+    }
+
+    // Stage 1: Resolve each individual area's own odd-even parity into oriented segments
+    // (delta = +1 when interior is to the left of lo -> hi, -1 when interior is to the right).
+    let global_segs = Vec.with_capacity<UnionSeg>(points.len())
+    let r_idx = 0u64
+    let p_start = 0u64
+    for area_end in area_ends {
+        let area_ring_count = area_end - r_idx
+        if area_ring_count == 1u64 {
+            let r_end = ring_ends[r_idx]
+            if !union_try_fast_simple_ring(snapped[p_start..r_end], mut global_segs) {
+                let area_raw: Vec<UnionSeg> = []
+                union_collect_ring_raw_segs(snapped[p_start..r_end], mut area_raw)
+                union_resolve_single_area_oddeven(move area_raw, mut global_segs)
+            }
+            p_start = r_end
+            r_idx = area_end
+        } else {
+            let area_raw: Vec<UnionSeg> = []
+            while r_idx < area_end {
+                let r_end = ring_ends[r_idx]
+                union_collect_ring_raw_segs(snapped[p_start..r_end], mut area_raw)
+                p_start = r_end
+                r_idx += 1u64
+            }
+            union_resolve_single_area_oddeven(move area_raw, mut global_segs)
+        }
+    }
+
+    if global_segs.len() == 0u64 {
+        return JoinedAreas { points: [], ring_ends: [], area_ends: [] }
+    }
+
+    // Stage 2: Fast cancellation of identical opposite edges + Iterated Snap Rounding + union sweep.
+    let boundary = union_resolve_union_winding(move global_segs)
+    if boundary.len() == 0u64 {
+        return JoinedAreas { points: [], ring_ends: [], area_ends: [] }
+    }
+
+    // Stage 3: Extract simple oriented rings, strip collinear midpoints, assign holes via BoxIndex,
+    // and emit in canonical order.
+    union_build_joined_areas(move boundary, grid_size)
+}
+
+// --- Private types & constants (prefixed with `union_` so parallel marrow jobs cannot clash) ---
+
+const UNION_MAX_SNAP_PASSES: u64 = 16u64
+const UNION_NIL: u32 = 4294967295u32
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct UnionPt {
+    x: i64
+    y: i64
+}
+
+/// Canonical segment (`a < b` lexicographically) carrying a signed winding delta.
+@derive(Copy, Eq)
+priv struct UnionSeg {
+    a: UnionPt
+    b: UnionPt
+    delta: i64
+}
+
+/// Directed boundary edge from `from` to `to` with interior on its left.
+@derive(Copy, Eq)
+priv struct UnionDirEdge {
+    from: UnionPt
+    to: UnionPt
+}
+
+/// Two's complement signed 128-bit integer for overflow-free exact predicates.
+@derive(Copy, Eq)
+priv struct UnionI128 {
+    hi: u64
+    lo: u64
+}
+
+/// Unsigned 128-bit integer for exact rounded intersection division.
+@derive(Copy, Eq)
+priv struct UnionU128 {
+    hi: u64
+    lo: u64
+}
+
+priv fn union_ends_fit(ends: [u64], min_step: u64, total: u64) -> bool {
+    if ends.len() == 0u64 {
+        return total == 0u64
+    }
+    let prev = 0u64
+    for end in ends {
+        if end < prev || end > total || end - prev < min_step {
+            return false
+        }
+        prev = end
+    }
+    prev == total
+}
+
+// --- Exact 128-bit arithmetic ---
+
+@inline
+priv fn union_i128_zero() -> UnionI128 {
+    UnionI128 { hi: 0u64, lo: 0u64 }
+}
+
+@inline @overflow(wrap)
+priv fn union_i128_from_i64(v: i64) -> UnionI128 {
+    let hi = (v >> 63i64).to_u64()
+    UnionI128 { hi, lo: v.to_u64() }
+}
+
+@inline @overflow(wrap)
+priv fn union_i128_neg(a: UnionI128) -> UnionI128 {
+    let lo = 0u64 - a.lo
+    let borrow: u64 = if a.lo != 0u64 { 1u64 } else { 0u64 }
+    UnionI128 { hi: (0u64 - a.hi) - borrow, lo }
+}
+
+@inline @overflow(wrap)
+priv fn union_i128_add(a: UnionI128, b: UnionI128) -> UnionI128 {
+    let lo = a.lo + b.lo
+    let carry: u64 = if lo < a.lo { 1u64 } else { 0u64 }
+    UnionI128 { hi: a.hi + b.hi + carry, lo }
+}
+
+@inline @overflow(wrap)
+priv fn union_i128_sub(a: UnionI128, b: UnionI128) -> UnionI128 {
+    let lo = a.lo - b.lo
+    let borrow: u64 = if a.lo < b.lo { 1u64 } else { 0u64 }
+    UnionI128 { hi: a.hi - b.hi - borrow, lo }
+}
+
+@inline
+priv fn union_i128_is_neg(a: UnionI128) -> bool {
+    a.hi.to_i64() < 0i64
+}
+
+@inline
+priv fn union_i128_is_zero(a: UnionI128) -> bool {
+    a.hi == 0u64 && a.lo == 0u64
+}
+
+@inline
+priv fn union_i128_sign(a: UnionI128) -> i64 {
+    if a.hi == 0u64 && a.lo == 0u64 {
+        0i64
+    } else if a.hi.to_i64() < 0i64 {
+        -1i64
+    } else {
+        1i64
+    }
+}
+
+@inline
+priv fn union_i128_cmp(a: UnionI128, b: UnionI128) -> i64 {
+    let ahi = a.hi.to_i64()
+    let bhi = b.hi.to_i64()
+    if ahi < bhi {
+        -1i64
+    } else if ahi > bhi {
+        1i64
+    } else if a.lo < b.lo {
+        -1i64
+    } else if a.lo > b.lo {
+        1i64
+    } else {
+        0i64
+    }
+}
+
+@inline @overflow(wrap)
+priv fn union_i128_abs_u128(a: UnionI128) -> UnionU128 {
+    if union_i128_is_neg(a) {
+        let n = union_i128_neg(a)
+        UnionU128 { hi: n.hi, lo: n.lo }
+    } else {
+        UnionU128 { hi: a.hi, lo: a.lo }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn union_i128_mul(a: i64, b: i64) -> UnionI128 {
+    let p = a.to_u64().mul_wide(b.to_u64())
+    let adj_a = (b & (a >> 63i64)).to_u64()
+    let adj_b = (a & (b >> 63i64)).to_u64()
+    UnionI128 { hi: p.hi - adj_a - adj_b, lo: p.lo }
+}
+
+/// Multiplies a 128-bit signed integer `a` (magnitude < 2^85) by `b: i64` (magnitude < 2^42).
+@inline @overflow(wrap)
+priv fn union_i128_mul_i64(a: UnionI128, b: i64) -> UnionI128 {
+    let neg = union_i128_is_neg(a) != (b < 0i64)
+    let ua = union_i128_abs_u128(a)
+    let ub: u64 = if b < 0i64 { (0u64 - b.to_u64()) } else { b.to_u64() }
+    let p_lo = ua.lo.mul_wide(ub)
+    let p_hi = ua.hi * ub
+    let res = UnionI128 { hi: p_hi + p_lo.hi, lo: p_lo.lo }
+    if neg { union_i128_neg(res) } else { res }
+}
+
+@inline @overflow(wrap)
+priv fn union_u128_add(a: UnionU128, b: UnionU128) -> UnionU128 {
+    let lo = a.lo + b.lo
+    let carry: u64 = if lo < a.lo { 1u64 } else { 0u64 }
+    UnionU128 { hi: a.hi + b.hi + carry, lo }
+}
+
+@inline @overflow(wrap)
+priv fn union_u128_sub(a: UnionU128, b: UnionU128) -> UnionU128 {
+    let lo = a.lo - b.lo
+    let borrow: u64 = if a.lo < b.lo { 1u64 } else { 0u64 }
+    UnionU128 { hi: a.hi - b.hi - borrow, lo }
+}
+
+@inline
+priv fn union_u128_ge(a: UnionU128, b: UnionU128) -> bool {
+    a.hi > b.hi || (a.hi == b.hi && a.lo >= b.lo)
+}
+
+@inline @overflow(wrap)
+priv fn union_u128_mul_u64(a: UnionU128, b: u64) -> UnionU128 {
+    let p_lo = a.lo.mul_wide(b)
+    let p_hi = a.hi * b
+    UnionU128 { hi: p_hi + p_lo.hi, lo: p_lo.lo }
+}
+
+/// Exact unsigned 128-bit division returning the quotient (fits in `u64` for our inputs).
+@overflow(wrap)
+priv fn union_u128_div_u64(num: UnionU128, den: UnionU128) -> u64 {
+    if num.hi == 0u64 && den.hi == 0u64 {
+        return num.lo / den.lo
+    }
+    let rem = UnionU128 { hi: 0u64, lo: 0u64 }
+    let q = UnionU128 { hi: 0u64, lo: 0u64 }
+    for bit_idx in 0u64..128u64 {
+        let shift = 127u64 - bit_idx
+        let bit: u64 = if shift >= 64u64 {
+            (num.hi >> (shift - 64u64)) & 1u64
+        } else {
+            (num.lo >> shift) & 1u64
+        }
+        rem = UnionU128 {
+            hi: (rem.hi << 1u64) | (rem.lo >> 63u64),
+            lo: (rem.lo << 1u64) | bit,
+        }
+        q = UnionU128 {
+            hi: (q.hi << 1u64) | (q.lo >> 63u64),
+            lo: q.lo << 1u64,
+        }
+        if union_u128_ge(rem, den) {
+            rem = union_u128_sub(rem, den)
+            q.lo = q.lo | 1u64
+        }
+    }
+    q.lo
+}
+
+/// Exact 128-bit 2D cross product `(b - a) x (c - a)`: > 0 for CCW (left turn), < 0 for CW.
+@inline
+priv fn union_cross(a: UnionPt, b: UnionPt, c: UnionPt) -> UnionI128 {
+    union_i128_sub(
+        union_i128_mul(b.x - a.x, c.y - a.y),
+        union_i128_mul(b.y - a.y, c.x - a.x),
+    )
+}
+
+@inline
+priv fn union_orient(a: UnionPt, b: UnionPt, c: UnionPt) -> i64 {
+    let dx1 = b.x - a.x
+    let dy1 = b.y - a.y
+    let dx2 = c.x - a.x
+    let dy2 = c.y - a.y
+    let lim = 2000000000i64
+    if dx1 >= -lim && dx1 <= lim && dy1 >= -lim && dy1 <= lim && dx2 >= -lim && dx2 <= lim && dy2 >= -lim && dy2 <= lim {
+        let d = dx1 * dy2 - dy1 * dx2
+        return if d < 0i64 { -1i64 } else if d > 0i64 { 1i64 } else { 0i64 }
+    }
+    union_i128_sign(union_i128_sub(union_i128_mul(dx1, dy2), union_i128_mul(dy1, dx2)))
+}
+
+@inline
+priv fn union_pt_lt(a: UnionPt, b: UnionPt) -> bool {
+    a.x < b.x || (a.x == b.x && a.y < b.y)
+}
+
+@inline
+priv fn union_make_seg(p: UnionPt, q: UnionPt, sign: i64) -> UnionSeg {
+    if union_pt_lt(p, q) {
+        UnionSeg { a: p, b: q, delta: sign }
+    } else {
+        UnionSeg { a: q, b: p, delta: -sign }
+    }
+}
+
+priv fn union_collect_ring_raw_segs(pts: [UnionPt], mut out: Vec<UnionSeg>) {
+    let n = pts.len()
+    if n < 3u64 {
+        return
+    }
+    let prev = pts[n - 1u64]
+    for cur in pts {
+        if prev != cur {
+            out.push(union_make_seg(prev, cur, 1i64))
+        }
+        prev = cur
+    }
+}
+
+/// Fast path for a single 3- or 4-vertex ring (e.g. triangles and axis-aligned squares):
+/// checks non-self-intersection in O(1) and emits oriented segments without a sweep line.
+priv fn union_try_fast_simple_ring(pts: [UnionPt], mut out: Vec<UnionSeg>) -> bool {
+    // Strip consecutive duplicates (including closing duplicate).
+    let clean: [UnionPt; 5] = [UnionPt { x: 0i64, y: 0i64 }; 5]
+    let len = 0u64
+    for p in pts {
+        if len > 0u64 && clean[len - 1u64] == p {
+            continue
+        }
+        if len >= 5u64 {
+            return false
+        }
+        clean[len] = p
+        len += 1u64
+    }
+    while len > 1u64 && clean[len - 1u64] == clean[0u64] {
+        len -= 1u64
+    }
+    if len < 3u64 {
+        // Degenerate ring loses all area -> handled!
+        return true
+    }
+    if len > 4u64 {
+        return false
+    }
+
+    if len == 3u64 {
+        let s = union_orient(clean[0u64], clean[1u64], clean[2u64])
+        if s == 0i64 {
+            return true
+        }
+        let dir = if s > 0i64 { 1i64 } else { -1i64 }
+        out.push(union_make_seg(clean[0u64], clean[1u64], dir))
+        out.push(union_make_seg(clean[1u64], clean[2u64], dir))
+        out.push(union_make_seg(clean[2u64], clean[0u64], dir))
+        return true
+    }
+
+    // len == 4: check that opposite edges (0-1, 2-3) and (1-2, 3-0) do not intersect, and no duplicate vertex.
+    if clean[0u64] == clean[2u64] || clean[1u64] == clean[3u64] {
+        return false
+    }
+    if union_segs_intersect_or_touch(clean[0u64], clean[1u64], clean[2u64], clean[3u64]) {
+        return false
+    }
+    if union_segs_intersect_or_touch(clean[1u64], clean[2u64], clean[3u64], clean[0u64]) {
+        return false
+    }
+    let area2 = union_i128_add(
+        union_cross(clean[0u64], clean[1u64], clean[2u64]),
+        union_cross(clean[0u64], clean[2u64], clean[3u64]),
+    )
+    let s = union_i128_sign(area2)
+    if s == 0i64 {
+        return true
+    }
+    let dir = if s > 0i64 { 1i64 } else { -1i64 }
+    out.push(union_make_seg(clean[0u64], clean[1u64], dir))
+    out.push(union_make_seg(clean[1u64], clean[2u64], dir))
+    out.push(union_make_seg(clean[2u64], clean[3u64], dir))
+    out.push(union_make_seg(clean[3u64], clean[0u64], dir))
+    true
+}
+
+priv fn union_on_segment(a: UnionPt, b: UnionPt, p: UnionPt) -> bool {
+    if union_orient(a, b, p) != 0i64 {
+        return false
+    }
+    let min_x = if a.x < b.x { a.x } else { b.x }
+    let max_x = if a.x > b.x { a.x } else { b.x }
+    let min_y = if a.y < b.y { a.y } else { b.y }
+    let max_y = if a.y > b.y { a.y } else { b.y }
+    p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y
+}
+
+priv fn union_segs_intersect_or_touch(a: UnionPt, b: UnionPt, c: UnionPt, d: UnionPt) -> bool {
+    let o1 = union_orient(a, b, c)
+    let o2 = union_orient(a, b, d)
+    let o3 = union_orient(c, d, a)
+    let o4 = union_orient(c, d, b)
+    if o1 != o2 && o3 != o4 {
+        return true
+    }
+    (o1 == 0i64 && union_on_segment(a, b, c))
+        || (o2 == 0i64 && union_on_segment(a, b, d))
+        || (o3 == 0i64 && union_on_segment(c, d, a))
+        || (o4 == 0i64 && union_on_segment(c, d, b))
+}
+
+/// Computes `floor(a + r * (num_u / den_u) + 0.5)` using exact unsigned 128-bit arithmetic,
+/// matching the half-open pixel partition `[hx - 0.5, hx + 0.5)`.
+priv fn union_floor_half(a: i64, r: i64, num_u: UnionU128, den_u: UnionU128) -> i64 {
+    if r == 0i64 {
+        return a
+    }
+    let abs_r: u64 = if r < 0i64 { (-r).to_u64() } else { r.to_u64() }
+    let two_den = union_u128_add(den_u, den_u)
+    let prod = union_u128_mul_u64(num_u, abs_r)
+    let two_prod = union_u128_add(prod, prod)
+    if r > 0i64 {
+        let q = union_u128_div_u64(union_u128_add(two_prod, den_u), two_den).to_i64()
+        a + q
+    } else if union_u128_ge(den_u, two_prod) {
+        a
+    } else {
+        let diff = union_u128_sub(two_prod, den_u)
+        let diff_minus_one = union_u128_sub(diff, UnionU128 { hi: 0u64, lo: 1u64 })
+        let step = union_u128_div_u64(diff_minus_one, two_den).to_i64() + 1i64
+        a - step
+    }
+}
+
+/// Computes the snapped grid point where two segments properly cross (excluding shared endpoints).
+/// Returns `.Some(pt)` iff the segments properly cross in their interiors, rounded to the
+/// unique half-open pixel `[hx - 0.5, hx + 0.5) x [hy - 0.5, hy + 0.5)` containing the crossing.
+priv fn union_proper_crossing_grid_pt(s1: UnionSeg, s2: UnionSeg) -> Option<UnionPt> {
+    // Quick bbox reject.
+    let s1_min_y = if s1.a.y < s1.b.y { s1.a.y } else { s1.b.y }
+    let s1_max_y = if s1.a.y > s1.b.y { s1.a.y } else { s1.b.y }
+    let s2_min_y = if s2.a.y < s2.b.y { s2.a.y } else { s2.b.y }
+    let s2_max_y = if s2.a.y > s2.b.y { s2.a.y } else { s2.b.y }
+    if s1.b.x < s2.a.x || s2.b.x < s1.a.x || s1_max_y < s2_min_y || s2_max_y < s1_min_y {
+        return .None
+    }
+    if s1.a == s2.a || s1.a == s2.b || s1.b == s2.a || s1.b == s2.b {
+        return .None
+    }
+
+    let o1 = union_orient(s1.a, s1.b, s2.a)
+    let o2 = union_orient(s1.a, s1.b, s2.b)
+    let o3 = union_orient(s2.a, s2.b, s1.a)
+    let o4 = union_orient(s2.a, s2.b, s1.b)
+    if !((o1 > 0i64 && o2 < 0i64 || o1 < 0i64 && o2 > 0i64)
+        && (o3 > 0i64 && o4 < 0i64 || o3 < 0i64 && o4 > 0i64))
+    {
+        return .None
+    }
+
+    // Exact parameter t = cross(s2.a - s1.a, s2.b - s2.a) / cross(s1.b - s1.a, s2.b - s2.a).
+    let rx = s1.b.x - s1.a.x
+    let ry = s1.b.y - s1.a.y
+    let sx = s2.b.x - s2.a.x
+    let sy = s2.b.y - s2.a.y
+    let den_signed = union_i128_sub(union_i128_mul(rx, sy), union_i128_mul(ry, sx))
+    let num_signed = union_i128_sub(
+        union_i128_mul(s2.a.x - s1.a.x, sy),
+        union_i128_mul(s2.a.y - s1.a.y, sx),
+    )
+    let num_u = union_i128_abs_u128(num_signed)
+    let den_u = union_i128_abs_u128(den_signed)
+
+    let ix = union_floor_half(s1.a.x, rx, num_u, den_u)
+    let iy = union_floor_half(s1.a.y, ry, num_u, den_u)
+
+    .Some(UnionPt { x: ix, y: iy })
+}
+
+// --- Exact comparison of non-vertical segments at doubled coordinate x2 = 2 * x ---
+
+/// Compares `y(s1, x2/2)` against `y(s2, x2/2)` using exact 128-bit arithmetic.
+/// Both `s1` and `s2` must be non-vertical (`a.x < b.x`) and span `x2/2`.
+/// Ties break by slope, then by segment index.
+priv fn union_cmp_segs_at_x2(
+    s1: UnionSeg,
+    id1: u32,
+    s2: UnionSeg,
+    id2: u32,
+    x2: i64,
+) -> i64 {
+    if id1 == id2 {
+        return 0i64
+    }
+    let dx1 = s1.b.x - s1.a.x
+    let dy1 = s1.b.y - s1.a.y
+    let dx2 = s2.b.x - s2.a.x
+    let dy2 = s2.b.y - s2.a.y
+    let ay_diff = s1.a.y - s2.a.y
+    let rx1 = x2 - 2i64 * s1.a.x
+    let rx2 = x2 - 2i64 * s2.a.x
+
+    let lim = 500000i64
+    let rlim = 1000000i64
+    if dx1 <= lim
+        && dx2 <= lim
+        && dy1 >= -lim
+        && dy1 <= lim
+        && dy2 >= -lim
+        && dy2 <= lim
+        && ay_diff >= -lim
+        && ay_diff <= lim
+        && rx1 >= -rlim
+        && rx1 <= rlim
+        && rx2 >= -rlim
+        && rx2 <= rlim
+    {
+        let diff = (2i64 * ay_diff * dx1) * dx2 + (rx1 * dy1) * dx2 - (rx2 * dy2) * dx1
+        if diff < 0i64 {
+            return -1i64
+        }
+        if diff > 0i64 {
+            return 1i64
+        }
+        let sd = dy1 * dx2 - dy2 * dx1
+        if sd < 0i64 {
+            return -1i64
+        }
+        if sd > 0i64 {
+            return 1i64
+        }
+        return if id1 < id2 { -1i64 } else { 1i64 }
+    }
+
+    // 2 * dx1 * dx2 * (y1 - y2) = 2*(a1.y - a2.y)*dx1*dx2 + (x2 - 2*a1.x)*dy1*dx2 - (x2 - 2*a2.x)*dy2*dx1
+    let t1 = union_i128_mul_i64(union_i128_mul(2i64 * ay_diff, dx1), dx2)
+    let t2 = union_i128_mul_i64(union_i128_mul(rx1, dy1), dx2)
+    let t3 = union_i128_mul_i64(union_i128_mul(rx2, dy2), dx1)
+    let diff = union_i128_sub(union_i128_add(t1, t2), t3)
+    let c = union_i128_sign(diff)
+    if c != 0i64 {
+        return c
+    }
+    // Same y at x2/2: compare slope dy1/dx1 vs dy2/dx2.
+    let slope_diff = union_i128_sub(union_i128_mul(dy1, dx2), union_i128_mul(dy2, dx1))
+    let sc = union_i128_sign(slope_diff)
+    if sc != 0i64 {
+        return sc
+    }
+    if id1 < id2 { -1i64 } else { 1i64 }
+}
+
+// --- Arena-backed Treap for O(log n) sweep-line status ---
+
+@derive(Copy)
+priv struct UnionTreapNode {
+    seg_id: u32
+    prio: u64
+    left: u32
+    right: u32
+    /// Cached winding (or parity 0/1) immediately above this segment in the planar sweep.
+    above_w: i64
+}
+
+priv struct UnionTreap {
+    nodes: Vec<UnionTreapNode>
+    root: u32
+    rng: std.rand.Rng
+}
+
+priv fn UnionTreap.new(cap: u64) -> UnionTreap {
+    UnionTreap {
+        nodes: Vec.with_capacity<UnionTreapNode>(cap),
+        root: UNION_NIL,
+        rng: std.rand.seeded(20261226u64),
+    }
+}
+
+priv fn UnionTreap.split_at_seg(
+    mut tr: UnionTreap,
+    cur: u32,
+    segs: [UnionSeg],
+    target_id: u32,
+    x2: i64,
+    mut out_left: u32,
+    mut out_right: u32,
+) {
+    if cur == UNION_NIL {
+        out_left = UNION_NIL
+        out_right = UNION_NIL
+        return
+    }
+    let cid = tr.nodes[cur.to_u64()].seg_id
+    let c = union_cmp_segs_at_x2(segs[cid.to_u64()], cid, segs[target_id.to_u64()], target_id, x2)
+    if c < 0i64 {
+        let rl = UNION_NIL
+        let rr = UNION_NIL
+        let right_child = tr.nodes[cur.to_u64()].right
+        tr.split_at_seg(right_child, segs, target_id, x2, mut rl, mut rr)
+        tr.nodes[cur.to_u64()].right = rl
+        out_left = cur
+        out_right = rr
+    } else {
+        let ll = UNION_NIL
+        let lr = UNION_NIL
+        let left_child = tr.nodes[cur.to_u64()].left
+        tr.split_at_seg(left_child, segs, target_id, x2, mut ll, mut lr)
+        tr.nodes[cur.to_u64()].left = lr
+        out_left = ll
+        out_right = cur
+    }
+}
+
+priv fn UnionTreap.merge(mut tr: UnionTreap, a: u32, b: u32) -> u32 {
+    if a == UNION_NIL {
+        return b
+    }
+    if b == UNION_NIL {
+        return a
+    }
+    if tr.nodes[a.to_u64()].prio > tr.nodes[b.to_u64()].prio {
+        let right_a = tr.nodes[a.to_u64()].right
+        let merged = tr.merge(right_a, b)
+        tr.nodes[a.to_u64()].right = merged
+        a
+    } else {
+        let left_b = tr.nodes[b.to_u64()].left
+        let merged = tr.merge(a, left_b)
+        tr.nodes[b.to_u64()].left = merged
+        b
+    }
+}
+
+priv fn UnionTreap.insert(mut tr: UnionTreap, segs: [UnionSeg], seg_id: u32, x2: i64) -> u32 {
+    let idx = tr.nodes.len().to_u32()
+    let prio = tr.rng.below(std.u64.MAX)
+    tr.nodes.push(UnionTreapNode {
+        seg_id,
+        prio,
+        left: UNION_NIL,
+        right: UNION_NIL,
+        above_w: 0i64,
+    })
+    let l = UNION_NIL
+    let r = UNION_NIL
+    let root = tr.root
+    tr.split_at_seg(root, segs, seg_id, x2, mut l, mut r)
+    let m1 = tr.merge(l, idx)
+    tr.root = tr.merge(m1, r)
+    idx
+}
+
+priv fn UnionTreap.remove(mut tr: UnionTreap, segs: [UnionSeg], seg_id: u32, x2: i64) {
+    let root = tr.root
+    tr.root = tr.remove_rec(root, segs, seg_id, x2)
+}
+
+priv fn UnionTreap.remove_rec(mut tr: UnionTreap, cur: u32, segs: [UnionSeg], seg_id: u32, x2: i64) -> u32 {
+    if cur == UNION_NIL {
+        return UNION_NIL
+    }
+    let cid = tr.nodes[cur.to_u64()].seg_id
+    if cid == seg_id {
+        let l = tr.nodes[cur.to_u64()].left
+        let r = tr.nodes[cur.to_u64()].right
+        return tr.merge(l, r)
+    }
+    let c = union_cmp_segs_at_x2(segs[seg_id.to_u64()], seg_id, segs[cid.to_u64()], cid, x2)
+    if c < 0i64 {
+        let l = tr.nodes[cur.to_u64()].left
+        let nl = tr.remove_rec(l, segs, seg_id, x2)
+        tr.nodes[cur.to_u64()].left = nl
+    } else {
+        let r = tr.nodes[cur.to_u64()].right
+        let nr = tr.remove_rec(r, segs, seg_id, x2)
+        tr.nodes[cur.to_u64()].right = nr
+    }
+    cur
+}
+
+/// Finds the predecessor node (greatest segment strictly below `seg_id` at `x2/2`).
+priv fn UnionTreap.predecessor(tr: UnionTreap, segs: [UnionSeg], seg_id: u32, x2: i64) -> u32 {
+    let cur = tr.root
+    let best = UNION_NIL
+    while cur != UNION_NIL {
+        let cid = tr.nodes[cur.to_u64()].seg_id
+        let c = union_cmp_segs_at_x2(segs[cid.to_u64()], cid, segs[seg_id.to_u64()], seg_id, x2)
+        if c < 0i64 {
+            best = cur
+            cur = tr.nodes[cur.to_u64()].right
+        } else {
+            cur = tr.nodes[cur.to_u64()].left
+        }
+    }
+    best
+}
+
+// --- Iterated Snap Rounding ---
+
+/// Event in the doubled-coordinate planar sweep (`x2 = 2 * x`):
+/// `kind`: 0 = remove segment (at 2*b.x), 1 = insert segment (at 2*a.x).
+@derive(Copy, Eq, Ord)
+priv struct UnionSweepEv {
+    x2: i64
+    kind: u8
+    y_key: i64
+    id: u32
+}
+
+/// Compares rational `n1 / d1` against `n2 / d2` (`d1 > 0, d2 > 0`) using exact 128-bit integer products.
+@inline
+priv fn union_rat_cmp(n1: i64, d1: i64, n2: i64, d2: i64) -> i64 {
+    let lim = 2000000000i64
+    if n1 >= -lim && n1 <= lim && d1 <= lim && n2 >= -lim && n2 <= lim && d2 <= lim {
+        let diff = n1 * d2 - n2 * d1
+        return if diff < 0i64 { -1i64 } else if diff > 0i64 { 1i64 } else { 0i64 }
+    }
+    union_i128_cmp(union_i128_mul(n1, d2), union_i128_mul(n2, d1))
+}
+
+/// Tests whether segment `(a, b)` intersects the half-open unit square
+/// `[hx - 0.5, hx + 0.5) x [hy - 0.5, hy + 0.5)` (Hobby 1999 disjoint pixel partition)
+/// using exact doubled integer coordinates and exact 128-bit Liang-Barsky clipping.
+priv fn union_seg_hits_pixel(a: UnionPt, b: UnionPt, h: UnionPt) -> bool {
+    let min_x = if a.x < b.x { a.x } else { b.x }
+    let max_x = if a.x > b.x { a.x } else { b.x }
+    let min_y = if a.y < b.y { a.y } else { b.y }
+    let max_y = if a.y > b.y { a.y } else { b.y }
+    if h.x < min_x || h.x > max_x || h.y < min_y || h.y > max_y {
+        return false
+    }
+    if a == h || b == h {
+        return true
+    }
+    let ax = 2i64 * a.x
+    let ay = 2i64 * a.y
+    let dx = 2i64 * (b.x - a.x)
+    let dy = 2i64 * (b.y - a.y)
+    let x0 = 2i64 * h.x - 1i64
+    let x1 = 2i64 * h.x + 1i64
+    let y0 = 2i64 * h.y - 1i64
+    let y1 = 2i64 * h.y + 1i64
+
+    let lo_n = 0i64
+    let lo_d = 1i64
+    let lo_strict = false
+    let hi_n = 1i64
+    let hi_d = 1i64
+    let hi_strict = false
+
+    // X constraints: x0 <= ax + t*dx < x1
+    if dx == 0i64 {
+        if ax < x0 || ax >= x1 {
+            return false
+        }
+    } else if dx > 0i64 {
+        let c_lo = union_rat_cmp(x0 - ax, dx, lo_n, lo_d)
+        if c_lo > 0i64 {
+            lo_n = x0 - ax
+            lo_d = dx
+            lo_strict = false
+        }
+        let c_hi = union_rat_cmp(x1 - ax, dx, hi_n, hi_d)
+        if c_hi < 0i64 || (c_hi == 0i64 && !hi_strict) {
+            hi_n = x1 - ax
+            hi_d = dx
+            hi_strict = true
+        }
+    } else {
+        let adx = -dx
+        let c_lo = union_rat_cmp(ax - x1, adx, lo_n, lo_d)
+        if c_lo > 0i64 || (c_lo == 0i64 && !lo_strict) {
+            lo_n = ax - x1
+            lo_d = adx
+            lo_strict = true
+        }
+        let c_hi = union_rat_cmp(ax - x0, adx, hi_n, hi_d)
+        if c_hi < 0i64 {
+            hi_n = ax - x0
+            hi_d = adx
+            hi_strict = false
+        }
+    }
+
+    // Y constraints: y0 <= ay + t*dy < y1
+    if dy == 0i64 {
+        if ay < y0 || ay >= y1 {
+            return false
+        }
+    } else if dy > 0i64 {
+        let c_lo = union_rat_cmp(y0 - ay, dy, lo_n, lo_d)
+        if c_lo > 0i64 {
+            lo_n = y0 - ay
+            lo_d = dy
+            lo_strict = false
+        }
+        let c_hi = union_rat_cmp(y1 - ay, dy, hi_n, hi_d)
+        if c_hi < 0i64 || (c_hi == 0i64 && !hi_strict) {
+            hi_n = y1 - ay
+            hi_d = dy
+            hi_strict = true
+        }
+    } else {
+        let ady = -dy
+        let c_lo = union_rat_cmp(ay - y1, ady, lo_n, lo_d)
+        if c_lo > 0i64 || (c_lo == 0i64 && !lo_strict) {
+            lo_n = ay - y1
+            lo_d = ady
+            lo_strict = true
+        }
+        let c_hi = union_rat_cmp(ay - y0, ady, hi_n, hi_d)
+        if c_hi < 0i64 {
+            hi_n = ay - y0
+            hi_d = ady
+            hi_strict = false
+        }
+    }
+
+    let cmp = union_rat_cmp(lo_n, lo_d, hi_n, hi_d)
+    if cmp < 0i64 {
+        true
+    } else if cmp > 0i64 {
+        false
+    } else {
+        !lo_strict && !hi_strict
+    }
+}
+
+@derive(Copy, Eq, Ord)
+priv struct UnionSegHit {
+    seg_id: u32
+    /// Projection order along segment: 0 = ascending x then y (since a < b).
+    px: i64
+    py: i64
+}
+
+priv fn union_merge_identical_segs(move segs: Vec<UnionSeg>, odd_even: bool) -> Vec<UnionSeg> {
+    if segs.len() == 0u64 {
+        return []
+    }
+    segs.sort_by({ a, b =>
+        if a.a != b.a {
+            if union_pt_lt(a.a, b.a) { std.Ordering.Less } else { std.Ordering.Greater }
+        } else if a.b != b.b {
+            if union_pt_lt(a.b, b.b) { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    let out = Vec.with_capacity<UnionSeg>(segs.len())
+    let i = 0u64
+    while i < segs.len() {
+        let a = segs[i].a
+        let b = segs[i].b
+        let sum = 0i64
+        let cnt = 0u64
+        while i < segs.len() && segs[i].a == a && segs[i].b == b {
+            sum += segs[i].delta
+            cnt += 1u64
+            i += 1u64
+        }
+        if odd_even {
+            if (cnt % 2u64) == 1u64 {
+                out.push(UnionSeg { a, b, delta: 1i64 })
+            }
+        } else {
+            if sum != 0i64 {
+                out.push(UnionSeg { a, b, delta: sum })
+            }
+        }
+    }
+    out
+}
+
+/// Finds hot pixels (all endpoints + all proper crossings detected by sweep) and splits every
+/// segment at every hot pixel it intersects, iterating until the planar arrangement is clean.
+priv fn union_snap_round_arrangement(move init_segs: Vec<UnionSeg>, odd_even: bool) -> Vec<UnionSeg> {
+    let segs = union_merge_identical_segs(move init_segs, odd_even)
+    if segs.len() == 0u64 {
+        return []
+    }
+
+    for _ in 0u64..UNION_MAX_SNAP_PASSES {
+        let n = segs.len()
+        if n == 0u64 {
+            return []
+        }
+
+        // 1. Build spatial index on current segments (all grid coords <= 10^12 are bit-exact in f64).
+        let seg_boxes = Vec.with_capacity<Box2>(n)
+        for s in segs {
+            let min_x = s.a.x.to_f64()
+            let max_x = s.b.x.to_f64()
+            let min_y = (if s.a.y < s.b.y { s.a.y } else { s.b.y }).to_f64()
+            let max_y = (if s.a.y > s.b.y { s.a.y } else { s.b.y }).to_f64()
+            seg_boxes.push(Box2 { min_x, min_y, max_x, max_y })
+        }
+        let bidx = match try BoxIndex.build(seg_boxes.view_of()) {
+            .Ok(idx) => idx,
+            .Err(_) => return segs,
+        }
+
+        // 2. Collect hot pixels: all endpoints + every proper crossing (exact via BoxIndex).
+        let hot = Vec.with_capacity<UnionPt>(n * 2u64)
+        for s in segs {
+            hot.push(s.a)
+            hot.push(s.b)
+        }
+        let hits: Vec<UnionSegHit> = []
+        let had_crossing = false
+        for i in 0u64..n {
+            let si = segs[i]
+            let cands = bidx.search(seg_boxes[i])
+            for j in cands {
+                if j <= i {
+                    continue
+                }
+                if union_proper_crossing_grid_pt(si, segs[j]) is .Some(pt) {
+                    hot.push(pt)
+                    hits.push(UnionSegHit { seg_id: i.to_u32(), px: pt.x, py: pt.y })
+                    hits.push(UnionSegHit { seg_id: j.to_u32(), px: pt.x, py: pt.y })
+                    had_crossing = true
+                }
+            }
+        }
+
+        // Deduplicate hot pixels.
+        hot.sort_unstable()
+        let uniq_hot = Vec.with_capacity<UnionPt>(hot.len())
+        for h in hot {
+            if uniq_hot.len() == 0u64 || uniq_hot[uniq_hot.len() - 1u64] != h {
+                uniq_hot.push(h)
+            }
+        }
+
+        // 3. Find all (segment, interior hot pixel) pairs via exact BoxIndex unit-square queries.
+        for h in uniq_hot {
+            let hx = h.x.to_f64()
+            let hy = h.y.to_f64()
+            let cands = bidx.search(Box2 {
+                min_x: hx - 0.5,
+                min_y: hy - 0.5,
+                max_x: hx + 0.5,
+                max_y: hy + 0.5,
+            })
+            for sid_u64 in cands {
+                let s = segs[sid_u64]
+                if h != s.a && h != s.b && union_seg_hits_pixel(s.a, s.b, h) {
+                    hits.push(UnionSegHit { seg_id: sid_u64.to_u32(), px: h.x, py: h.y })
+                }
+            }
+        }
+
+        if !had_crossing && hits.len() == 0u64 {
+            return segs
+        }
+
+        // 4. Split segments at their hit hot pixels.
+        hits.sort_unstable()
+        let next_segs = Vec.with_capacity<UnionSeg>(n + hits.len())
+        let h_idx = 0u64
+        for s_idx in 0u64..n {
+            let sid = s_idx.to_u32()
+            let s = segs[s_idx]
+            while h_idx < hits.len() && hits[h_idx].seg_id < sid {
+                h_idx += 1u64
+            }
+            if h_idx >= hits.len() || hits[h_idx].seg_id != sid {
+                next_segs.push(s)
+                continue
+            }
+
+            // Gather unique interior hot pixels hit by segment `s`, sorted along s (a -> b).
+            let mid_pts: Vec<UnionPt> = []
+            while h_idx < hits.len() && hits[h_idx].seg_id == sid {
+                let hp = UnionPt { x: hits[h_idx].px, y: hits[h_idx].py }
+                if hp != s.a && hp != s.b {
+                    if mid_pts.len() == 0u64 || mid_pts[mid_pts.len() - 1u64] != hp {
+                        mid_pts.push(hp)
+                    }
+                }
+                h_idx += 1u64
+            }
+            if mid_pts.len() == 0u64 {
+                next_segs.push(s)
+                continue
+            }
+
+            // Order mid_pts along segment direction (s.a -> s.b) by dot product with (s.b - s.a).
+            let dx = s.b.x - s.a.x
+            let dy = s.b.y - s.a.y
+            mid_pts.sort_by({ p1, p2 =>
+                let d1 = union_i128_add(union_i128_mul(p1.x - s.a.x, dx), union_i128_mul(p1.y - s.a.y, dy))
+                let d2 = union_i128_add(union_i128_mul(p2.x - s.a.x, dx), union_i128_mul(p2.y - s.a.y, dy))
+                let c = union_i128_cmp(d1, d2)
+                if c < 0i64 {
+                    std.Ordering.Less
+                } else if c > 0i64 {
+                    std.Ordering.Greater
+                } else if union_pt_lt(p1, p2) {
+                    std.Ordering.Less
+                } else if p1 == p2 {
+                    std.Ordering.Equal
+                } else {
+                    std.Ordering.Greater
+                }
+            })
+
+            let prev = s.a
+            for mp in mid_pts {
+                if prev != mp {
+                    next_segs.push(union_make_seg(prev, mp, s.delta))
+                    prev = mp
+                }
+            }
+            if prev != s.b {
+                next_segs.push(union_make_seg(prev, s.b, s.delta))
+            }
+        }
+
+        let merged = union_merge_identical_segs(move next_segs, odd_even)
+        let unchanged = !had_crossing && merged.len() == segs.len()
+        if unchanged {
+            let all_same = for i in 0u64..merged.len() {
+                if merged[i] != segs[i] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_same {
+                return merged
+            }
+        }
+        segs = move merged
+    }
+    segs
+}
+
+// --- Planar Sweep-Line Labeling (non-vertical + 90°-rotated pass for vertical segments) ---
+
+priv fn union_sort_planar_events(mut events: Vec<UnionSweepEv>, segs: [UnionSeg]) {
+    events.sort_by({ e1, e2 =>
+        if e1.x2 != e2.x2 {
+            return if e1.x2 < e2.x2 { std.Ordering.Less } else { std.Ordering.Greater }
+        }
+        if e1.kind != e2.kind {
+            return if e1.kind < e2.kind { std.Ordering.Less } else { std.Ordering.Greater }
+        }
+        if e1.y_key != e2.y_key {
+            return if e1.y_key < e2.y_key { std.Ordering.Less } else { std.Ordering.Greater }
+        }
+        if e1.kind == 1u8 {
+            // Same left endpoint: insert lower slope before higher slope so Treap above_w is exact.
+            let s1 = segs[e1.id.to_u64()]
+            let s2 = segs[e2.id.to_u64()]
+            let c = union_i128_sign(union_i128_sub(
+                union_i128_mul(s1.b.y - s1.a.y, s2.b.x - s2.a.x),
+                union_i128_mul(s2.b.y - s2.a.y, s1.b.x - s1.a.x),
+            ))
+            if c < 0i64 {
+                return std.Ordering.Less
+            } else if c > 0i64 {
+                return std.Ordering.Greater
+            }
+        }
+        if e1.id < e2.id {
+            std.Ordering.Less
+        } else if e1.id > e2.id {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+}
+
+/// Sweeps non-vertical segments of a clean planar arrangement to label boundary edges
+/// (either odd-even parity or positive union winding).
+priv fn union_sweep_nonvertical(
+    segs: [UnionSeg],
+    odd_even: bool,
+    mut out: Vec<UnionDirEdge>,
+) {
+    let n = segs.len()
+    let events = Vec.with_capacity<UnionSweepEv>(n * 2u64)
+    for i in 0u64..n {
+        let s = segs[i]
+        if s.a.x < s.b.x {
+            let sid = i.to_u32()
+            events.push(UnionSweepEv { x2: 2i64 * s.a.x, kind: 1u8, y_key: s.a.y, id: sid })
+            events.push(UnionSweepEv { x2: 2i64 * s.b.x, kind: 0u8, y_key: s.b.y, id: sid })
+        }
+    }
+    if events.len() == 0u64 {
+        return
+    }
+    union_sort_planar_events(mut events, segs)
+
+    let tr = UnionTreap.new(n)
+    for ev in events {
+        if ev.kind == 1u8 {
+            let node_idx = tr.insert(segs, ev.id, ev.x2)
+            let pred = tr.predecessor(segs, ev.id, ev.x2)
+            let below_w = if pred != UNION_NIL { tr.nodes[pred.to_u64()].above_w } else { 0i64 }
+            let s = segs[ev.id.to_u64()]
+            let above_w = if odd_even {
+                if below_w == 0i64 { 1i64 } else { 0i64 }
+            } else {
+                below_w + s.delta
+            }
+            tr.nodes[node_idx.to_u64()].above_w = above_w
+            let below_in = below_w > 0i64
+            let above_in = above_w > 0i64
+            if !below_in && above_in {
+                out.push(UnionDirEdge { from: s.a, to: s.b })
+            } else if below_in && !above_in {
+                out.push(UnionDirEdge { from: s.b, to: s.a })
+            }
+        } else {
+            tr.remove(segs, ev.id, ev.x2 - 1i64)
+        }
+    }
+}
+
+/// Labels vertical segments by rotating the entire arrangement 90° CCW `(x, y) -> (-y, x)`
+/// (which preserves orientation and turns every vertical segment into a horizontal segment),
+/// running the identical sweep, and rotating surviving vertical edges back.
+priv fn union_sweep_vertical_via_rotation(
+    segs: [UnionSeg],
+    odd_even: bool,
+    mut out: Vec<UnionDirEdge>,
+) {
+    let has_vert = for s in segs {
+        if s.a.x == s.b.x {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_vert {
+        return
+    }
+
+    let n = segs.len()
+    let rot_segs = Vec.with_capacity<UnionSeg>(n)
+    let is_orig_vert = Vec.with_capacity<bool>(n)
+    for s in segs {
+        let ra = UnionPt { x: -s.a.y, y: s.a.x }
+        let rb = UnionPt { x: -s.b.y, y: s.b.x }
+        rot_segs.push(union_make_seg(ra, rb, s.delta))
+        is_orig_vert.push(s.a.x == s.b.x)
+    }
+
+    let events = Vec.with_capacity<UnionSweepEv>(n * 2u64)
+    for i in 0u64..n {
+        let s = rot_segs[i]
+        if s.a.x < s.b.x {
+            let sid = i.to_u32()
+            events.push(UnionSweepEv { x2: 2i64 * s.a.x, kind: 1u8, y_key: s.a.y, id: sid })
+            events.push(UnionSweepEv { x2: 2i64 * s.b.x, kind: 0u8, y_key: s.b.y, id: sid })
+        }
+    }
+    union_sort_planar_events(mut events, rot_segs.view_of())
+
+    let tr = UnionTreap.new(n)
+    for ev in events {
+        if ev.kind == 1u8 {
+            let node_idx = tr.insert(rot_segs.view_of(), ev.id, ev.x2)
+            let pred = tr.predecessor(rot_segs.view_of(), ev.id, ev.x2)
+            let below_w = if pred != UNION_NIL { tr.nodes[pred.to_u64()].above_w } else { 0i64 }
+            let s = rot_segs[ev.id.to_u64()]
+            let above_w = if odd_even {
+                if below_w == 0i64 { 1i64 } else { 0i64 }
+            } else {
+                below_w + s.delta
+            }
+            tr.nodes[node_idx.to_u64()].above_w = above_w
+            if is_orig_vert[ev.id.to_u64()] {
+                let below_in = below_w > 0i64
+                let above_in = above_w > 0i64
+                if !below_in && above_in {
+                    // Rotate back 90° CW: `(rx, ry) -> (ry, -rx)`.
+                    out.push(UnionDirEdge {
+                        from: UnionPt { x: s.a.y, y: -s.a.x },
+                        to: UnionPt { x: s.b.y, y: -s.b.x },
+                    })
+                } else if below_in && !above_in {
+                    out.push(UnionDirEdge {
+                        from: UnionPt { x: s.b.y, y: -s.b.x },
+                        to: UnionPt { x: s.a.y, y: -s.a.x },
+                    })
+                }
+            }
+        } else {
+            tr.remove(rot_segs.view_of(), ev.id, ev.x2 - 1i64)
+        }
+    }
+}
+
+priv fn union_resolve_single_area_oddeven(move raw: Vec<UnionSeg>, mut out_segs: Vec<UnionSeg>) {
+    if raw.len() == 0u64 {
+        return
+    }
+    let clean = union_snap_round_arrangement(move raw, true)
+    if clean.len() == 0u64 {
+        return
+    }
+    let edges: Vec<UnionDirEdge> = []
+    union_sweep_nonvertical(clean.view_of(), true, mut edges)
+    union_sweep_vertical_via_rotation(clean.view_of(), true, mut edges)
+    for e in edges {
+        out_segs.push(union_make_seg(e.from, e.to, 1i64))
+    }
+}
+
+priv fn union_resolve_union_winding(move raw: Vec<UnionSeg>) -> Vec<UnionDirEdge> {
+    let clean = union_snap_round_arrangement(move raw, false)
+    if clean.len() == 0u64 {
+        return []
+    }
+    let edges: Vec<UnionDirEdge> = []
+    union_sweep_nonvertical(clean.view_of(), false, mut edges)
+    union_sweep_vertical_via_rotation(clean.view_of(), false, mut edges)
+    edges
+}
+
+// --- Stage 3: Ring Extraction, Pinch Splitting, Collinear Removal, Hole Nesting, Canonical Order ---
+
+/// Compares two outgoing vectors `(dx1, dy1)` and `(dx2, dy2)` in counter-clockwise polar order
+/// around `(0, 0)`, starting from `+X` `(1, 0)` (half-plane 0: `y > 0 || (y == 0 && x > 0)`).
+priv fn union_polar_cmp(dx1: i64, dy1: i64, dx2: i64, dy2: i64) -> i64 {
+    let h1: u8 = if dy1 > 0i64 || (dy1 == 0i64 && dx1 > 0i64) { 0u8 } else { 1u8 }
+    let h2: u8 = if dy2 > 0i64 || (dy2 == 0i64 && dx2 > 0i64) { 0u8 } else { 1u8 }
+    if h1 != h2 {
+        return if h1 < h2 { -1i64 } else { 1i64 }
+    }
+    // Same half-plane: cross(v1, v2) > 0 means v1 is strictly before v2 in CCW order.
+    let c = union_i128_sign(union_i128_sub(union_i128_mul(dx1, dy2), union_i128_mul(dy1, dx2)))
+    if c > 0i64 { -1i64 } else if c < 0i64 { 1i64 } else { 0i64 }
+}
+
+priv fn union_pt_eq_cmp(a: UnionPt, b: UnionPt) -> std.Ordering {
+    if a.x < b.x {
+        std.Ordering.Less
+    } else if a.x > b.x {
+        std.Ordering.Greater
+    } else if a.y < b.y {
+        std.Ordering.Less
+    } else if a.y > b.y {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn union_extract_raw_loops(move edges: Vec<UnionDirEdge>) -> Vec<Vec<UnionPt>> {
+    let m = edges.len()
+    if m == 0u64 {
+        return []
+    }
+
+    // Sort directed edges by `(from, polar_angle(to - from))` so outgoing edges from each vertex
+    // sit contiguously in CCW polar order.
+    edges.sort_by({ e1, e2 =>
+        if e1.from != e2.from {
+            union_pt_eq_cmp(e1.from, e2.from)
+        } else {
+            let c = union_polar_cmp(
+                e1.to.x - e1.from.x,
+                e1.to.y - e1.from.y,
+                e2.to.x - e2.from.x,
+                e2.to.y - e2.from.y,
+            )
+            if c < 0i64 {
+                std.Ordering.Less
+            } else if c > 0i64 {
+                std.Ordering.Greater
+            } else {
+                union_pt_eq_cmp(e1.to, e2.to)
+            }
+        }
+    })
+
+    // Build vertex table: unique `from` vertices and their contiguous outgoing slice `[start, end)`.
+    let verts: Vec<UnionPt> = []
+    let v_start: Vec<u64> = []
+    let v_end: Vec<u64> = []
+    let i = 0u64
+    while i < m {
+        let v = edges[i].from
+        let s = i
+        while i < m && edges[i].from == v {
+            i += 1u64
+        }
+        verts.push(v)
+        v_start.push(s)
+        v_end.push(i)
+    }
+
+    let used = Vec.filled<bool>(m, false)
+    let loops: Vec<Vec<UnionPt>> = []
+
+    for start_e in 0u64..m {
+        if used[start_e] {
+            continue
+        }
+        let ring: Vec<UnionPt> = []
+        let cur_e = start_e
+        loop () {
+            if used[cur_e] {
+                break
+            }
+            used[cur_e] = true
+            let e = edges[cur_e]
+            ring.push(e.from)
+
+            // Binary search for `e.to` in `verts`.
+            let lo = 0u64
+            let hi = verts.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                if union_pt_lt(verts[mid], e.to) {
+                    lo = mid + 1u64
+                } else {
+                    hi = mid
+                }
+            }
+            if lo >= verts.len() || verts[lo] != e.to {
+                break
+            }
+            let os = v_start[lo]
+            let oe = v_end[lo]
+            let deg = oe - os
+
+            // Incoming vector reversed (pointing back to `e.from`): `rev = (e.from - e.to)`.
+            // Sharpest LEFT turn (hugging interior on the left) is the FIRST unused outgoing edge
+            // strictly CLOCKWISE from `rev` (i.e. greatest polar angle strictly less than `rev`, wrapping around).
+            let rev_dx = e.from.x - e.to.x
+            let rev_dy = e.from.y - e.to.y
+
+            // Find first outgoing index with polar angle >= rev.
+            let pos = deg
+            for k in 0u64..deg {
+                let oe_edge = edges[os + k]
+                let c = union_polar_cmp(oe_edge.to.x - e.to.x, oe_edge.to.y - e.to.y, rev_dx, rev_dy)
+                if c >= 0i64 {
+                    pos = k
+                    break
+                }
+            }
+
+            // Walk backward (clockwise) from `pos - 1` wrapping around `deg` to find first unused outgoing edge.
+            let picked = m
+            for step in 0u64..deg {
+                let idx_rel = (pos + deg - 1u64 - step) % deg
+                let cand = os + idx_rel
+                if !used[cand] {
+                    picked = cand
+                    break
+                }
+            }
+            if picked == m {
+                break
+            }
+            cur_e = picked
+        }
+        if ring.len() >= 3u64 {
+            loops.push(move ring)
+        }
+    }
+    loops
+}
+
+/// Splits any loop that revisits a vertex (such as a hole touching its outline at one corner)
+/// into simple vertex-disjoint loops.
+priv fn union_split_pinched_loops(loops: [Vec<UnionPt>]) -> Vec<Vec<UnionPt>> {
+    let simple: Vec<Vec<UnionPt>> = []
+    for lp in loops {
+        let stack: Vec<UnionPt> = Vec.with_capacity<UnionPt>(lp.len())
+        let seen = Map.new<UnionPt, u64>()
+        for p in lp {
+            if seen.lookup(p) is .Some(prev_idx) {
+                // Pop sub-loop stack[prev_idx..] as its own simple ring, keeping `p` at `prev_idx`.
+                let sub = Vec.with_capacity<UnionPt>(stack.len() - prev_idx)
+                for k in prev_idx..stack.len() {
+                    let pt = stack[k]
+                    sub.push(pt)
+                    if k > prev_idx {
+                        let _ = seen.remove(pt)
+                    }
+                }
+                while stack.len() > prev_idx + 1u64 {
+                    match try stack.pop() {
+                        .Ok(_) => {}
+                        .Err(_) => break,
+                    }
+                }
+                if sub.len() >= 3u64 {
+                    simple.push(move sub)
+                }
+            } else {
+                seen.insert(p, stack.len())
+                stack.push(p)
+            }
+        }
+        if stack.len() >= 3u64 {
+            simple.push(move stack)
+        }
+    }
+    simple
+}
+
+/// Removes collinear middle vertices and 180° spikes, then rotates the ring to start at its
+/// lexicographically smallest vertex `(min x, then min y)`.
+priv fn union_clean_and_canonicalize_ring(pts: [UnionPt]) -> Vec<UnionPt> {
+    let cur = Vec.with_capacity<UnionPt>(pts.len())
+    for p in pts {
+        if cur.len() == 0u64 || cur[cur.len() - 1u64] != p {
+            cur.push(p)
+        }
+    }
+    while cur.len() > 1u64 && cur[cur.len() - 1u64] == cur[0u64] {
+        match try cur.pop() {
+            .Ok(_) => {}
+            .Err(_) => break,
+        }
+    }
+    if cur.len() < 3u64 {
+        return []
+    }
+
+    // Iterate collinear/spike removal until stable.
+    loop () {
+        let n = cur.len()
+        if n < 3u64 {
+            return []
+        }
+        let next = Vec.with_capacity<UnionPt>(n)
+        for i in 0u64..n {
+            let prev = cur[(i + n - 1u64) % n]
+            let p = cur[i]
+            let nxt = cur[(i + 1u64) % n]
+            if prev == p || p == nxt || union_orient(prev, p, nxt) == 0i64 {
+                continue
+            }
+            next.push(p)
+        }
+        if next.len() == n {
+            break
+        }
+        cur = move next
+    }
+    if cur.len() < 3u64 {
+        return []
+    }
+
+    // Rotate so lexicographically smallest vertex is at index 0.
+    let best = 0u64
+    for i in 1u64..cur.len() {
+        if union_pt_lt(cur[i], cur[best]) {
+            best = i
+        }
+    }
+    if best == 0u64 {
+        return cur
+    }
+    let rot = Vec.with_capacity<UnionPt>(cur.len())
+    for i in 0u64..cur.len() {
+        rot.push(cur[(best + i) % cur.len()])
+    }
+    rot
+}
+
+/// Exact 128-bit twice signed area of an implicitly closed integer ring (> 0 CCW, < 0 CW).
+priv fn union_ring_twice_area(ring: [UnionPt]) -> UnionI128 {
+    let n = ring.len()
+    if n < 3u64 {
+        return union_i128_zero()
+    }
+    let o = ring[0u64]
+    let sum = union_i128_zero()
+    for i in 1u64..(n - 1u64) {
+        sum = union_i128_add(sum, union_cross(o, ring[i], ring[i + 1u64]))
+    }
+    sum
+}
+
+/// Exact 128-bit point-in-ring test for a doubled query point `(qx2, qy2)` (such as the sum of
+/// two consecutive hole vertices = 2 * edge midpoint) against a ring scaled by 2.
+priv fn union_doubled_point_in_ring(qx2: i64, qy2: i64, ring: [UnionPt]) -> bool {
+    let inside = false
+    let n = ring.len()
+    let prev = ring[n - 1u64]
+    for cur in ring {
+        let ax = 2i64 * prev.x
+        let ay = 2i64 * prev.y
+        let bx = 2i64 * cur.x
+        let by = 2i64 * cur.y
+        if (ay > qy2) != (by > qy2) {
+            // Upward edge (ay < by): crossing x > qx2 iff orient(a, b, q) > 0 (q strictly left of a->b).
+            // Downward edge (ay > by): crossing x > qx2 iff orient(b, a, q) > 0.
+            let q = UnionPt { x: qx2, y: qy2 }
+            let o = if ay < by {
+                union_orient(UnionPt { x: ax, y: ay }, UnionPt { x: bx, y: by }, q)
+            } else {
+                union_orient(UnionPt { x: bx, y: by }, UnionPt { x: ax, y: ay }, q)
+            }
+            if o > 0i64 {
+                inside = !inside
+            }
+        }
+        prev = cur
+    }
+    inside
+}
+
+priv fn union_cmp_rings_lex(a: [UnionPt], b: [UnionPt]) -> std.Ordering {
+    let m = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..m {
+        if a[i] != b[i] {
+            return union_pt_eq_cmp(a[i], b[i])
+        }
+    }
+    if a.len() < b.len() {
+        std.Ordering.Less
+    } else if a.len() > b.len() {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn union_ring_box(ring: [UnionPt]) -> Box2 {
+    let min_x = ring[0u64].x
+    let max_x = min_x
+    let min_y = ring[0u64].y
+    let max_y = min_y
+    for p in ring {
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+    }
+    Box2 {
+        min_x: min_x.to_f64(),
+        min_y: min_y.to_f64(),
+        max_x: max_x.to_f64(),
+        max_y: max_y.to_f64(),
+    }
+}
+
+priv fn union_build_joined_areas(move boundary: Vec<UnionDirEdge>, grid_size: f64) -> JoinedAreas {
+    let raw_loops = union_extract_raw_loops(move boundary)
+    let simple_loops = union_split_pinched_loops(raw_loops.view_of())
+
+    let outers: Vec<Vec<UnionPt>> = []
+    let outer_areas: Vec<UnionU128> = []
+    let outer_boxes: Vec<Box2> = []
+    let holes: Vec<Vec<UnionPt>> = []
+    let hole_areas: Vec<UnionU128> = []
+    // Doubled midpoint of one edge of each hole, taken before collinear corners are removed.
+    // Those edges meet other rings only at their ends, so the midpoint is never on an outer ring.
+    // The middle of a cleaned side can be: an outline may touch it there with a corner.
+    let hole_probes: Vec<UnionPt> = []
+
+    for lp in simple_loops {
+        let clean = union_clean_and_canonicalize_ring(lp.view_of())
+        if clean.len() < 3u64 {
+            continue
+        }
+        let area2 = union_ring_twice_area(clean.view_of())
+        let sign = union_i128_sign(area2)
+        if sign > 0i64 {
+            outer_boxes.push(union_ring_box(clean.view_of()))
+            outer_areas.push(union_i128_abs_u128(area2))
+            outers.push(move clean)
+        } else if sign < 0i64 {
+            hole_areas.push(union_i128_abs_u128(area2))
+            hole_probes.push(UnionPt { x: lp[0u64].x + lp[1u64].x, y: lp[0u64].y + lp[1u64].y })
+            holes.push(move clean)
+        }
+    }
+
+    if outers.len() == 0u64 {
+        return JoinedAreas { points: [], ring_ends: [], area_ends: [] }
+    }
+
+    // Assign each CW hole to its smallest-area enclosing CCW outer ring via BoxIndex.
+    let area_holes: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(outers.len())
+    for _ in 0u64..outers.len() {
+        area_holes.push([])
+    }
+
+    if holes.len() > 0u64 {
+        if (try BoxIndex.build(outer_boxes.view_of())).ok() is .Some(bidx) {
+            for h_idx in 0u64..holes.len() {
+                let mx2 = hole_probes[h_idx].x
+                let my2 = hole_probes[h_idx].y
+                let qx = mx2.to_f64() * 0.5
+                let qy = my2.to_f64() * 0.5
+                let cands = bidx.search(Box2 { min_x: qx, min_y: qy, max_x: qx, max_y: qy })
+                let best_o: Option<u64> = .None
+                let best_area = UnionU128 { hi: 0u64, lo: 0u64 }
+                let h_area = hole_areas[h_idx]
+                for o_idx in cands {
+                    let oa = outer_areas[o_idx]
+                    if !union_u128_ge(oa, h_area) || oa == h_area {
+                        continue
+                    }
+                    if union_doubled_point_in_ring(mx2, my2, outers[o_idx].view_of()) {
+                        if best_o is .None || !union_u128_ge(oa, best_area) {
+                            best_o = .Some(o_idx)
+                            best_area = oa
+                        }
+                    }
+                }
+                if best_o is .Some(owner) {
+                    area_holes[owner].push(h_idx)
+                }
+            }
+        }
+    }
+
+    // Canonical ordering: sort holes within each area, then sort areas by their outer ring.
+    let area_order = Vec.with_capacity<u64>(outers.len())
+    for i in 0u64..outers.len() {
+        area_order.push(i)
+        if area_holes[i].len() > 1u64 {
+            area_holes[i].sort_by({ a, b => union_cmp_rings_lex(holes[a].view_of(), holes[b].view_of()) })
+        }
+    }
+    area_order.sort_by({ a, b => union_cmp_rings_lex(outers[a].view_of(), outers[b].view_of()) })
+
+    let out_pts: Vec<Point2> = []
+    let out_ring_ends: Vec<u64> = []
+    let out_area_ends: Vec<u64> = []
+
+    for o_idx in area_order {
+        for p in outers[o_idx] {
+            let fx = if p.x == 0i64 { 0.0 } else { p.x.to_f64() * grid_size }
+            let fy = if p.y == 0i64 { 0.0 } else { p.y.to_f64() * grid_size }
+            out_pts.push(Point2 { x: fx, y: fy })
+        }
+        out_ring_ends.push(out_pts.len())
+
+        for h_idx in area_holes[o_idx] {
+            for p in holes[h_idx] {
+                let fx = if p.x == 0i64 { 0.0 } else { p.x.to_f64() * grid_size }
+                let fy = if p.y == 0i64 { 0.0 } else { p.y.to_f64() * grid_size }
+                out_pts.push(Point2 { x: fx, y: fy })
+            }
+            out_ring_ends.push(out_pts.len())
+        }
+        out_area_ends.push(out_ring_ends.len())
+    }
+
+    JoinedAreas {
+        points: move out_pts,
+        ring_ends: move out_ring_ends,
+        area_ends: move out_area_ends,
+    }
+}

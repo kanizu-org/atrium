@@ -1,9 +1,9 @@
 ---
 id: A-20
 title: marrow joins many polygons into one shape
-status: open
+status: done
 waits_on:
-agent:
+agent: Antigravity, 2026-12-26T05:01:22Z
 ---
 
 # A-20: Join polygons
