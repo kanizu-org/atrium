@@ -1,9 +1,9 @@
 ---
 id: A-16
 title: plasma reads where an IFC file says it stands on the map
-status: open
+status: done
 waits_on:
-agent:
+agent: Antigravity, 2026-12-26T04:16:20Z
 ---
 
 # A-16: Read an IFC file's place on the map

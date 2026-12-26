@@ -1,0 +1,1056 @@
+namespace plasma
+
+// IFC map position reader: map conversions, projected CRS metadata, site latitude/longitude,
+// true north, and 3D model world coordinate system (ISO 16739: IFC2X3, IFC4, IFC4X3).
+//
+// Reads an already-parsed `StepFile` without modifying `step.blood` or `lib.blood`.
+// Reports everything the file contains without choosing a default datum, country, or
+// trust policy, and never converts CRS codes to map projections (that belongs in `transfuse`).
+
+/// A 3D point in the map coordinate system, in the map's own length unit
+/// (or the project's length unit when `IfcProjectedCrs.map_unit_id` is `.None`).
+@derive(Copy, Eq, Show)
+pub struct IfcMapPoint {
+    /// Easting coordinate in the map's unit.
+    pub easting: f64
+    /// Northing coordinate in the map's unit.
+    pub northing: f64
+    /// Orthogonal height in the map's unit.
+    pub height: f64
+}
+
+/// A unit 2D direction vector in the IFC file's XY plane.
+@derive(Copy, Eq, Show)
+pub struct IfcMapDirection2D {
+    pub x: f64
+    pub y: f64
+}
+
+/// Result of checking whether an `IfcMapConversion.scale` matches the ratio between
+/// the project's length unit and the map's length unit to within 1%.
+@derive(Copy, Eq, Show)
+pub struct IfcMapScaleCheck {
+    /// `true` when both unit sizes are positive/finite and `relative_difference <= 0.01`.
+    pub fits: bool
+    /// The `Scale` value carried by the `IFCMAPCONVERSION` record.
+    pub actual_scale: f64
+    /// The exact unit-conversion scale `project_unit_m / map_unit_m` (or `0.0` if inputs are invalid).
+    pub expected_scale: f64
+    /// `|actual_scale - expected_scale| / expected_scale` (or `0.0` if inputs are invalid).
+    pub relative_difference: f64
+}
+
+/// Target projected coordinate reference system read from `IFCPROJECTEDCRS`.
+@derive(Eq, Show)
+pub struct IfcProjectedCrs {
+    /// STEP record number (`#id`) of the `IFCPROJECTEDCRS`.
+    pub id: u64
+    /// `Name` (attribute 1) exactly as written in the file, or `.None` if `$`.
+    pub name: Option<str>
+    /// EPSG code when `name` is strictly `"EPSG:"` followed by ASCII digits, otherwise `.None`.
+    pub epsg_code: Option<u32>
+    /// `Description` (attribute 2), or `.None` if `$`.
+    pub description: Option<str>
+    /// `GeodeticDatum` (attribute 3), or `.None` if `$`.
+    pub geodetic_datum: Option<str>
+    /// `VerticalDatum` (attribute 4), or `.None` if `$`.
+    pub vertical_datum: Option<str>
+    /// `MapProjection` (attribute 5), or `.None` if `$`.
+    pub map_projection: Option<str>
+    /// `MapZone` (attribute 6), or `.None` if `$`.
+    pub map_zone: Option<str>
+    /// STEP record number (`#id`) of `MapUnit` (attribute 7), or `.None` when `$`.
+    /// When `.None`, eastings, northings, and height use the project's own length unit.
+    pub map_unit_id: Option<u64>
+}
+
+/// Exact map conversion read from `IFCMAPCONVERSION` or `IFCMAPCONVERSIONSCALED`.
+///
+/// Maps points from the file's local engineering coordinates (in the project's length unit)
+/// to map eastings, northings, and orthogonal height (in the map's length unit, or the
+/// project's unit when `target_crs.map_unit_id` is `.None`):
+/// first `scale`, then `factor_x`/`factor_y`/`factor_z`, then counter-clockwise rotation
+/// from map east to the file's +X axis by `(x_axis_abscissa, x_axis_ordinate)`, then
+/// translation by `(eastings, northings, orthogonal_height)`.
+@derive(Eq, Show)
+pub struct IfcMapConversion {
+    /// STEP record number (`#id`) of the conversion record.
+    pub id: u64
+    /// `true` for `IFCMAPCONVERSIONSCALED`, `false` for `IFCMAPCONVERSION`.
+    pub is_scaled: bool
+    /// STEP record number (`#id`) of `SourceCRS` (attribute 1).
+    pub source_crs_id: u64
+    /// Target `IFCPROJECTEDCRS` (attribute 2).
+    pub target_crs: IfcProjectedCrs
+    /// Eastings offset (attribute 3) in the map's unit.
+    pub eastings: f64
+    /// Northings offset (attribute 4) in the map's unit.
+    pub northings: f64
+    /// Orthogonal height offset (attribute 5) in the map's unit.
+    pub orthogonal_height: f64
+    /// Normalized cosine component of the counter-clockwise turn from map east to the file's +X axis.
+    /// `1.0` when `XAxisAbscissa` and `XAxisOrdinate` are both omitted.
+    pub x_axis_abscissa: f64
+    /// Normalized sine component of the counter-clockwise turn from map east to the file's +X axis.
+    /// `0.0` when `XAxisAbscissa` and `XAxisOrdinate` are both omitted.
+    pub x_axis_ordinate: f64
+    /// `true` when `XAxisAbscissa` and `XAxisOrdinate` were explicitly given in the file.
+    pub x_axis_given: bool
+    /// Unit scale turning project length units into map length units (attribute 8; `1.0` if `$`).
+    pub scale: f64
+    /// Combined X scale factor (attribute 9 on `IFCMAPCONVERSIONSCALED`; `1.0` otherwise).
+    pub factor_x: f64
+    /// Combined Y scale factor (attribute 10 on `IFCMAPCONVERSIONSCALED`; `1.0` otherwise).
+    pub factor_y: f64
+    /// Combined Z scale factor (attribute 11 on `IFCMAPCONVERSIONSCALED`; `1.0` otherwise).
+    pub factor_z: f64
+}
+
+/// Rough geographic position read from one `IFCSITE` record (`RefLatitude`, `RefLongitude`, `RefElevation`).
+///
+/// Per ISO 16739, this position is tied to the origin of the site's own `ObjectPlacement`
+/// (`placement_id`), and coordinates are on WGS84 in decimal degrees.
+///
+/// **Longitude sign note (IFC2X3 vs IFC4+):** The published IFC2X3 specification defined
+/// west as positive, whereas IFC4 and later define east as positive; many authoring tools
+/// write IFC2X3 files with east positive anyway. `longitude_deg` preserves the exact sign
+/// stored in the file without flipping it so callers can decide how to interpret IFC2X3 files.
+@derive(Copy, Eq, Show)
+pub struct IfcSitePosition {
+    /// STEP record number (`#id`) of the `IFCSITE`.
+    pub site_id: u64
+    /// STEP record number (`#id`) of `IFCSITE.ObjectPlacement` (attribute 6), or `.None` if `$`.
+    pub placement_id: Option<u64>
+    /// Latitude in decimal degrees on WGS84 (positive north, negative south).
+    pub latitude_deg: f64
+    /// Longitude in decimal degrees on WGS84, with the exact sign written in the file.
+    pub longitude_deg: f64
+    /// `RefElevation` (attribute 12) in the file's own project length unit, or `.None` if `$`.
+    pub elevation: Option<f64>
+}
+
+/// 3D model `IFCGEOMETRICREPRESENTATIONCONTEXT` metadata relevant to map placement.
+@derive(Copy, Eq, Show)
+pub struct IfcModelContext {
+    /// STEP record number (`#id`) of the 3D `IFCGEOMETRICREPRESENTATIONCONTEXT`.
+    pub id: u64
+    /// STEP record number (`#id`) of `WorldCoordinateSystem` (attribute 5).
+    pub world_coordinate_system_id: u64
+    /// `true` iff `WorldCoordinateSystem` sits at `(0, 0, 0)` with standard axes `X=(1,0,0), Y=(0,1,0), Z=(0,0,1)`.
+    pub world_coordinate_system_is_plain: bool
+    /// Unit 2D direction of true north in the file's XY plane (`(0.0, 1.0)` when omitted).
+    pub true_north: IfcMapDirection2D
+    /// `true` when `TrueNorth` (attribute 6) was given by the file, `false` when defaulted to `(0, 1)`.
+    pub true_north_given: bool
+}
+
+/// Which record supplied the effective north direction in `IfcMapPosition.effective_north`.
+@derive(Copy, Eq, Show)
+pub enum IfcNorthSource {
+    /// Derived from `IFCMAPCONVERSION` / `IFCMAPCONVERSIONSCALED`, which takes precedence over `TrueNorth`.
+    MapConversion
+    /// Explicit `TrueNorth` from the 3D model `IFCGEOMETRICREPRESENTATIONCONTEXT`.
+    TrueNorth
+    /// Default `(0, 1)` from the 3D model context when neither map conversion nor explicit `TrueNorth` is present.
+    DefaultNorth
+}
+
+/// Effective 2D direction of grid/true north in the file's XY plane together with its source.
+@derive(Copy, Eq, Show)
+pub struct IfcEffectiveNorth {
+    /// Unit 2D direction of north in the file's XY plane.
+    pub direction: IfcMapDirection2D
+    /// Where the direction came from (`MapConversion` beats `TrueNorth`).
+    pub source: IfcNorthSource
+}
+
+/// All map-position information found in an IFC `StepFile`.
+///
+/// Reports every source present (map conversion, site lat/lon records, and 3D model context)
+/// without guessing or choosing a default trust policy. A file with none of these succeeds
+/// with `map_conversion == .None`, empty `sites`, and `model_context` absent or defaulted.
+@derive(Eq, Show)
+pub struct IfcMapPosition {
+    /// Exact map conversion (`IFCMAPCONVERSION` or `IFCMAPCONVERSIONSCALED`), if present.
+    pub map_conversion: Option<IfcMapConversion>
+    /// Every `IFCSITE` that carries `RefLatitude` and `RefLongitude`, in file order.
+    pub sites: Vec<IfcSitePosition>
+    /// 3D model `IFCGEOMETRICREPRESENTATIONCONTEXT` (`TrueNorth` and `WorldCoordinateSystem`), if present.
+    pub model_context: Option<IfcModelContext>
+}
+
+/// What is wrong with map-position records in an IFC `StepFile`.
+@derive(Copy, Eq, Show)
+pub enum IfcMapErrorKind {
+    /// A `#id` reference does not point to any entity in the `StepFile`.
+    MissingRef
+    /// A `#id` reference points to an entity of the wrong IFC type or a complex multi-record entity.
+    WrongEntity
+    /// A record has fewer attributes than the IFC schema requires.
+    RecordTooShort
+    /// An attribute has the wrong STEP value kind, coordinate count, or non-finite value.
+    UnexpectedValue
+    /// Only one of `XAxisAbscissa`/`XAxisOrdinate` was provided, or both are zero.
+    InvalidMapAxis
+    /// `Scale`, `FactorX`, `FactorY`, or `FactorZ` is non-positive or non-finite.
+    InvalidScale
+    /// `RefLatitude` or `RefLongitude` is incomplete, has mixed signs, wrong arity, or is out of range.
+    InvalidSiteAngle
+    /// A direction vector (`TrueNorth` or `WorldCoordinateSystem` axis) has length 0.
+    ZeroDirection
+    /// `WorldCoordinateSystem` has collinear `Axis`/`RefDirection` or `Axis = (-1,0,0)` with no `RefDirection`.
+    CollinearAxes
+    /// `IFCMAPCONVERSION.TargetCRS` is not an `IFCPROJECTEDCRS` (for example `IFCGEOGRAPHICCRS`).
+    NonProjectedCrs
+    /// The file contains multiple `IFCMAPCONVERSION`/`IFCMAPCONVERSIONSCALED` records that disagree.
+    ConflictingMapConversions
+    /// Unsupported coordinate operation (`IFCRIGIDOPERATION`). `detail` holds the entity name.
+    UnsupportedOperation
+    /// Unsupported well-known text CRS definition (`IFCWELLKNOWNTEXT`). `detail` holds the entity name.
+    UnsupportedWellKnownText
+}
+
+/// Error returned by `read_ifc_map_position`.
+@derive(Eq, Show)
+pub struct IfcMapError {
+    pub kind: IfcMapErrorKind
+    /// STEP record number (`#id`) where the error occurred.
+    pub record_id: u64
+    /// Referenced or conflicting STEP record number (`#id`) when relevant, otherwise `.None`.
+    pub target_id: Option<u64>
+    /// Entity name or short explanation.
+    pub detail: str
+}
+
+/// Converts a 3D point `(x, y, z)` in the file's project length unit to map eastings, northings,
+/// and orthogonal height in the map's length unit (or the project's length unit if
+/// `c.target_crs.map_unit_id` is `.None`).
+///
+/// Order: multiply by `scale`, multiply by `(factor_x, factor_y, factor_z)`, rotate XY
+/// counter-clockwise by `(x_axis_abscissa, x_axis_ordinate)`, then add `(eastings, northings,
+/// orthogonal_height)`.
+pub fn IfcMapConversion.apply(c: IfcMapConversion, x: f64, y: f64, z: f64) -> IfcMapPoint {
+    let sx = x * c.scale * c.factor_x
+    let sy = y * c.scale * c.factor_y
+    let sz = z * c.scale * c.factor_z
+    IfcMapPoint {
+        easting: c.eastings + c.x_axis_abscissa * sx - c.x_axis_ordinate * sy,
+        northing: c.northings + c.x_axis_ordinate * sx + c.x_axis_abscissa * sy,
+        height: c.orthogonal_height + sz,
+    }
+}
+
+/// Converts a 2D point `(x, y)` at `z = 0.0` in the file's project length unit to map coordinates
+/// in the map's length unit.
+pub fn IfcMapConversion.apply_xy(c: IfcMapConversion, x: f64, y: f64) -> IfcMapPoint {
+    c.apply(x, y, 0.0)
+}
+
+/// Checks whether `c.scale` fits the ratio `project_unit_m / map_unit_m` to within 1%.
+///
+/// Both `project_unit_m` (metres per project length unit, e.g. `0.001` for millimetres) and
+/// `map_unit_m` (metres per map length unit, e.g. `1.0` for metres) are in metres.
+/// Returns `fits = false` if either unit size is non-positive or non-finite, or if the
+/// relative difference exceeds `0.01`.
+pub fn IfcMapConversion.check_scale(
+    c: IfcMapConversion,
+    project_unit_m: f64,
+    map_unit_m: f64,
+) -> IfcMapScaleCheck {
+    if !project_unit_m.is_finite() || project_unit_m <= 0.0 || !map_unit_m.is_finite() || map_unit_m <= 0.0 {
+        return IfcMapScaleCheck {
+            fits: false,
+            actual_scale: c.scale,
+            expected_scale: 0.0,
+            relative_difference: 0.0,
+        }
+    }
+    let expected = project_unit_m / map_unit_m
+    if !expected.is_finite() || expected <= 0.0 {
+        return IfcMapScaleCheck {
+            fits: false,
+            actual_scale: c.scale,
+            expected_scale: 0.0,
+            relative_difference: 0.0,
+        }
+    }
+    let diff = c.scale - expected
+    let abs_diff = if diff < 0.0 { -diff } else { diff }
+    let rel = abs_diff / expected
+    IfcMapScaleCheck {
+        fits: rel <= 0.01,
+        actual_scale: c.scale,
+        expected_scale: expected,
+        relative_difference: rel,
+    }
+}
+
+/// Returns `true` when the file carries neither a map conversion nor any site latitude/longitude.
+pub fn IfcMapPosition.has_location(p: IfcMapPosition) -> bool {
+    p.map_conversion is .Some(_) || p.sites.len() > 0u64
+}
+
+/// Returns `true` when the file carries no map conversion, no site position, and no explicit true north.
+pub fn IfcMapPosition.is_empty(p: IfcMapPosition) -> bool {
+    if p.map_conversion is .Some(_) || p.sites.len() > 0u64 {
+        return false
+    }
+    match p.model_context {
+        .Some(ctx) => !ctx.true_north_given,
+        .None => true,
+    }
+}
+
+/// Returns the effective 2D direction of north in the file's XY plane.
+///
+/// When both a map conversion and a 3D model context `TrueNorth` are present and disagree,
+/// the map conversion wins: map north `(0, 1)` expressed in the file's local XY coordinates
+/// is `(x_axis_ordinate, x_axis_abscissa)`.
+pub fn IfcMapPosition.effective_north(p: IfcMapPosition) -> Option<IfcEffectiveNorth> {
+    if p.map_conversion is .Some(mc) {
+        return .Some(IfcEffectiveNorth {
+            direction: IfcMapDirection2D { x: mc.x_axis_ordinate, y: mc.x_axis_abscissa },
+            source: .MapConversion,
+        })
+    }
+    match p.model_context {
+        .Some(ctx) => .Some(IfcEffectiveNorth {
+            direction: ctx.true_north,
+            source: if ctx.true_north_given { .TrueNorth } else { .DefaultNorth },
+        }),
+        .None => .None,
+    }
+}
+
+/// Reads all map-position information from an already-parsed IFC `StepFile`:
+/// - `IFCMAPCONVERSION` / `IFCMAPCONVERSIONSCALED` and target `IFCPROJECTEDCRS`
+/// - Every `IFCSITE` with `RefLatitude` and `RefLongitude`
+/// - The 3D model `IFCGEOMETRICREPRESENTATIONCONTEXT` (`TrueNorth` and `WorldCoordinateSystem`)
+///
+/// A file with none of these succeeds with empty fields. Rejects `IFCRIGIDOPERATION`,
+/// `IFCWELLKNOWNTEXT`, non-projected target CRS entities, conflicting map conversions,
+/// half-specified or zero map axes, non-positive scales, and malformed site angles.
+pub fn read_ifc_map_position(file: StepFile) -> IfcMapPosition fails { IfcMapError } {
+    // Pass 1: check for unsupported IFC4X3 operations/WKT and collect map conversions + sites.
+    let conversion: Option<IfcMapConversion> = .None
+    let sites: Vec<IfcSitePosition> = []
+
+    for entity in file.entities {
+        if entity.records.len() != 1u64 {
+            continue
+        }
+        let rec = entity.records[0u64]
+        if rec.name == "IFCRIGIDOPERATION" {
+            fail ifc_map_err(.UnsupportedOperation, entity.id, rec.name)
+        }
+        if rec.name == "IFCWELLKNOWNTEXT" {
+            fail ifc_map_err(.UnsupportedWellKnownText, entity.id, rec.name)
+        }
+        if rec.name == "IFCMAPCONVERSION" || rec.name == "IFCMAPCONVERSIONSCALED" {
+            let parsed = ifc_map_read_conversion(file, entity.id, rec)?
+            match conversion {
+                .None => {
+                    conversion = .Some(move parsed)
+                }
+                .Some(existing) => {
+                    if !ifc_map_conversions_equivalent(existing, parsed) {
+                        fail ifc_map_ref_err(
+                            .ConflictingMapConversions,
+                            parsed.id,
+                            existing.id,
+                            "multiple map conversions differ",
+                        )
+                    }
+                }
+            }
+        } else if rec.name == "IFCSITE" {
+            if ifc_map_read_site(file, entity.id, rec)? is .Some(site) {
+                sites.push(site)
+            }
+        }
+    }
+
+    // Pass 2: locate and parse the 3D model IFCGEOMETRICREPRESENTATIONCONTEXT (if any).
+    let preferred_ctx_id: Option<u64> = match conversion {
+        .Some(mc) => .Some(mc.source_crs_id),
+        .None => .None,
+    }
+    let model_context = ifc_map_read_model_context(file, preferred_ctx_id)?
+
+    IfcMapPosition {
+        map_conversion: move conversion,
+        sites: move sites,
+        model_context,
+    }
+}
+
+// --- Private helpers (prefixed with `ifc_map_` so parallel plasma jobs cannot clash) ---
+
+const IFC_MAP_EPS: f64 = 1.0e-12
+
+@derive(Copy)
+priv struct IfcMapVec3 {
+    x: f64
+    y: f64
+    z: f64
+}
+
+@derive(Copy)
+priv struct IfcMapDir {
+    id: u64
+    vec: IfcMapVec3
+}
+
+priv fn ifc_map_err(kind: IfcMapErrorKind, record_id: u64, detail: str) -> IfcMapError {
+    IfcMapError { kind, record_id, target_id: .None, detail: detail.clone() }
+}
+
+priv fn ifc_map_ref_err(kind: IfcMapErrorKind, record_id: u64, target_id: u64, detail: str) -> IfcMapError {
+    IfcMapError { kind, record_id, target_id: .Some(target_id), detail: detail.clone() }
+}
+
+priv fn ifc_map_entity_label(entity: StepEntity) -> str {
+    if entity.records.len() == 1u64 { entity.records[0u64].name.clone() } else { "complex entity" }
+}
+
+priv fn ifc_map_abs(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn ifc_map_close(a: f64, b: f64) -> bool {
+    let scale = 1.0
+    let aa = ifc_map_abs(a)
+    let ab = ifc_map_abs(b)
+    let m = if aa > scale { aa } else { scale }
+    let m2 = if ab > m { ab } else { m }
+    ifc_map_abs(a - b) <= IFC_MAP_EPS * m2
+}
+
+priv fn ifc_map_eq_ascii_ci(a: str, lower_target: str) -> bool {
+    if a.len() != lower_target.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let b = a.byte(i)
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lb != lower_target.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ifc_map_parse_epsg(name: str) -> Option<u32> {
+    if name.len() < 6u64 {
+        return .None
+    }
+    if name.byte(0u64) != 69u8
+        || name.byte(1u64) != 80u8
+        || name.byte(2u64) != 83u8
+        || name.byte(3u64) != 71u8
+        || name.byte(4u64) != 58u8
+    {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 5u64..name.len() {
+        let b = name.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 4294967295u64 {
+            return .None
+        }
+    }
+    if acc == 0u64 {
+        return .None
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn ifc_map_expect_ref(value: StepValue, record_id: u64, attr: str) -> u64 fails { IfcMapError } {
+    match value {
+        .Ref(id) => id,
+        _ => fail ifc_map_err(.UnexpectedValue, record_id, attr),
+    }
+}
+
+priv fn ifc_map_read_opt_ref(value: StepValue, record_id: u64, attr: str) -> Option<u64> fails { IfcMapError } {
+    match value {
+        .Null => .None,
+        .Ref(id) => .Some(id),
+        _ => fail ifc_map_err(.UnexpectedValue, record_id, attr),
+    }
+}
+
+priv fn ifc_map_read_opt_str(value: StepValue, record_id: u64, attr: str) -> Option<str> fails { IfcMapError } {
+    match value {
+        .Null => .None,
+        .Text(s) => .Some(s.clone()),
+        _ => fail ifc_map_err(.UnexpectedValue, record_id, attr),
+    }
+}
+
+priv fn ifc_map_expect_number(value: StepValue, record_id: u64, attr: str) -> f64 fails { IfcMapError } {
+    match value {
+        .Real(v) => {
+            if !v.is_finite() {
+                fail ifc_map_err(.UnexpectedValue, record_id, attr)
+            }
+            v
+        }
+        .Integer(i) => i.to_f64(),
+        _ => fail ifc_map_err(.UnexpectedValue, record_id, attr),
+    }
+}
+
+priv fn ifc_map_read_opt_number(value: StepValue, record_id: u64, attr: str) -> Option<f64> fails { IfcMapError } {
+    match value {
+        .Null => .None,
+        _ => .Some(ifc_map_expect_number(value, record_id, attr)?),
+    }
+}
+
+priv fn ifc_map_read_positive_factor(value: StepValue, record_id: u64, attr: str) -> f64 fails { IfcMapError } {
+    let v = match value {
+        .Real(r) => r,
+        .Integer(i) => i.to_f64(),
+        _ => fail ifc_map_err(.UnexpectedValue, record_id, attr),
+    }
+    if !v.is_finite() || v <= 0.0 {
+        fail ifc_map_err(.InvalidScale, record_id, attr)
+    }
+    v
+}
+
+priv fn ifc_map_read_opt_scale(value: StepValue, record_id: u64) -> f64 fails { IfcMapError } {
+    match value {
+        .Null => 1.0,
+        _ => ifc_map_read_positive_factor(value, record_id, "Scale")?,
+    }
+}
+
+priv fn ifc_map_read_projected_crs(
+    file: StepFile,
+    crs_id: u64,
+    referrer_id: u64,
+) -> IfcProjectedCrs fails { IfcMapError } {
+    let entity = file.find(crs_id) ?? {
+        fail ifc_map_ref_err(.MissingRef, referrer_id, crs_id, "TargetCRS")
+    }
+    if entity.records.len() != 1u64 || entity.records[0u64].name != "IFCPROJECTEDCRS" {
+        fail ifc_map_ref_err(.NonProjectedCrs, referrer_id, crs_id, ifc_map_entity_label(entity))
+    }
+    let rec = entity.records[0u64]
+    if rec.values.len() < 7u64 {
+        fail ifc_map_err(.RecordTooShort, crs_id, "IFCPROJECTEDCRS")
+    }
+
+    let name = ifc_map_read_opt_str(rec.values[0u64], crs_id, "Name")?
+    let epsg_code: Option<u32> = match name {
+        .Some(s) => ifc_map_parse_epsg(s),
+        .None => .None,
+    }
+    let description = ifc_map_read_opt_str(rec.values[1u64], crs_id, "Description")?
+    let geodetic_datum = ifc_map_read_opt_str(rec.values[2u64], crs_id, "GeodeticDatum")?
+    let vertical_datum = ifc_map_read_opt_str(rec.values[3u64], crs_id, "VerticalDatum")?
+    let map_projection = ifc_map_read_opt_str(rec.values[4u64], crs_id, "MapProjection")?
+    let map_zone = ifc_map_read_opt_str(rec.values[5u64], crs_id, "MapZone")?
+    let map_unit_id = ifc_map_read_opt_ref(rec.values[6u64], crs_id, "MapUnit")?
+    if map_unit_id is .Some(uid) {
+        if file.find(uid) is .None {
+            fail ifc_map_ref_err(.MissingRef, crs_id, uid, "MapUnit")
+        }
+    }
+
+    IfcProjectedCrs {
+        id: crs_id,
+        name,
+        epsg_code,
+        description,
+        geodetic_datum,
+        vertical_datum,
+        map_projection,
+        map_zone,
+        map_unit_id,
+    }
+}
+
+priv fn ifc_map_read_conversion(
+    file: StepFile,
+    id: u64,
+    rec: StepRecord,
+) -> IfcMapConversion fails { IfcMapError } {
+    let is_scaled = rec.name == "IFCMAPCONVERSIONSCALED"
+    let min_len = if is_scaled { 11u64 } else { 8u64 }
+    if rec.values.len() < min_len {
+        fail ifc_map_err(.RecordTooShort, id, rec.name)
+    }
+
+    let source_crs_id = ifc_map_expect_ref(rec.values[0u64], id, "SourceCRS")?
+    if file.find(source_crs_id) is .None {
+        fail ifc_map_ref_err(.MissingRef, id, source_crs_id, "SourceCRS")
+    }
+    let target_crs_id = ifc_map_expect_ref(rec.values[1u64], id, "TargetCRS")?
+    let target_crs = ifc_map_read_projected_crs(file, target_crs_id, id)?
+
+    let eastings = ifc_map_expect_number(rec.values[2u64], id, "Eastings")?
+    let northings = ifc_map_expect_number(rec.values[3u64], id, "Northings")?
+    let orthogonal_height = ifc_map_expect_number(rec.values[4u64], id, "OrthogonalHeight")?
+
+    let xaa_opt = ifc_map_read_opt_number(rec.values[5u64], id, "XAxisAbscissa")?
+    let xao_opt = ifc_map_read_opt_number(rec.values[6u64], id, "XAxisOrdinate")?
+    let x_axis_abscissa = 1.0
+    let x_axis_ordinate = 0.0
+    let x_axis_given = false
+    match xaa_opt {
+        .None => {
+            if xao_opt is .Some(_) {
+                fail ifc_map_err(.InvalidMapAxis, id, "XAxisOrdinate given without XAxisAbscissa")
+            }
+        }
+        .Some(xaa) => {
+            match xao_opt {
+                .None => fail ifc_map_err(.InvalidMapAxis, id, "XAxisAbscissa given without XAxisOrdinate"),
+                .Some(xao) => {
+                    let len = (xaa * xaa + xao * xao).sqrt()
+                    if !len.is_finite() || len == 0.0 {
+                        fail ifc_map_err(.InvalidMapAxis, id, "XAxisAbscissa and XAxisOrdinate are both zero")
+                    }
+                    x_axis_abscissa = xaa / len
+                    x_axis_ordinate = xao / len
+                    x_axis_given = true
+                }
+            }
+        }
+    }
+
+    let scale = ifc_map_read_opt_scale(rec.values[7u64], id)?
+    let factor_x = if is_scaled { ifc_map_read_positive_factor(rec.values[8u64], id, "FactorX")? } else { 1.0 }
+    let factor_y = if is_scaled { ifc_map_read_positive_factor(rec.values[9u64], id, "FactorY")? } else { 1.0 }
+    let factor_z = if is_scaled { ifc_map_read_positive_factor(rec.values[10u64], id, "FactorZ")? } else { 1.0 }
+
+    IfcMapConversion {
+        id,
+        is_scaled,
+        source_crs_id,
+        target_crs,
+        eastings,
+        northings,
+        orthogonal_height,
+        x_axis_abscissa,
+        x_axis_ordinate,
+        x_axis_given,
+        scale,
+        factor_x,
+        factor_y,
+        factor_z,
+    }
+}
+
+priv fn ifc_map_crs_equivalent(a: IfcProjectedCrs, b: IfcProjectedCrs) -> bool {
+    a.name == b.name
+        && a.epsg_code == b.epsg_code
+        && a.geodetic_datum == b.geodetic_datum
+        && a.vertical_datum == b.vertical_datum
+        && a.map_projection == b.map_projection
+        && a.map_zone == b.map_zone
+        && a.map_unit_id == b.map_unit_id
+}
+
+priv fn ifc_map_conversions_equivalent(a: IfcMapConversion, b: IfcMapConversion) -> bool {
+    ifc_map_crs_equivalent(a.target_crs, b.target_crs)
+        && ifc_map_close(a.eastings, b.eastings)
+        && ifc_map_close(a.northings, b.northings)
+        && ifc_map_close(a.orthogonal_height, b.orthogonal_height)
+        && ifc_map_close(a.x_axis_abscissa, b.x_axis_abscissa)
+        && ifc_map_close(a.x_axis_ordinate, b.x_axis_ordinate)
+        && ifc_map_close(a.scale, b.scale)
+        && ifc_map_close(a.factor_x, b.factor_x)
+        && ifc_map_close(a.factor_y, b.factor_y)
+        && ifc_map_close(a.factor_z, b.factor_z)
+}
+
+priv fn ifc_map_parse_compound_angle(
+    value: StepValue,
+    site_id: u64,
+    max_abs_deg: f64,
+    attr: str,
+) -> f64 fails { IfcMapError } {
+    match value {
+        .List(items) => {
+            if items.len() != 3u64 && items.len() != 4u64 {
+                fail ifc_map_err(.InvalidSiteAngle, site_id, attr)
+            }
+            let deg = match items[0u64] {
+                .Integer(v) => v,
+                _ => fail ifc_map_err(.InvalidSiteAngle, site_id, attr),
+            }
+            let min = match items[1u64] {
+                .Integer(v) => v,
+                _ => fail ifc_map_err(.InvalidSiteAngle, site_id, attr),
+            }
+            let sec = match items[2u64] {
+                .Integer(v) => v,
+                _ => fail ifc_map_err(.InvalidSiteAngle, site_id, attr),
+            }
+            let us: i64 = if items.len() == 4u64 {
+                match items[3u64] {
+                    .Integer(v) => v,
+                    _ => fail ifc_map_err(.InvalidSiteAngle, site_id, attr),
+                }
+            } else {
+                0i64
+            }
+
+            let has_pos = deg > 0i64 || min > 0i64 || sec > 0i64 || us > 0i64
+            let has_neg = deg < 0i64 || min < 0i64 || sec < 0i64 || us < 0i64
+            if has_pos && has_neg {
+                fail ifc_map_err(.InvalidSiteAngle, site_id, "mixed signs in compound plane angle")
+            }
+            if min <= -60i64 || min >= 60i64 || sec <= -60i64 || sec >= 60i64 || us <= -1000000i64 || us >= 1000000i64 {
+                fail ifc_map_err(.InvalidSiteAngle, site_id, "angle part out of range")
+            }
+
+            let dd = deg.to_f64()
+                + min.to_f64() / 60.0
+                + sec.to_f64() / 3600.0
+                + us.to_f64() / 3600000000.0
+            if !dd.is_finite() || ifc_map_abs(dd) > max_abs_deg {
+                fail ifc_map_err(.InvalidSiteAngle, site_id, "angle out of geographic range")
+            }
+            dd
+        }
+        _ => fail ifc_map_err(.InvalidSiteAngle, site_id, attr),
+    }
+}
+
+priv fn ifc_map_read_site(
+    file: StepFile,
+    id: u64,
+    rec: StepRecord,
+) -> Option<IfcSitePosition> fails { IfcMapError } {
+    if rec.values.len() < 12u64 {
+        fail ifc_map_err(.RecordTooShort, id, "IFCSITE")
+    }
+    let lat_is_null = rec.values[9u64] is .Null
+    let lon_is_null = rec.values[10u64] is .Null
+    if lat_is_null && lon_is_null {
+        return .None
+    }
+    if lat_is_null || lon_is_null {
+        fail ifc_map_err(.InvalidSiteAngle, id, "IFCSITE has only one of RefLatitude/RefLongitude")
+    }
+
+    let placement_id = ifc_map_read_opt_ref(rec.values[5u64], id, "ObjectPlacement")?
+    if placement_id is .Some(pid) {
+        if file.find(pid) is .None {
+            fail ifc_map_ref_err(.MissingRef, id, pid, "ObjectPlacement")
+        }
+    }
+    let latitude_deg = ifc_map_parse_compound_angle(rec.values[9u64], id, 90.0, "RefLatitude")?
+    let longitude_deg = ifc_map_parse_compound_angle(rec.values[10u64], id, 180.0, "RefLongitude")?
+    let elevation = ifc_map_read_opt_number(rec.values[11u64], id, "RefElevation")?
+
+    .Some(IfcSitePosition {
+        site_id: id,
+        placement_id,
+        latitude_deg,
+        longitude_deg,
+        elevation,
+    })
+}
+
+priv fn ifc_map_is_3d_context(rec: StepRecord) -> bool {
+    if rec.name != "IFCGEOMETRICREPRESENTATIONCONTEXT" || rec.values.len() < 3u64 {
+        return false
+    }
+    match rec.values[2u64] {
+        .Integer(dim) => dim == 3i64,
+        _ => false,
+    }
+}
+
+priv fn ifc_map_is_model_context_type(rec: StepRecord) -> bool {
+    if rec.values.len() < 2u64 {
+        return false
+    }
+    match rec.values[1u64] {
+        .Text(s) => ifc_map_eq_ascii_ci(s, "model"),
+        _ => false,
+    }
+}
+
+priv fn ifc_map_pick_3d_model_context_id(
+    file: StepFile,
+    preferred_id: Option<u64>,
+) -> Option<u64> fails { IfcMapError } {
+    // 1. If a map conversion points at a 3D geometric representation context, use that one.
+    if preferred_id is .Some(pid) {
+        if file.find(pid) is .Some(ent) && ent.records.len() == 1u64 && ifc_map_is_3d_context(ent.records[0u64]) {
+            return .Some(pid)
+        }
+    }
+
+    // 2. Collect candidate 3D contexts from IFCPROJECT.RepresentationContexts if present,
+    //    otherwise from all IFCGEOMETRICREPRESENTATIONCONTEXT records in file order.
+    let candidates: Vec<u64> = []
+    for entity in file.entities {
+        if entity.records.len() != 1u64 || entity.records[0u64].name != "IFCPROJECT" {
+            continue
+        }
+        let rec = entity.records[0u64]
+        if rec.values.len() >= 8u64 {
+            if rec.values[7u64] is .List(ctx_refs) {
+                for v in ctx_refs {
+                    if v is .Ref(cid) {
+                        if file.find(cid) is .Some(cent)
+                            && cent.records.len() == 1u64
+                            && cent.records[0u64].name == "IFCGEOMETRICREPRESENTATIONCONTEXT"
+                        {
+                            if ifc_map_is_3d_context(cent.records[0u64]) {
+                                candidates.push(cid)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if candidates.len() == 0u64 {
+        for entity in file.entities {
+            if entity.records.len() == 1u64
+                && entity.records[0u64].name == "IFCGEOMETRICREPRESENTATIONCONTEXT"
+            {
+                if entity.records[0u64].values.len() < 6u64 {
+                    // Validate short records only when scanning directly so damaged contexts error cleanly.
+                    fail ifc_map_err(.RecordTooShort, entity.id, "IFCGEOMETRICREPRESENTATIONCONTEXT")
+                }
+                if ifc_map_is_3d_context(entity.records[0u64]) {
+                    candidates.push(entity.id)
+                }
+            }
+        }
+    }
+
+    if candidates.len() == 0u64 {
+        return .None
+    }
+
+    // Prefer an explicit ContextType = 'Model' (case-insensitive) over other 3D contexts.
+    for cid in candidates {
+        if file.find(cid) is .Some(ent) && ifc_map_is_model_context_type(ent.records[0u64]) {
+            return .Some(cid)
+        }
+    }
+    .Some(candidates[0u64])
+}
+
+priv fn ifc_map_read_model_context(
+    file: StepFile,
+    preferred_id: Option<u64>,
+) -> Option<IfcModelContext> fails { IfcMapError } {
+    let ctx_id = match ifc_map_pick_3d_model_context_id(file, preferred_id)? {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    let entity = file.find(ctx_id) ?? {
+        fail ifc_map_ref_err(.MissingRef, ctx_id, ctx_id, "IFCGEOMETRICREPRESENTATIONCONTEXT")
+    }
+    let rec = entity.records[0u64]
+    if rec.values.len() < 6u64 {
+        fail ifc_map_err(.RecordTooShort, ctx_id, "IFCGEOMETRICREPRESENTATIONCONTEXT")
+    }
+
+    let wcs_id = ifc_map_expect_ref(rec.values[4u64], ctx_id, "WorldCoordinateSystem")?
+    let wcs_is_plain = ifc_map_wcs_is_plain(file, wcs_id, ctx_id)?
+
+    let true_north = IfcMapDirection2D { x: 0.0, y: 1.0 }
+    let true_north_given = false
+    match rec.values[5u64] {
+        .Null => {}
+        .Ref(tn_id) => {
+            let v = ifc_map_read_direction(file, tn_id, ctx_id)?
+            let len = (v.x * v.x + v.y * v.y).sqrt()
+            if !len.is_finite() || len == 0.0 {
+                fail ifc_map_err(.ZeroDirection, tn_id, "TrueNorth has zero XY length")
+            }
+            true_north = IfcMapDirection2D { x: v.x / len, y: v.y / len }
+            true_north_given = true
+        }
+        _ => fail ifc_map_err(.UnexpectedValue, ctx_id, "TrueNorth"),
+    }
+
+    .Some(IfcModelContext {
+        id: ctx_id,
+        world_coordinate_system_id: wcs_id,
+        world_coordinate_system_is_plain: wcs_is_plain,
+        true_north,
+        true_north_given,
+    })
+}
+
+priv fn ifc_map_dot3(a: IfcMapVec3, b: IfcMapVec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn ifc_map_cross3(a: IfcMapVec3, b: IfcMapVec3) -> IfcMapVec3 {
+    IfcMapVec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+priv fn ifc_map_norm3(v: IfcMapVec3, record_id: u64) -> IfcMapVec3 fails { IfcMapError } {
+    let len = ifc_map_dot3(v, v).sqrt()
+    if !len.is_finite() || len == 0.0 {
+        fail ifc_map_err(.ZeroDirection, record_id, "direction has zero length")
+    }
+    IfcMapVec3 { x: v.x / len, y: v.y / len, z: v.z / len }
+}
+
+priv fn ifc_map_read_vec(value: StepValue, record_id: u64, attr: str) -> IfcMapVec3 fails { IfcMapError } {
+    match value {
+        .List(items) => {
+            if items.len() != 2u64 && items.len() != 3u64 {
+                fail ifc_map_err(.UnexpectedValue, record_id, attr)
+            }
+            let x = ifc_map_expect_number(items[0u64], record_id, attr)?
+            let y = ifc_map_expect_number(items[1u64], record_id, attr)?
+            let z = if items.len() == 3u64 {
+                ifc_map_expect_number(items[2u64], record_id, attr)?
+            } else {
+                0.0
+            }
+            IfcMapVec3 { x, y, z }
+        }
+        _ => fail ifc_map_err(.UnexpectedValue, record_id, attr),
+    }
+}
+
+priv fn ifc_map_read_point(file: StepFile, id: u64, referrer_id: u64) -> IfcMapVec3 fails { IfcMapError } {
+    let entity = file.find(id) ?? {
+        fail ifc_map_ref_err(.MissingRef, referrer_id, id, "IFCCARTESIANPOINT")
+    }
+    if entity.records.len() != 1u64 || entity.records[0u64].name != "IFCCARTESIANPOINT" {
+        fail ifc_map_ref_err(.WrongEntity, referrer_id, id, ifc_map_entity_label(entity))
+    }
+    let rec = entity.records[0u64]
+    if rec.values.len() < 1u64 {
+        fail ifc_map_err(.RecordTooShort, id, "IFCCARTESIANPOINT")
+    }
+    ifc_map_read_vec(rec.values[0u64], id, "Coordinates")?
+}
+
+priv fn ifc_map_read_direction(file: StepFile, id: u64, referrer_id: u64) -> IfcMapVec3 fails { IfcMapError } {
+    let entity = file.find(id) ?? {
+        fail ifc_map_ref_err(.MissingRef, referrer_id, id, "IFCDIRECTION")
+    }
+    if entity.records.len() != 1u64 || entity.records[0u64].name != "IFCDIRECTION" {
+        fail ifc_map_ref_err(.WrongEntity, referrer_id, id, ifc_map_entity_label(entity))
+    }
+    let rec = entity.records[0u64]
+    if rec.values.len() < 1u64 {
+        fail ifc_map_err(.RecordTooShort, id, "IFCDIRECTION")
+    }
+    ifc_map_read_vec(rec.values[0u64], id, "DirectionRatios")?
+}
+
+priv fn ifc_map_read_opt_dir(
+    file: StepFile,
+    value: StepValue,
+    referrer_id: u64,
+    attr: str,
+) -> Option<IfcMapDir> fails { IfcMapError } {
+    match value {
+        .Null => .None,
+        .Ref(dir_id) => {
+            let v = ifc_map_read_direction(file, dir_id, referrer_id)?
+            .Some(IfcMapDir { id: dir_id, vec: v })
+        }
+        _ => fail ifc_map_err(.UnexpectedValue, referrer_id, attr),
+    }
+}
+
+priv fn ifc_map_wcs_is_plain(file: StepFile, wcs_id: u64, ctx_id: u64) -> bool fails { IfcMapError } {
+    let entity = file.find(wcs_id) ?? {
+        fail ifc_map_ref_err(.MissingRef, ctx_id, wcs_id, "WorldCoordinateSystem")
+    }
+    if entity.records.len() != 1u64 {
+        fail ifc_map_ref_err(.WrongEntity, ctx_id, wcs_id, "complex WorldCoordinateSystem")
+    }
+    let rec = entity.records[0u64]
+
+    if rec.name == "IFCAXIS2PLACEMENT3D" {
+        if rec.values.len() < 3u64 {
+            fail ifc_map_err(.RecordTooShort, wcs_id, "IFCAXIS2PLACEMENT3D")
+        }
+        let loc_id = ifc_map_expect_ref(rec.values[0u64], wcs_id, "Location")?
+        let loc = ifc_map_read_point(file, loc_id, wcs_id)?
+        let axis_opt = ifc_map_read_opt_dir(file, rec.values[1u64], wcs_id, "Axis")?
+        let ref_opt = ifc_map_read_opt_dir(file, rec.values[2u64], wcs_id, "RefDirection")?
+
+        let origin_plain = ifc_map_abs(loc.x) <= IFC_MAP_EPS
+            && ifc_map_abs(loc.y) <= IFC_MAP_EPS
+            && ifc_map_abs(loc.z) <= IFC_MAP_EPS
+
+        if axis_opt is .None && ref_opt is .None {
+            return origin_plain
+        }
+
+        let z = match axis_opt {
+            .Some(d) => ifc_map_norm3(d.vec, d.id)?,
+            .None => IfcMapVec3 { x: 0.0, y: 0.0, z: 1.0 },
+        }
+        let v = match ref_opt {
+            .Some(d) => ifc_map_norm3(d.vec, d.id)?,
+            .None => {
+                if z.x == 1.0 && z.y == 0.0 && z.z == 0.0 {
+                    IfcMapVec3 { x: 0.0, y: 1.0, z: 0.0 }
+                } else {
+                    IfcMapVec3 { x: 1.0, y: 0.0, z: 0.0 }
+                }
+            }
+        }
+        let dot_vz = ifc_map_dot3(v, z)
+        let proj = IfcMapVec3 { x: v.x - dot_vz * z.x, y: v.y - dot_vz * z.y, z: v.z - dot_vz * z.z }
+        let plen = ifc_map_dot3(proj, proj).sqrt()
+        if !plen.is_finite() || plen <= IFC_MAP_EPS {
+            fail ifc_map_err(.CollinearAxes, wcs_id, "WorldCoordinateSystem axes are collinear")
+        }
+        let x = IfcMapVec3 { x: proj.x / plen, y: proj.y / plen, z: proj.z / plen }
+        let y = ifc_map_norm3(ifc_map_cross3(z, x), wcs_id)?
+
+        return origin_plain
+            && ifc_map_abs(x.x - 1.0) <= IFC_MAP_EPS && ifc_map_abs(x.y) <= IFC_MAP_EPS && ifc_map_abs(x.z) <= IFC_MAP_EPS
+            && ifc_map_abs(y.x) <= IFC_MAP_EPS && ifc_map_abs(y.y - 1.0) <= IFC_MAP_EPS && ifc_map_abs(y.z) <= IFC_MAP_EPS
+            && ifc_map_abs(z.x) <= IFC_MAP_EPS && ifc_map_abs(z.y) <= IFC_MAP_EPS && ifc_map_abs(z.z - 1.0) <= IFC_MAP_EPS
+    }
+
+    if rec.name == "IFCAXIS2PLACEMENT2D" {
+        if rec.values.len() < 2u64 {
+            fail ifc_map_err(.RecordTooShort, wcs_id, "IFCAXIS2PLACEMENT2D")
+        }
+        let loc_id = ifc_map_expect_ref(rec.values[0u64], wcs_id, "Location")?
+        let loc = ifc_map_read_point(file, loc_id, wcs_id)?
+        let ref_opt = ifc_map_read_opt_dir(file, rec.values[1u64], wcs_id, "RefDirection")?
+        let origin_plain = ifc_map_abs(loc.x) <= IFC_MAP_EPS && ifc_map_abs(loc.y) <= IFC_MAP_EPS
+        match ref_opt {
+            .None => return origin_plain,
+            .Some(d) => {
+                let len = (d.vec.x * d.vec.x + d.vec.y * d.vec.y).sqrt()
+                if !len.is_finite() || len == 0.0 {
+                    fail ifc_map_err(.ZeroDirection, d.id, "2D WorldCoordinateSystem RefDirection has zero length")
+                }
+                let ux = d.vec.x / len
+                let uy = d.vec.y / len
+                return origin_plain && ifc_map_abs(ux - 1.0) <= IFC_MAP_EPS && ifc_map_abs(uy) <= IFC_MAP_EPS
+            }
+        }
+    }
+
+    fail ifc_map_ref_err(.WrongEntity, ctx_id, wcs_id, rec.name)
+}
