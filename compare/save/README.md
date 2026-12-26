@@ -92,35 +92,35 @@ Measured on 2026-12-26 with Blood 0.0.23 and Rust 1.100.1 on a shared 4-core clo
 
 The sets have 1, 5 and 40 files, among others. The counts differ because the two programs make slightly different calls, so another sample is drawn. With three threads the count changes a little from run to run.
 
-**Known-bad versions.** [`mutants.py`](mutants.py) holds 23 mistakes, the same in both languages. The judge catches all 23 in both, even with `--quick`, which tries about a quarter of the states. This is how many states showed each one. Where it says 0, an ordinary case, a failing call or two runs at once showed it.
+**Known-bad versions.** [`mutants.py`](mutants.py) holds 23 mistakes, the same in both languages. The judge catches all 23 in both. This is how many states showed each one in a full run. Where it says 0, an ordinary case, a failing call or two runs at once showed it.
 
 | Mistake | Blood | Rust |
 |---|---:|---:|
-| The new files aren't synced | 6,757 | 6,658 |
-| The names of the new files aren't synced before the list is written | 451 | 457 |
-| The folder isn't synced after the work folder was made in it | 61 | 64 |
+| The new files aren't synced | 30,531 | 28,926 |
+| The names of the new files aren't synced before the list is written | 3,235 | 2,433 |
+| The folder isn't synced after the work folder was made in it | 191 | 181 |
 | The list isn't synced | 6,837 | 6,609 |
 | Files are moved before the name of the list is synced | 5,427 | 5,428 |
-| The list is removed before the moves are synced | 160 | 148 |
-| The folder isn't synced after the work folder was removed | 383 | 383 |
-| The parent isn't synced after the folder was made in it | 5 | 4 |
+| The list is removed before the moves are synced | 569 | 565 |
+| The folder isn't synced after the work folder was removed | 856 | 856 |
+| The parent isn't synced after the folder was made in it | 4 | 4 |
 | The list has its name before it is synced | 593 | 994 |
-| Putting right can't be repeated | 420 | 414 |
-| Old files are removed first | 545 | 554 |
-| Someone else's folder is taken for its own by its name | 1,872 | 1,767 |
+| Putting right can't be repeated | 2,497 | 4,008 |
+| Old files are removed first | 4,452 | 3,517 |
+| Someone else's folder is taken for its own by its name | 5,535 | 5,340 |
 | A name that someone else uses is used anyway | 0 | 0 |
-| An error of a sync is hidden | 207 | 207 |
-| A sync that failed is tried again | 180 | 180 |
-| An error leaves the work folder | 34 | 34 |
-| The list goes together with the files it speaks of | 12 | 5 |
-| What a killed run left is trusted to be on disk | 96 | 91 |
-| The mark that tells its own folder isn't synced | 2,878 | 2,829 |
-| Files are copied into place without a sync | 15,916 | 9,945 |
+| An error of a sync is hidden | 883 | 883 |
+| A sync that failed is tried again | 876 | 876 |
+| An error leaves the work folder | 0 | 0 |
+| The list goes together with the files it speaks of | 40 | 23 |
+| What a killed run left is trusted to be on disk | 68 | 195 |
+| The mark that tells its own folder isn't synced | 12,610 | 12,023 |
+| Files are copied into place without a sync | 94,306 | 43,515 |
 | Two can work at once | 0 | 0 |
-| The lock is a file that is deleted at the end | 616 | 606 |
+| The lock is a file that is deleted at the end | 1,466 | 1,466 |
 | A folder in the way is only noticed when it is too late | 0 | 0 |
 
-**What ordinary tests see.** The tests that came with the finished versions catch 12 of the 23 in Blood and 5 in Rust. The difference is one test: Blood's standard library has a made-up disk that can cut the power (`std.sim.sim_fs_cut_sweep`), and Rust's has nothing like it.
+**What ordinary tests see.** The tests that came with the finished versions catch 12 of the 23 in Blood and 4 in Rust. The difference is one test: Blood's standard library has a made-up disk that can cut the power (`std.sim.sim_fs_cut_sweep`), and Rust's has nothing like it.
 
 ## Build and test times
 
