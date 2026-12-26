@@ -482,6 +482,19 @@ priv fn BufferRing.turn_at(ring: BufferRing, i: u64) -> i64 {
     union_orient(ring.points[(i + n - 1u64) % n], ring.points[i], ring.points[(i + 1u64) % n])
 }
 
+/// The sine of the angle by which the ring turns at a corner, without its sign. Unlike one from two unit
+/// vectors, it is good to nearly the last digit, however small it is.
+priv fn BufferRing.sine_at(ring: BufferRing, i: u64) -> f64 {
+    let n = ring.points.len()
+    let from = ring.points[(i + n - 1u64) % n]
+    let at = ring.points[i]
+    let to = ring.points[(i + 1u64) % n]
+    let left = union_i128_mul(at.x - from.x, to.y - at.y)
+    let right = union_i128_mul(at.y - from.y, to.x - at.x)
+    let cross = union_i128_abs_u128(union_i128_sub(left, right))
+    (cross.hi.to_f64() * 18446744073709551616.0 + cross.lo.to_f64()) / (ring.before(i).length * ring.sides[i].length)
+}
+
 /// Whether the strips on both sides of a corner leave a gap, or just meet.
 priv fn BufferRing.points_away(ring: BufferRing, i: u64, distance: f64) -> bool {
     let turn = ring.turn_at(i)
@@ -528,9 +541,16 @@ priv fn BufferPen.draw_corner(mut pen: BufferPen, ring: BufferRing, i: u64) fail
             pen.mark_offset(p, b, 0.0, d)?
         }
         .Mitre { limit } => {
-            let half_cos = ((1.0 + cos) / 2.0).max(0.0).sqrt()
+            // Where the ring nearly turns back, `1 + cos` has no digits left.
+            let (sin, one_plus_cos) = if cos < 0.0 {
+                let exact = ring.sine_at(i)
+                (exact, exact * exact / (1.0 - cos))
+            } else {
+                (sin, 1.0 + cos)
+            }
+            let half_cos = (one_plus_cos / 2.0).sqrt()
             if half_cos * limit >= 1.0 {
-                pen.mark_offset(p, a, d.abs() * sin / (1.0 + cos), d)?
+                pen.mark_offset(p, a, d.abs() * sin / one_plus_cos, d)?
             } else {
                 let straight_back = ring.turn_at(i) == 0i64
                 let on = if straight_back { 0.0 } else { d.abs() * (limit - half_cos) / ((1.0 - cos) / 2.0).sqrt() }
