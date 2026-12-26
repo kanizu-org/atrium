@@ -29,7 +29,7 @@ priv fn cli_test_map_pos(east: str, north: str, site: str) -> plasma.IfcMapPosit
 test "ifc-to-geojson says what to do about a grid that it doesn't know" {
     let args = cli_parse_args(["in.ifc"])?
     let placed = cli_test_map_pos("652469.", "6862035.", "(48,51,24),(2,21,8)")?
-    let why = match try cli_resolve_position(args, placed) {
+    let why = match try cli_resolve_position(args, .None, placed) {
         .Ok(_) => "",
         .Err(e) => cli_error_text(e),
     }
@@ -121,11 +121,13 @@ ENDSEC;
 END-ISO-10303-21;
 "#
 
-/// Runs the program on `CLI_TEST_ROOM_FILE` and checks the room's corners, to 0.1 mm.
-priv fn cli_check_room(map_unit: str, grid: str, position: str, options: [str], want: [(f64, f64)]) fails { CliError, std.sys.IoError, std.Malformed, std.json.Bad } {
+/// Runs the program on `CLI_TEST_ROOM_FILE` and checks the room's corners, to 0.1 mm. A text of a grid
+/// is there as `grid.prj`. Returns what the program says beside its output.
+priv fn cli_check_room(crs: str, map_unit: str, grid: str, position: str, options: [str], want: [(f64, f64)]) -> str fails { CliError, std.sys.IoError, std.Malformed, std.json.Bad } {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let ifc = CLI_TEST_ROOM_FILE.replace("<MAPUNIT>", map_unit).replace("<GRID>", grid).replace("<POSITION>", position)
         std.sys.write_text("in.ifc", ifc)?
+        std.sys.write_text("grid.prj", crs)?
         let argv: Vec<str> = ["in.ifc", "--decimals", "11"]
         for o in options {
             argv.push(o.clone())
@@ -139,33 +141,59 @@ priv fn cli_check_room(map_unit: str, grid: str, position: str, options: [str], 
             let dlat_m = (corner.index(1u64)?.as_f64()? - want[i].1) * 111320.0
             assert dlon_m.hypot(dlat_m) < 0.0001
         }
+        std.sys.Stdio.Capture.stderr_text()?
     }
 }
 
-test "ifc-to-geojson places a building on a Lambert conformal conic grid" {
+// The texts are in three forms: WKT2, Esri's and GDAL's.
+const CLI_TEST_FRANCE: str = r#"PROJCRS["RGF93 v1 / Lambert-93",BASEGEOGCRS["RGF93 v1",DATUM["Reseau Geodesique Francais 1993 v1",ELLIPSOID["GRS 1980",6378137,298.257222101,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],CONVERSION["Lambert-93",METHOD["Lambert Conic Conformal (2SP)",ID["EPSG",9802]],PARAMETER["Latitude of false origin",46.5,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8821]],PARAMETER["Longitude of false origin",3,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8822]],PARAMETER["Latitude of 1st standard parallel",49,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8823]],PARAMETER["Latitude of 2nd standard parallel",44,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8824]],PARAMETER["Easting at false origin",700000,LENGTHUNIT["metre",1],ID["EPSG",8826]],PARAMETER["Northing at false origin",6600000,LENGTHUNIT["metre",1],ID["EPSG",8827]]],CS[Cartesian,2],AXIS["easting (X)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["northing (Y)",north,ORDER[2],LENGTHUNIT["metre",1]],ID["EPSG",2154]]"#
+const CLI_TEST_PENNSYLVANIA: str = r#"PROJCS["NAD_1983_StatePlane_Pennsylvania_South_FIPS_3702_Feet",GEOGCS["GCS_North_American_1983",DATUM["D_North_American_1983",SPHEROID["GRS_1980",6378137.0,298.257222101]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Lambert_Conformal_Conic"],PARAMETER["False_Easting",1968500.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",-77.75],PARAMETER["Standard_Parallel_1",40.9666666666667],PARAMETER["Standard_Parallel_2",39.9333333333333],PARAMETER["Latitude_Of_Origin",39.3333333333333],UNIT["US survey foot",0.304800609601219]]"#
+const CLI_TEST_BRITAIN: str = r#"PROJCS["OSGB36 / British National Grid",GEOGCS["OSGB36",DATUM["Ordnance_Survey_of_Great_Britain_1936",SPHEROID["Airy 1830",6377563.396,299.3249646]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",49],PARAMETER["central_meridian",-2],PARAMETER["scale_factor",0.9996012717],PARAMETER["false_easting",400000],PARAMETER["false_northing",-100000],UNIT["metre",1],AXIS["Easting",EAST],AXIS["Northing",NORTH],AUTHORITY["EPSG","27700"]]"#
+
+test "ifc-to-geojson places a building on a grid from its text or its numbers" {
     // Expected values from PROJ 9.8.1, on each grid's own datum.
     // RGF93 / Lambert-93 (EPSG:2154).
     let france = ["--lcc2", "6378137,298.257222101,46.5,3,49,44,700000,6600000"]
-    cli_check_room("#1", "EPSG:2154", "652400.,6862000.,0.,0.8,0.6,1.", france, [
-        (2.35125758169, 48.85629757407),
-        (2.35158264679, 48.85646121922),
-        (2.35141731541, 48.85660421942),
-        (2.35109224993, 48.85644057384),
-    ])?
+    for grid in [france[..], ["--crs", "grid.prj"][..]] {
+        let _ = cli_check_room(CLI_TEST_FRANCE, "#1", "EPSG:2154", "652400.,6862000.,0.,0.8,0.6,1.", grid, [
+            (2.35125758169, 48.85629757407),
+            (2.35158264679, 48.85646121922),
+            (2.35141731541, 48.85660421942),
+            (2.35109224993, 48.85644057384),
+        ])?
+    }
 
     // NAD83 / Pennsylvania South (EPSG:2272): the building is in metres and its map in US survey
     // feet. 1,968,500 of them are 600,000 m.
     let pennsylvania = ["--lcc2", "6378137,298.257222101,39.333333333333336,-77.75,40.966666666666667,39.933333333333333,600000,0"]
-    cli_check_room("#4", "EPSG:2272", "2691700.,235200.,0.,0.6,-0.8,3.28083333333333", pennsylvania, [
-        (-75.17012746648, 39.94998218924),
-        (-75.16992512539, 39.94976139488),
-        (-75.16973387259, 39.94986521480),
-        (-75.16993621337, 39.95008600950),
-    ])?
+    for grid in [pennsylvania[..], ["--crs", "grid.prj"][..]] {
+        let _ = cli_check_room(CLI_TEST_PENNSYLVANIA, "#4", "EPSG:2272", "2691700.,235200.,0.,0.6,-0.8,3.28083333333333", grid, [
+            (-75.17012746648, 39.94998218924),
+            (-75.16992512539, 39.94976139488),
+            (-75.16973387259, 39.94986521480),
+            (-75.16993621337, 39.95008600950),
+        ])?
+    }
+
+    // OSGB36 / British National Grid (EPSG:27700).
+    let britain = ["--tmerc", "6377563.396,299.3249646,49,-2,0.9996012717,400000,-100000"]
+    let corners: [(f64, f64); 4] = [
+        (-0.12113999397, 51.49981267056),
+        (-0.12078773481, 51.49996891034),
+        (-0.12095462148, 51.50011548226),
+        (-0.12130688123, 51.49995924198),
+    ]
+    for grid in [britain[..], ["--crs", "grid.prj"][..]] {
+        let _ = cli_check_room(CLI_TEST_BRITAIN, "#1", "EPSG:27700", "530400.,179600.,0.,0.8,0.6,1.", grid, corners)?
+    }
+    // The same with the position from the caller.
+    let turned = ["--similarity", "530400,179600,0.6435011087932844,1", "--crs", "grid.prj"]
+    let said = cli_check_room(CLI_TEST_BRITAIN, "#1", "", "0.,0.,0.,$,$,$", turned, corners)?
+    assert said.contains("grid: OSGB36 / British National Grid (EPSG:27700) | datum: Ordnance_Survey_of_Great_Britain_1936 | from --crs")
 
     // JAD69 / Jamaica National Grid (EPSG:24200), one parallel, with the position from the caller.
     let jamaica = ["--similarity", "271200,150100,0,1", "--lcc1", "6378206.4,294.9786982138982,18,-77,1,250000,150000"]
-    cli_check_room("#1", "", "0.,0.,0.,$,$,$", jamaica, [
+    let _ = cli_check_room("", "#1", "", "0.,0.,0.,$,$,$", jamaica, [
         (-76.79981304543, 18.00081820871),
         (-76.79952977559, 18.00081791584),
         (-76.79952957141, 18.00099862583),
@@ -173,8 +201,54 @@ test "ifc-to-geojson places a building on a Lambert conformal conic grid" {
     ])?
 }
 
+test "ifc-to-geojson says what the text of --crs differs in" {
+    let map_pos = cli_test_map_pos("652469.", "6862035.", "$,$")?
+    let britain = cli_read_crs(std.bytes.of_str(CLI_TEST_BRITAIN), "grid.prj")?
+    let other = cli_crs_notes(britain.crs, true, map_pos)
+    assert other.len() == 2u64 && other[1u64].contains("is for EPSG:2154, and --crs gave EPSG:27700, which was used")
+    // The file's map conversion isn't used with --similarity.
+    assert cli_crs_notes(britain.crs, false, map_pos).len() == 1u64
+
+    let france = cli_read_crs(std.bytes.of_str(CLI_TEST_FRANCE), "grid.prj")?
+    assert cli_crs_notes(france.crs, true, map_pos) == ["grid: RGF93 v1 / Lambert-93 (EPSG:2154) | datum: Reseau Geodesique Francais 1993 v1 | from --crs"]
+
+    let text = CLI_TEST_BRITAIN
+        .replace("AXIS[\"Easting\",EAST],AXIS[\"Northing\",NORTH]", "AXIS[\"Northing\",NORTH],AXIS[\"Easting\",EAST]")
+        .replace("299.3249646]", "299.3249646],TOWGS84[446.448,-125.157,542.06,0.15,0.247,0.842,-20.489]")
+        .replace("27700", "2154")
+    let changed = cli_crs_notes(cli_read_crs(std.bytes.of_str(text), "grid.prj")?.crs, true, map_pos)
+    assert changed.len() == 3u64
+    assert changed[1u64].contains("axes are north, east.")
+    assert changed[2u64].contains("a datum shift (TOWGS84), which was not applied")
+}
+
+test "ifc-to-geojson says why the text of --crs gives no grid" {
+    let cases: [(str, str); 7] = [
+        ("EPSG:2154", "--crs: 'grid.prj' is no WKT text of a coordinate system, at byte 0"),
+        ("GEOGCS[\"WGS 84\"]", "latitudes and longitudes ('WGS 84') and no map grid"),
+        ("VERTCS[\"Sea\"]", "holds no map grid, but VERTCS"),
+        (CLI_TEST_BRITAIN.replace("Transverse_Mercator", "Krovak"), "the projection 'Krovak'; this program has"),
+        (CLI_TEST_BRITAIN.replace("PARAMETER[\"false_easting\",400000],", ""), "lacks PARAMETER falseeasting"),
+        (CLI_TEST_BRITAIN.replace("UNIT[\"metre\",1]", "UNIT[\"metre\",-1]"), "a value that can't be right: UNIT metre"),
+        (CLI_TEST_BRITAIN.replace("0.9996012717", "-1"), "make no grid: MapGridError.Tmerc"),
+    ]
+    for c in cases {
+        let why = match try cli_read_crs(std.bytes.of_str(c.0), "grid.prj") {
+            .Ok(_) => "",
+            .Err(e) => cli_error_text(e),
+        }
+        assert why.contains(c.1)
+    }
+    // A name in an old encoding does no harm.
+    let old = std.slice.to_vec(std.bytes.of_str(CLI_TEST_BRITAIN))
+    old[8u64] = 0xC9u8
+    assert cli_read_crs(old.view_of(), "grid.prj")?.crs.name == "?SGB36 / British National Grid"
+}
+
 test "ifc-to-geojson refuses numbers that make no Lambert conformal conic grid" {
-    let cases: [([str], str); 9] = [
+    let cases: [([str], str); 11] = [
+        (["--crs"], "--crs requires a file"),
+        (["--crs", "grid.prj", "--tmerc", "6378137,298.257222101,46.5,3,1,0,0"], "at most one of --crs, --epsg, --tmerc, --lcc2 or --lcc1"),
         (["--lcc2", "6378137,298.257222101,0,3,-30,30,0,0"], "make no cone"),
         (["--lcc1", "6378137,298.257222101,0,3,1,0,0"], "make no cone"),
         (["--lcc2", "6378137,298.257222101,46.5,3,49,90,0,0"], "invalid --lcc2 parameters: LccError.InvalidParallel"),
@@ -182,7 +256,7 @@ test "ifc-to-geojson refuses numbers that make no Lambert conformal conic grid" 
         (["--lcc1", "6378137,1,46.5,3,1,0,0"], "--lcc1: invalid ellipsoid parameters"),
         (["--lcc2", "6378137,298.257222101,46.5,3,1,0,0"], "--lcc2 expects 8 comma-separated numbers, got 7"),
         (["--lcc1"], "--lcc1 requires"),
-        (["--lcc1", "6378137,298.257222101,46.5,3,1,0,0", "--epsg", "32633"], "at most one of --epsg, --tmerc, --lcc2 or --lcc1"),
+        (["--lcc1", "6378137,298.257222101,46.5,3,1,0,0", "--epsg", "32633"], "at most one of --crs, --epsg, --tmerc, --lcc2 or --lcc1"),
         (["--rough", "--lcc1", "6378137,298.257222101,46.5,3,1,0,0"], "--rough cannot be combined"),
     ]
     for c in cases {

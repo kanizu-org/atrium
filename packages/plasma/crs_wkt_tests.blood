@@ -1,0 +1,264 @@
+namespace plasma
+
+// The texts here are written by hand, in the forms that GIS programs use, with as few parts as a case
+// needs. Whether whole lists of real systems come out right was checked against PROJ outside the
+// repository (see job A-36).
+
+// The French Lambert zone II: grads, and longitudes from Paris.
+const CRS_WKT_FRANCE_ESRI: str = r#"PROJCS["NTF_Paris_Lambert_Zone_II",GEOGCS["GCS_NTF_Paris",DATUM["D_NTF",SPHEROID["Clarke_1880_IGN",6378249.2,293.4660212936265]],PRIMEM["Paris",2.33722917],UNIT["Grad",0.01570796326794897]],PROJECTION["Lambert_Conformal_Conic"],PARAMETER["False_Easting",600000.0],PARAMETER["False_Northing",2200000.0],PARAMETER["Central_Meridian",0.0],PARAMETER["Standard_Parallel_1",52.0],PARAMETER["Scale_Factor",0.99987742],PARAMETER["Latitude_Of_Origin",52.0],UNIT["Meter",1.0]]"#
+
+const CRS_WKT_FRANCE_2: str = r#"PROJCRS["NTF (Paris) / Lambert zone II",
+  BASEGEOGCRS["NTF (Paris)",
+    DATUM["Nouvelle Triangulation Francaise (Paris)",
+      ELLIPSOID["Clarke 1880 (IGN)",6378249.2,293.466021293627,LENGTHUNIT["metre",1]]],
+    PRIMEM["Paris",2.5969213,ANGLEUNIT["grad",0.0157079632679489]]],
+  CONVERSION["Lambert zone II",
+    METHOD["Lambert Conic Conformal (1SP)",ID["EPSG",9801]],
+    PARAMETER["Latitude of natural origin",52,ANGLEUNIT["grad",0.0157079632679489],ID["EPSG",8801]],
+    PARAMETER["Longitude of natural origin",0,ANGLEUNIT["grad",0.0157079632679489],ID["EPSG",8802]],
+    PARAMETER["Scale factor at natural origin",0.99987742,SCALEUNIT["unity",1],ID["EPSG",8805]],
+    PARAMETER["False easting",600000,LENGTHUNIT["metre",1],ID["EPSG",8806]],
+    PARAMETER["False northing",2200000,LENGTHUNIT["metre",1],ID["EPSG",8807]]],
+  CS[Cartesian,2],
+    AXIS["easting (X)",east,ORDER[1],LENGTHUNIT["metre",1]],
+    AXIS["northing (Y)",north,ORDER[2],LENGTHUNIT["metre",1]],
+  ID["EPSG",27572]]"#
+
+// A grid in US survey feet, as GDAL writes it.
+const CRS_WKT_FEET_GDAL: str = r#"PROJCS["NAD83 / Pennsylvania South (ftUS)",GEOGCS["NAD83",DATUM["North_American_Datum_1983",SPHEROID["GRS 1980",6378137,298.257222101,AUTHORITY["EPSG","7019"]],AUTHORITY["EPSG","6269"]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4269"]],PROJECTION["Lambert_Conformal_Conic_2SP"],PARAMETER["latitude_of_origin",39.3333333333333],PARAMETER["central_meridian",-77.75],PARAMETER["standard_parallel_1",40.9666666666667],PARAMETER["standard_parallel_2",39.9333333333333],PARAMETER["false_easting",1968500],PARAMETER["false_northing",0],UNIT["US survey foot",0.304800609601219,AUTHORITY["EPSG","9003"]],AXIS["Easting",EAST],AXIS["Northing",NORTH],AUTHORITY["EPSG","2272"]]"#
+
+// A small transverse Mercator grid, to change in tests.
+const CRS_WKT_SMALL: str = r#"PROJCS["Small",GEOGCS["Base",DATUM["Some datum",SPHEROID["Ball",6378137,298.25]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",10],PARAMETER["central_meridian",20],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1]]"#
+
+const CRS_WKT_SMALL_2: str = r#"PROJCRS["Small",BASEGEOGCRS["Base",DATUM["Some datum",ELLIPSOID["Ball",6378137,298.25]]],CONVERSION["c",METHOD["Transverse Mercator"],PARAMETER["Latitude of natural origin",10],PARAMETER["Longitude of natural origin",20],PARAMETER["Scale factor at natural origin",0.9996],PARAMETER["False easting",500000],PARAMETER["False northing",0]],CS[Cartesian,2],AXIS["(E)",east],AXIS["(N)",north],LENGTHUNIT["metre",1]]"#
+
+priv fn crs_wkt_near(a: f64, b: f64, by: f64) -> bool {
+    (a - b).abs() <= by
+}
+
+// The kind and the detail of the error that a text gives.
+priv fn crs_wkt_refusal(text: str) -> str {
+    match try read_crs_wkt(text) {
+        .Ok(crs) => "read as ${crs.name}",
+        .Err(e) => "${std.text.show(e.kind)}: ${e.detail}",
+    }
+}
+
+test "crs_wkt reads grads and longitudes from Paris in both versions" {
+    for text in [CRS_WKT_FRANCE_ESRI, CRS_WKT_FRANCE_2] {
+        let crs = read_crs_wkt(text)?
+        assert crs.prime_meridian_name == "Paris"
+        assert crs_wkt_near(crs.prime_meridian_deg, 2.33722917, 1.0e-12)
+        assert crs.semi_major_m == 6378249.2
+        assert crs.metres_per_unit == 1.0
+        assert crs.is_east_north()
+        assert crs.projection is .LambertOneParallel { origin_lat_deg, origin_lon_deg, scale_factor, false_easting_m, false_northing_m }
+            && crs_wkt_near(origin_lat_deg, 46.8, 1.0e-12)
+            && crs_wkt_near(origin_lon_deg, 2.33722917, 1.0e-12)
+            && scale_factor == 0.99987742 && false_easting_m == 600000.0 && false_northing_m == 2200000.0
+    }
+    let esri = read_crs_wkt(CRS_WKT_FRANCE_ESRI)?
+    assert esri.name == "NTF_Paris_Lambert_Zone_II" && esri.epsg_code is .None && esri.axes.is_empty()
+    let wkt2 = read_crs_wkt(CRS_WKT_FRANCE_2)?
+    assert wkt2.name == "NTF (Paris) / Lambert zone II" && wkt2.epsg_code == .Some(27572u32)
+    assert wkt2.datum_name == "Nouvelle Triangulation Francaise (Paris)" && wkt2.ellipsoid_name == "Clarke 1880 (IGN)"
+    assert wkt2.method_name == "Lambert Conic Conformal (1SP)"
+    assert wkt2.axes[1u64] == CrsAxis { name: "northing (Y)", direction: "north" }
+
+    // Some programs write the meridian of Paris in grads, as the standard asks.
+    let in_grads = read_crs_wkt(CRS_WKT_FRANCE_ESRI.replace("2.33722917", "2.5969213"))?
+    assert crs_wkt_near(in_grads.prime_meridian_deg, 2.33722917, 1.0e-12)
+}
+
+test "crs_wkt reads a grid in feet" {
+    let crs = read_crs_wkt(CRS_WKT_FEET_GDAL)?
+    assert crs.epsg_code == .Some(2272u32) && crs.metres_per_unit == 0.304800609601219
+    assert crs.datum_name == "North_American_Datum_1983" && crs.inverse_flattening == 298.257222101
+    assert crs.projection is .LambertTwoParallels { origin_lat_deg, origin_lon_deg, first_parallel_deg, second_parallel_deg, origin_easting_m, origin_northing_m }
+        && origin_lat_deg == 39.3333333333333 && origin_lon_deg == -77.75
+        && first_parallel_deg == 40.9666666666667 && second_parallel_deg == 39.9333333333333
+        && crs_wkt_near(origin_easting_m, 600000.0, 1.0e-8) && origin_northing_m == 0.0
+}
+
+test "crs_wkt reads transverse Mercator in every form" {
+    let small = read_crs_wkt(CRS_WKT_SMALL)?
+    let want = CrsProjection.TransverseMercator {
+        origin_lat_deg: 10.0, origin_lon_deg: 20.0, scale_factor: 0.9996, false_easting_m: 500000.0, false_northing_m: 0.0,
+    }
+    assert small.projection == want
+    assert read_crs_wkt(CRS_WKT_SMALL_2)?.projection == want
+    // Round brackets, line ends, small letters, a byte order mark, a zero byte at the end.
+    assert read_crs_wkt(CRS_WKT_SMALL.replace("[", " (\r\n\t").replace("]", " )"))?.projection == want
+    assert read_crs_wkt("\u{FEFF}  ${CRS_WKT_SMALL}\n\u{0}")?.projection == want
+    assert read_crs_wkt(CRS_WKT_SMALL.replace("PROJCS", "ProjCs").replace("Transverse_Mercator", "transverse mercator"))?.projection == want
+    // Esri's other names for it.
+    for name in ["Gauss_Kruger", "Transverse_Mercator_Complex"] {
+        assert read_crs_wkt(CRS_WKT_SMALL.replace("Transverse_Mercator", name))?.projection == want
+    }
+    // Quotes inside a name are doubled.
+    assert read_crs_wkt(CRS_WKT_SMALL.replace("\"Small\"", "\"A \"\"small\"\" grid\""))?.name == "A \"small\" grid"
+    // Numbers in quotes, with a plus sign or an exponent.
+    assert read_crs_wkt(CRS_WKT_SMALL.replace("500000", "\"500000\""))?.projection == want
+    assert read_crs_wkt(CRS_WKT_SMALL.replace("500000", "+5.0E+5"))?.projection == want
+    // A longitude past the half circle comes back into it.
+    let east = CRS_WKT_SMALL.replace("\"Greenwich\",0", "\"Other\",170")
+    assert read_crs_wkt(east)?.projection is .TransverseMercator { origin_lon_deg, .. } && origin_lon_deg == -170.0
+}
+
+test "crs_wkt trusts EPSG numbers more than names" {
+    // The method and its parameters have names that say something else.
+    let text = CRS_WKT_SMALL_2
+        .replace("METHOD[\"Transverse Mercator\"]", "METHOD[\"Krovak\",ID[\"EPSG\",9807]]")
+        .replace("\"Latitude of natural origin\",10", "\"Breite\",10,ID[\"EPSG\",8801]")
+    assert read_crs_wkt(text)?.projection == read_crs_wkt(CRS_WKT_SMALL_2)?.projection
+    let krovak = CRS_WKT_SMALL_2.replace("METHOD[\"Transverse Mercator\"]", "METHOD[\"Transverse Mercator\",ID[\"EPSG\",9819]]")
+    assert crs_wkt_refusal(krovak) == "CrsWktErrorKind.UnsupportedMethod: Transverse Mercator"
+    // A parameter with the right name and the number of another one isn't taken.
+    let wrong = CRS_WKT_SMALL_2.replace("\"False easting\",500000", "\"False easting\",500000,ID[\"EPSG\",8807]")
+    assert crs_wkt_refusal(wrong).starts_with("CrsWktErrorKind.Missing")
+}
+
+test "crs_wkt gives each parameter its own unit in WKT2" {
+    let text = CRS_WKT_SMALL_2
+        .replace("\"Latitude of natural origin\",10", "\"Latitude of natural origin\",0.5,ANGLEUNIT[\"radian\",1]")
+        .replace("\"False easting\",500000", "\"False easting\",500,LENGTHUNIT[\"kilometre\",1000]")
+        .replace("LENGTHUNIT[\"metre\",1]", "LENGTHUNIT[\"foot\",0.3048]")
+        .replace("\"False northing\",0", "\"False northing\",1000")
+    let crs = read_crs_wkt(text)?
+    assert crs.metres_per_unit == 0.3048
+    assert crs.projection is .TransverseMercator { origin_lat_deg, false_easting_m, false_northing_m, .. }
+        && crs_wkt_near(origin_lat_deg, 28.64788975654116, 1.0e-12)
+        && false_easting_m == 500000.0 && crs_wkt_near(false_northing_m, 304.8, 1.0e-10)
+}
+
+test "crs_wkt tells one parallel from two in Esri's texts" {
+    let one = CRS_WKT_FRANCE_ESRI
+    // Two parallels that are the same are one.
+    let twice = one.replace("PARAMETER[\"Scale_Factor\",0.99987742]", "PARAMETER[\"Standard_Parallel_2\",52.0]")
+    assert read_crs_wkt(twice)?.projection is .LambertOneParallel { scale_factor, .. } && scale_factor == 1.0
+    // The origin is off the parallel.
+    let off = twice.replace("\"Latitude_Of_Origin\",52.0", "\"Latitude_Of_Origin\",50.0")
+    assert read_crs_wkt(off)?.projection is .LambertTwoParallels { origin_lat_deg, first_parallel_deg, second_parallel_deg, .. }
+        && origin_lat_deg == 45.0 && first_parallel_deg == second_parallel_deg
+    // Two parallels and a scale factor is another method.
+    let scaled = one.replace("PARAMETER[\"Scale_Factor\"", "PARAMETER[\"Standard_Parallel_2\",50.0],PARAMETER[\"Scale_Factor\"")
+    assert crs_wkt_refusal(scaled) == "CrsWktErrorKind.UnsupportedMethod: Lambert_Conformal_Conic with a scale factor"
+}
+
+test "crs_wkt takes the horizontal part of compound and bound systems" {
+    let want = read_crs_wkt(CRS_WKT_SMALL)?
+    let heights = "VERT_CS[\"Heights\",VERT_DATUM[\"Sea\",2005],UNIT[\"metre\",1]]"
+    assert read_crs_wkt("COMPD_CS[\"Both\",${CRS_WKT_SMALL},${heights}]")? == want
+    // Esri puts the two beside each other.
+    assert read_crs_wkt("${CRS_WKT_SMALL},VERTCS[\"Heights\",VDATUM[\"Sea\"],UNIT[\"Meter\",1.0]]")? == want
+    assert crs_wkt_refusal("${CRS_WKT_SMALL},${CRS_WKT_SMALL}").starts_with("CrsWktErrorKind.Syntax")
+
+    let bound = "BOUNDCRS[SOURCECRS[${CRS_WKT_SMALL_2}],TARGETCRS[GEOGCRS[\"WGS 84\"]],ABRIDGEDTRANSFORMATION[\"To WGS 84\",METHOD[\"Geocentric translations\",ID[\"EPSG\",9603]],PARAMETER[\"X-axis translation\",-168,ID[\"EPSG\",8605]],PARAMETER[\"Y-axis translation\",-60,LENGTHUNIT[\"metre\",1]],PARAMETERFILE[\"Grid file\",\"shift.gsb\"]]]"
+    for text in [bound, "COMPOUNDCRS[\"Both\",${bound},VERTCRS[\"Heights\"]]"] {
+        let crs = read_crs_wkt(text)?
+        assert crs.name == "Small" && crs.projection == want.projection
+        assert crs.datum_shift == .Some(CrsDatumShift {
+            method: "Geocentric translations",
+            numbers: [
+                CrsShiftNumber { name: "X-axis translation", value: -168.0, unit: "" },
+                CrsShiftNumber { name: "Y-axis translation", value: -60.0, unit: "metre" },
+            ],
+            files: ["shift.gsb"],
+        })
+    }
+
+    let old = CRS_WKT_SMALL.replace("298.25]", "298.25],TOWGS84[-168,-60,320,0,0,0.5,1.5]")
+    let shifted = read_crs_wkt(old)?
+    assert shifted.projection == want.projection
+    assert shifted.datum_shift is .Some(shift) && shift.method == "TOWGS84" && shift.numbers.len() == 7u64
+        && shift.numbers[5u64] == CrsShiftNumber { name: "rotation Z", value: 0.5, unit: "arc-second" }
+}
+
+test "crs_wkt says when the axes aren't easting and northing" {
+    let north_first = CRS_WKT_SMALL_2.replace("AXIS[\"(E)\",east],AXIS[\"(N)\",north]", "AXIS[\"(N)\",north],AXIS[\"(E)\",east]")
+    let crs = read_crs_wkt(north_first)?
+    assert !crs.is_east_north() && crs.axes[0u64].direction == "north"
+    assert crs.projection == read_crs_wkt(CRS_WKT_SMALL_2)?.projection
+    let south = CRS_WKT_SMALL.replace("UNIT[\"metre\",1]", "UNIT[\"metre\",1],AXIS[\"Y\",WEST],AXIS[\"X\",SOUTH]")
+    assert !read_crs_wkt(south)?.is_east_north()
+}
+
+test "crs_wkt errors name what is wrong" {
+    let cases: [(str, str); 16] = [
+        ("", "CrsWktErrorKind.Syntax: "),
+        ("+proj=utm +zone=33", "CrsWktErrorKind.Syntax: "),
+        ("EPSG:2154", "CrsWktErrorKind.Syntax: "),
+        ("PROJCS", "CrsWktErrorKind.Syntax: "),
+        ("GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\"]]", "CrsWktErrorKind.Geographic: WGS 84"),
+        ("COMPD_CS[\"a\",GEOGCS[\"WGS 84\"],VERT_CS[\"h\"]]", "CrsWktErrorKind.Geographic: WGS 84"),
+        ("LOCAL_CS[\"Site\"]", "CrsWktErrorKind.NotProjected: LOCAL_CS"),
+        ("PROJCS[\"a\"]", "CrsWktErrorKind.Missing: BASEGEOGCRS in PROJCS"),
+        (CRS_WKT_SMALL.replace("Transverse_Mercator", "Krovak"), "CrsWktErrorKind.UnsupportedMethod: Krovak"),
+        (CRS_WKT_SMALL.replace("PARAMETER[\"scale_factor\",0.9996],", ""), "CrsWktErrorKind.Missing: PARAMETER scalefactor"),
+        (CRS_WKT_SMALL.replace("PARAMETER[\"false_easting\",500000],", ""), "CrsWktErrorKind.Missing: PARAMETER falseeasting"),
+        (CRS_WKT_SMALL.replace("UNIT[\"metre\",1]", "UNIT[\"metre\",0]"), "CrsWktErrorKind.InvalidValue: UNIT metre"),
+        (CRS_WKT_SMALL.replace("6378137", "-1"), "CrsWktErrorKind.InvalidValue: SPHEROID Ball"),
+        (CRS_WKT_SMALL.replace("500000", "\"far\""), "CrsWktErrorKind.InvalidValue: PARAMETER false_easting"),
+        (CRS_WKT_SMALL.replace("500000", "1e308").replace("\"metre\",1", "\"metre\",1e308"), "CrsWktErrorKind.InvalidValue: PARAMETER false_easting"),
+        ("${CRS_WKT_SMALL}x", "CrsWktErrorKind.Syntax: "),
+    ]
+    for c in cases {
+        assert crs_wkt_refusal(c.0) == c.1
+    }
+    // The end is missing.
+    let cut = CRS_WKT_SMALL[0u64..100u64].clone()
+    assert (try read_crs_wkt(cut)).err() is .Some(e) && e.kind == .Syntax && e.at == .Some(100u64)
+}
+
+// `A[A[...1...]]` with this many pairs of brackets.
+priv fn crs_wkt_nested(levels: u64) -> str {
+    let text = ""
+    for _ in 0u64..levels {
+        text.push("A[")
+    }
+    text.push("1")
+    for _ in 0u64..levels {
+        text.push("]")
+    }
+    text
+}
+
+test "crs_wkt limits how deep brackets go" {
+    assert crs_wkt_refusal(crs_wkt_nested(CRS_WKT_MAX_DEPTH)) == "CrsWktErrorKind.NotProjected: A"
+    assert crs_wkt_refusal(crs_wkt_nested(CRS_WKT_MAX_DEPTH + 1u64)) == "CrsWktErrorKind.TooDeep: "
+    assert crs_wkt_refusal(crs_wkt_nested(100000u64)) == "CrsWktErrorKind.TooDeep: "
+}
+
+// Whatever is changed in a good text, the answer is a system with numbers in it or an error.
+test "crs_wkt fuzz damaged input never traps" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let texts = [CRS_WKT_FRANCE_ESRI, CRS_WKT_FRANCE_2, CRS_WKT_FEET_GDAL, CRS_WKT_SMALL_2]
+    for _ in 0u64..50u64 {
+        let good = std.bytes.of_str(texts[rng.below(4u64)])
+        let bytes: Vec<u8> = []
+        let end = if rng.below(8u64) == 0u64 { rng.below(good.len()) } else { good.len() }
+        for i in 0u64..end {
+            bytes.push(good[i])
+        }
+        for _ in 0u64..rng.below(5u64) {
+            if bytes.len() > 0u64 {
+                bytes[rng.below(bytes.len())] = if rng.below(3u64) == 0u64 { rng.below(128u64).to_u8() } else { good[rng.below(good.len())] }
+            }
+        }
+        if rng.below(4u64) == 0u64 && bytes.len() > 0u64 {
+            // Leave a stretch out.
+            let from = rng.below(bytes.len())
+            let to = from + rng.below(bytes.len() - from)
+            let at = 0u64
+            bytes.retain({ _ =>
+                at += 1u64
+                at <= from || at > to
+            })
+        }
+        let text = std.text.from_utf8(bytes)?
+        match try read_crs_wkt(text) {
+            .Ok(crs) => assert crs.semi_major_m > 0.0 && crs.metres_per_unit > 0.0 && crs.prime_meridian_deg.is_finite(),
+            .Err(e) => assert (e.at ?? 0u64) <= text.len(),
+        }
+    }
+}
