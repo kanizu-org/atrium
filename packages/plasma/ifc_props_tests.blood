@@ -1,0 +1,297 @@
+namespace plasma
+
+// Tests for `ifc_props.blood`, on made-up files.
+
+priv fn props_test_file(schema: str, records: str) -> StepFile fails { StepError } {
+    let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('${schema}'));\nENDSEC;\nDATA;\n${records}ENDSEC;\nEND-ISO-10303-21;\n"
+    read_step(std.bytes.of_str(text).view_of())?
+}
+
+priv fn props_test_sets(schema: str, records: str) -> IfcObjectSets fails { StepError } {
+    let file = props_test_file(schema, records)?
+    read_ifc_property_index(file).sets_of(file, 1u64)
+}
+
+priv fn props_test_plain(name: str, value: IfcPropertyValue, measure: str, unit_id: Option<u64>) -> IfcProperty {
+    IfcProperty {
+        name: name.clone(),
+        value: value.clone(),
+        measure: if measure == "" { .None } else { .Some(measure.clone()) },
+        unit_id,
+    }
+}
+
+// Every kind of property and quantity that is read, tied to room #1.
+const PROPS_TEST_KINDS: str = r#"
+#1=IFCSPACE('R',$,'1',$,$,$,$,$,.ELEMENT.,.INTERNAL.,$);
+#2=IFCRELDEFINESBYPROPERTIES('A',$,$,$,(#1),#10);
+#3=IFCRELDEFINESBYPROPERTIES('B',$,$,$,(#9,#1),#30);
+#10=IFCPROPERTYSET('C',$,'Größe 部屋',$,(#11,#12,#13,#14,#15,#16,#17,#18,#19,#20,#21));
+#11=IFCPROPERTYSINGLEVALUE('Text',$,IFCLABEL('Küche'),$);
+#12=IFCPROPERTYSINGLEVALUE('Whole',$,IFCINTEGER(3),$);
+#13=IFCPROPERTYSINGLEVALUE('Area',$,IFCAREAMEASURE(12.5),#50);
+#14=IFCPROPERTYSINGLEVALUE('Yes',$,IFCBOOLEAN(.T.),$);
+#15=IFCPROPERTYSINGLEVALUE('No',$,IFCLOGICAL(.F.),$);
+#16=IFCPROPERTYSINGLEVALUE('Maybe',$,IFCLOGICAL(.U.),$);
+#17=IFCPROPERTYSINGLEVALUE('Left out',$,$,$);
+#18=IFCPROPERTYENUMERATEDVALUE('Chosen',$,(IFCLABEL('NEW'),IFCLABEL('OLD')),#40);
+#19=IFCPROPERTYLISTVALUE('List',$,(IFCLENGTHMEASURE(1.),IFCLENGTHMEASURE(2.5)),#51);
+#20=IFCPROPERTYBOUNDEDVALUE('Range',$,IFCREAL(24.),IFCREAL(18.),#52);
+#21=IFCCOMPLEXPROPERTY('Floor',$,'Covering',(#22,#23));
+#22=IFCPROPERTYSINGLEVALUE('Material',$,IFCTEXT('Oak'),$);
+#23=IFCCOMPLEXPROPERTY('Below',$,'Layer',(#12));
+#30=IFCELEMENTQUANTITY('D',$,'BaseQuantities',$,'by hand',(#31,#32,#33,#34,#35,#36));
+#31=IFCQUANTITYLENGTH('Height',$,$,2.7);
+#32=IFCQUANTITYAREA('NetFloorArea',$,#50,12.);
+#33=IFCQUANTITYVOLUME('Volume',$,$,33);
+#34=IFCQUANTITYCOUNT('Windows',$,$,2.);
+#35=IFCQUANTITYWEIGHT('Weight',$,$,800.);
+#36=IFCQUANTITYTIME('Time',$,$,60.);
+#40=IFCPROPERTYENUMERATION('E',(IFCLABEL('NEW'),IFCLABEL('OLD')),$);
+"#
+
+test "ifc properties of every kind come out with value, type and unit" {
+    for schema in ["IFC2X3", "IFC4", "IFC4X3_ADD2"] {
+        let found = props_test_sets(schema, PROPS_TEST_KINDS)?
+        assert found.left_out == 0u64
+        assert found.sets.len() == 2u64
+
+        let set = found.sets[0u64]
+        assert set.id == 10u64
+        assert set.name == .Some("Größe 部屋")
+        let list = IfcPropertyValue.List([.Number(1.0), .Number(2.5)])
+        let chosen = IfcPropertyValue.List([.Text("NEW"), .Text("OLD")])
+        let range = IfcPropertyValue.Range(IfcPropertyRange {
+            lower: Box.new(.Number(18.0)),
+            upper: Box.new(.Number(24.0)),
+            set_point: Box.new(.Null),
+        })
+        let floor = IfcPropertyValue.Complex(IfcComplexProperty {
+            usage_name: .Some("Covering"),
+            properties: [
+                props_test_plain("Material", .Text("Oak"), "IFCTEXT", .None),
+                props_test_plain("Below", .Complex(IfcComplexProperty {
+                    usage_name: .Some("Layer"),
+                    properties: [props_test_plain("Whole", .Integer(3i64), "IFCINTEGER", .None)],
+                }), "", .None),
+            ],
+        })
+        assert set.properties == [
+            props_test_plain("Text", .Text("Küche"), "IFCLABEL", .None),
+            props_test_plain("Whole", .Integer(3i64), "IFCINTEGER", .None),
+            props_test_plain("Area", .Number(12.5), "IFCAREAMEASURE", .Some(50u64)),
+            props_test_plain("Yes", .Bool(true), "IFCBOOLEAN", .None),
+            props_test_plain("No", .Bool(false), "IFCLOGICAL", .None),
+            props_test_plain("Maybe", .Null, "IFCLOGICAL", .None),
+            props_test_plain("Left out", .Null, "", .None),
+            props_test_plain("Chosen", chosen, "IFCLABEL", .None),
+            props_test_plain("List", list, "IFCLENGTHMEASURE", .Some(51u64)),
+            props_test_plain("Range", range, "IFCREAL", .Some(52u64)),
+            props_test_plain("Floor", floor, "", .None),
+        ]
+
+        let quantities = found.sets[1u64]
+        assert quantities.id == 30u64
+        assert quantities.name == .Some("BaseQuantities")
+        assert quantities.properties == [
+            props_test_plain("Height", .Number(2.7), "IFCLENGTHMEASURE", .None),
+            props_test_plain("NetFloorArea", .Number(12.0), "IFCAREAMEASURE", .Some(50u64)),
+            props_test_plain("Volume", .Integer(33i64), "IFCVOLUMEMEASURE", .None),
+            props_test_plain("Windows", .Number(2.0), "IFCCOUNTMEASURE", .None),
+            props_test_plain("Weight", .Number(800.0), "IFCMASSMEASURE", .None),
+            props_test_plain("Time", .Number(60.0), "IFCTIMEMEASURE", .None),
+        ]
+    }
+}
+
+test "ifc bounded values have a set point from ifc4 on, and units of a list of allowed values count" {
+    let found = props_test_sets("IFC4", r#"
+#2=IFCRELDEFINESBYPROPERTIES('A',$,$,$,(#1),#3);
+#3=IFCPROPERTYSET('C',$,'S',$,(#4,#5));
+#4=IFCPROPERTYBOUNDEDVALUE('T',$,$,IFCREAL(18.),$,IFCREAL(21.));
+#5=IFCPROPERTYENUMERATEDVALUE('W',$,(IFCLENGTHMEASURE(90.)),#6);
+#6=IFCPROPERTYENUMERATION('E',(IFCLENGTHMEASURE(80.),IFCLENGTHMEASURE(90.)),#7);
+"#)?
+    assert found.left_out == 0u64
+    assert found.sets[0u64].properties[0u64].value == .Range(IfcPropertyRange {
+        lower: Box.new(.Number(18.0)),
+        upper: Box.new(.Null),
+        set_point: Box.new(.Number(21.0)),
+    })
+    assert found.sets[0u64].properties[1u64].unit_id == .Some(7u64)
+}
+
+test "ifc sets of the type count unless the object has its own" {
+    for schema in ["IFC2X3", "IFC4", "IFC4X3_ADD2"] {
+        let file = props_test_file(schema, r#"
+#2=IFCRELDEFINESBYTYPE('T',$,$,$,(#1,#9),#3);
+#3=IFCSPACETYPE('U',$,'Office',$,$,(#10,#20),$,$,$,.INTERNAL.);
+#4=IFCRELDEFINESBYPROPERTIES('A',$,$,$,(#1),#30);
+#10=IFCPROPERTYSET('C',$,'Common',$,(#11,#12));
+#11=IFCPROPERTYSINGLEVALUE('Use',$,IFCLABEL('Office'),$);
+#12=IFCPROPERTYSINGLEVALUE('Fire',$,IFCLABEL('F30'),$);
+#20=IFCPROPERTYSET('D',$,'Only type',$,(#12));
+#30=IFCPROPERTYSET('E',$,'Common',$,(#31));
+#31=IFCPROPERTYSINGLEVALUE('Use',$,IFCLABEL('Archive'),$);
+"#)?
+        let index = read_ifc_property_index(file)
+        let own = index.sets_of(file, 1u64)
+        assert own.sets.len() == 2u64
+        assert own.sets[0u64].id == 30u64
+        assert own.sets[0u64].properties == [
+            props_test_plain("Use", .Text("Archive"), "IFCLABEL", .None),
+            props_test_plain("Fire", .Text("F30"), "IFCLABEL", .None),
+        ]
+        assert own.sets[1u64].name == .Some("Only type")
+
+        // The other room shares the type and has nothing of its own.
+        let other = index.sets_of(file, 9u64)
+        assert other.sets.len() == 2u64
+        assert other.sets[0u64].properties[0u64].value == .Text("Office")
+        assert index.sets_of(file, 77u64).sets.len() == 0u64
+    }
+}
+
+test "ifc type doesn't replace what stands in the second of two sets of one name" {
+    let file = props_test_file("IFC4", r#"
+#2=IFCRELDEFINESBYTYPE('T',$,$,$,(#1),#3);
+#3=IFCSPACETYPE('U',$,'Office',$,$,(#10,#13),$,$,$,.INTERNAL.);
+#4=IFCRELDEFINESBYPROPERTIES('A',$,$,$,(#1),#20);
+#5=IFCRELDEFINESBYPROPERTIES('B',$,$,$,(#1),#22);
+#10=IFCPROPERTYSET('C',$,'Constraints',$,(#11,#12));
+#11=IFCPROPERTYSINGLEVALUE('Use',$,IFCLABEL('of the type'),$);
+#12=IFCPROPERTYSINGLEVALUE('Fire',$,IFCLABEL('F30'),$);
+#13=IFCPROPERTYSET('D',$,'Constraints',$,(#14));
+#14=IFCPROPERTYSINGLEVALUE('Fire',$,IFCLABEL('F90'),$);
+#20=IFCPROPERTYSET('E',$,'Constraints',$,(#21));
+#21=IFCPROPERTYSINGLEVALUE('Level',$,IFCLABEL('1'),$);
+#22=IFCPROPERTYSET('F',$,'Constraints',$,(#23));
+#23=IFCPROPERTYSINGLEVALUE('Use',$,IFCLABEL('of the room'),$);
+"#)?
+    let own = read_ifc_property_index(file).sets_of(file, 1u64)
+    assert own.sets.len() == 2u64
+    assert own.sets[0u64].properties == [
+        props_test_plain("Level", .Text("1"), "IFCLABEL", .None),
+        props_test_plain("Fire", .Text("F30"), "IFCLABEL", .None),
+        props_test_plain("Fire", .Text("F90"), "IFCLABEL", .None),
+    ]
+    assert own.sets[1u64].properties == [props_test_plain("Use", .Text("of the room"), "IFCLABEL", .None)]
+}
+
+test "ifc relation to several sets in a typed list" {
+    let found = props_test_sets("IFC4", r#"
+#2=IFCRELDEFINESBYPROPERTIES('A',$,$,$,(#1),IFCPROPERTYSETDEFINITIONSET((#4,#3)));
+#5=IFCRELDEFINESBYPROPERTIES('B',$,$,$,(#1),#4);
+#3=IFCPROPERTYSET('C',$,'First',$,());
+#4=IFCPROPERTYSET('D',$,$,$,());
+"#)?
+    assert found.left_out == 0u64
+    // #4 is tied to the room twice and comes out once.
+    assert found.sets.len() == 2u64
+    assert found.sets[0u64].id == 4u64 && found.sets[0u64].name is .None
+    assert found.sets[1u64].name == .Some("First")
+}
+
+test "ifc properties that are broken or of another kind are counted and cost nothing else" {
+    let found = props_test_sets("IFC4", r#"
+#2=IFCRELDEFINESBYPROPERTIES('A',$,$,$,(#1,$,'x'),#10);
+#3=IFCRELDEFINESBYPROPERTIES('B',$,$,$,(#1),#99);
+#4=IFCRELDEFINESBYPROPERTIES('C',$,$,$,(#1),#40);
+#5=IFCRELDEFINESBYPROPERTIES('D',$,$,$,(#1),#41);
+#6=IFCRELDEFINESBYPROPERTIES('E',$,$,$);
+#7=IFCRELDEFINESBYPROPERTIES('F',$,$,$,#1,#10);
+#10=IFCPROPERTYSET('P',$,'S',$,(#11,#12,#13,#14,#15,#16,#17,#18,#19,#20,#98,$));
+#11=IFCPROPERTYSINGLEVALUE('Good',$,IFCLABEL('x'),$);
+#12=IFCPROPERTYTABLEVALUE('Table',$,(IFCREAL(1.)),(IFCREAL(2.)),$,$,$,$);
+#13=IFCPROPERTYREFERENCEVALUE('Reference',$,$,#11);
+#14=IFCPROPERTYSINGLEVALUE($,$,IFCLABEL('x'),$);
+#15=IFCPROPERTYSINGLEVALUE('Points at a record',$,#11,$);
+#16=IFCPROPERTYLISTVALUE('Mixed',$,(IFCLENGTHMEASURE(1.),IFCAREAMEASURE(1.)),$);
+#17=IFCPROPERTYLISTVALUE('No list',$,IFCREAL(1.),$);
+#18=IFCQUANTITYAREA('Text',$,$,'12');
+#19=IFCPHYSICALCOMPLEXQUANTITY('Complex',$,(),'layer',$,$);
+#20=IFCPROPERTYSINGLEVALUE('Enum',$,IFCLABEL(.WHAT.),$);
+#40=IFCDOORPANELPROPERTIES('Q',$,'Door',$,50.,.SWINGING.,1.,.LEFT.,$);
+#41=IFCPROPERTYSET('R',$,'Short');
+"#)?
+    assert found.sets.len() == 1u64
+    assert found.sets[0u64].properties == [props_test_plain("Good", .Text("x"), "IFCLABEL", .None)]
+    // Eleven of the set's twelve members, and the three other sets.
+    assert found.left_out == 14u64
+}
+
+test "ifc complex properties that go in circles or grow without end stop" {
+    let circle = props_test_sets("IFC4", r#"
+#2=IFCRELDEFINESBYPROPERTIES('A',$,$,$,(#1),#3);
+#3=IFCPROPERTYSET('C',$,'S',$,(#4));
+#4=IFCCOMPLEXPROPERTY('a',$,'a',(#5));
+#5=IFCCOMPLEXPROPERTY('b',$,'b',(#4));
+"#)?
+    assert circle.left_out == 1u64
+
+    // Each level names the next one twice: 2^40 properties if they were all written out.
+    let records = "#2=IFCRELDEFINESBYPROPERTIES('A',$,$,$,(#1),#3);\n#3=IFCPROPERTYSET('C',$,'S',$,(#100));\n"
+    for i in 100u64..140u64 {
+        records.push("#${i}=IFCCOMPLEXPROPERTY('p',$,'p',(#${i + 1u64},#${i + 1u64}));\n")
+    }
+    let bomb = props_test_sets("IFC4", records)?
+    // One double on each of the levels that are opened, and both on the last one.
+    assert bomb.left_out == IFC_MAX_PROPERTY_DEPTH + 1u64
+}
+
+const PROPS_TEST_UNITS: str = r#"
+#1=IFCPROJECT('P',$,'P',$,$,$,$,(),#2);
+#2=IFCUNITASSIGNMENT((UNITS));
+#3=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#4=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#5=IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.);
+#6=IFCSIUNIT(*,.AREAUNIT.,.MILLI.,.SQUARE_METRE.);
+#7=IFCSIUNIT(*,.VOLUMEUNIT.,.MILLI.,.CUBIC_METRE.);
+#8=IFCSIUNIT(*,.VOLUMEUNIT.,.DECI.,.CUBIC_METRE.);
+#10=IFCCONVERSIONBASEDUNIT(#19,.AREAUNIT.,'SQUARE FOOT',#11);
+#11=IFCMEASUREWITHUNIT(IFCAREAMEASURE(0.09290304),#4);
+#12=IFCCONVERSIONBASEDUNIT(#19,.VOLUMEUNIT.,'CUBIC FOOT',#13);
+#13=IFCMEASUREWITHUNIT(IFCVOLUMEMEASURE(0.028316846592),#5);
+#14=IFCCONVERSIONBASEDUNIT(#19,.AREAUNIT.,'WRONG',#15);
+#15=IFCMEASUREWITHUNIT(IFCAREAMEASURE(0.1),#3);
+#19=IFCDIMENSIONALEXPONENTS(2,0,0,0,0,0,0);
+#20=IFCSIUNIT(*,.AREAUNIT.,$,.METRE.);
+"#
+
+test "ifc_unit_to_si knows areas and volumes" {
+    let file = props_test_file("IFC4", PROPS_TEST_UNITS.replace("UNITS", ""))?
+    assert ifc_unit_to_si(file, 4u64)? == IfcUnitSize { kind: .Area, si_per_unit: 1.0 }
+    assert ifc_unit_to_si(file, 5u64)? == IfcUnitSize { kind: .Volume, si_per_unit: 1.0 }
+    // The prefix belongs to the metre: square millimetres, cubic millimetres and litres.
+    assert ifc_unit_to_si(file, 6u64)? == IfcUnitSize { kind: .Area, si_per_unit: 1.0e-6 }
+    assert ifc_unit_to_si(file, 7u64)? == IfcUnitSize { kind: .Volume, si_per_unit: 1.0e-9 }
+    assert ifc_unit_to_si(file, 8u64)? == IfcUnitSize { kind: .Volume, si_per_unit: 1.0e-3 }
+    assert ifc_unit_to_si(file, 10u64)? == IfcUnitSize { kind: .Area, si_per_unit: 0.09290304 }
+    assert ifc_unit_to_si(file, 12u64)? == IfcUnitSize { kind: .Volume, si_per_unit: 0.028316846592 }
+    // An area that counts in millimetres, and one in plain metres.
+    for id in [14u64, 20u64] {
+        let kind: Option<IfcErrorKind> = match try ifc_unit_to_si(file, id) {
+            .Ok(_) => .None,
+            .Err(e) => .Some(e.kind),
+        }
+        assert kind == .Some(.InvalidUnit)
+    }
+}
+
+test "ifc project units of areas and volumes are never worked out from lengths" {
+    let usual = props_test_file("IFC4", PROPS_TEST_UNITS.replace("UNITS", "#3,#4,#5"))?
+    assert read_ifc_measure_units(usual)? == IfcMeasureUnits {
+        metres_per_length_unit: .Some(0.001),
+        square_metres_per_area_unit: .Some(1.0),
+        cubic_metres_per_volume_unit: .Some(1.0),
+    }
+    let feet = props_test_file("IFC2X3", PROPS_TEST_UNITS.replace("UNITS", "#3,#10,#12"))?
+    assert read_ifc_measure_units(feet)?.square_metres_per_area_unit == .Some(0.09290304)
+    // No volume, and two areas that differ.
+    let odd = props_test_file("IFC4", PROPS_TEST_UNITS.replace("UNITS", "#3,#4,#10,#99"))?
+    assert read_ifc_measure_units(odd)? == IfcMeasureUnits {
+        metres_per_length_unit: .Some(0.001),
+        square_metres_per_area_unit: .None,
+        cubic_metres_per_volume_unit: .None,
+    }
+}

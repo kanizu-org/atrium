@@ -247,13 +247,13 @@ test "outline of a floor is written to GeoJSON, without holes that rounding clos
         transform: transfuse.Similarity2D { tx: 500000.0, ty: 0.0, rotation_rad: 0.0, scale: 1.0 },
         projection: transfuse.UtmZone.from_wgs84_epsg(32631u32)?.projection(),
     }
-    let fine = ifc_to_geojson(file, 0.01, 0.001, place, 9u8)?
+    let fine = ifc_to_geojson(file, 0.01, 0.001, place, 9u8, .Nothing)?
     assert fine.floor_count == 1u64 && fine.outlined_floor_count == 1u64
     assert fine.floors_from_slabs == 1u64 && fine.floors_from_rooms == 0u64
     assert fine.unused_shapes.len() == 1u64 && fine.unused_shapes[0u64].id == 401u64
     assert fine.geojson.contains("\"outline\":\"slabs\"")
     assert fine.geojson.contains("]],[[")
-    let coarse = ifc_to_geojson(file, 0.01, 0.001, place, 5u8)?
+    let coarse = ifc_to_geojson(file, 0.01, 0.001, place, 5u8, .Nothing)?
     assert coarse.outlined_floor_count == 1u64
     assert !coarse.geojson.contains("]],[[")
 }

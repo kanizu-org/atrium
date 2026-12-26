@@ -1,0 +1,558 @@
+namespace plasma
+
+// Property sets and quantities of IFC objects (ISO 16739), such as the area, use or fire rating of a
+// room.
+//
+// An object has the sets that IFCRELDEFINESBYPROPERTIES ties to it, and those of its type, which
+// IFCRELDEFINESBYTYPE names. Values stay as the file has them, in the file's units;
+// `ifc_measure_unit_kind`, `ifc_unit_to_si` and `read_ifc_measure_units` turn lengths, areas and
+// volumes into metres, square metres and cubic metres.
+//
+// Files are often wrong in places here. Whatever can't be read is left out and counted, and never
+// costs the rest.
+
+/// How deep complex properties may be nested in each other. What lies deeper is left out.
+pub const IFC_MAX_PROPERTY_DEPTH: u64 = 16u64
+
+/// The value of a property or quantity, in the unit of the file.
+@derive(Eq, Show)
+pub enum IfcPropertyValue {
+    /// The file gives the property without a value (`$`), or as a logical value that is unknown.
+    Null
+    Bool(bool)
+    Integer(i64)
+    Number(f64)
+    Text(str)
+    /// The values of an `IFCPROPERTYENUMERATEDVALUE` or `IFCPROPERTYLISTVALUE`, or of a measure that
+    /// has several numbers.
+    List(Vec<IfcPropertyValue>)
+    /// The limits of an `IFCPROPERTYBOUNDEDVALUE`. A limit that the file leaves out is `Null`.
+    Range(IfcPropertyRange)
+    /// An `IFCCOMPLEXPROPERTY`.
+    Complex(IfcComplexProperty)
+}
+
+/// Limits of a value, each `Null` if the file leaves it out.
+@derive(Eq, Show)
+pub struct IfcPropertyRange {
+    pub lower: Box<IfcPropertyValue>
+    pub upper: Box<IfcPropertyValue>
+    /// The value that is aimed at. Files have it from IFC4 on.
+    pub set_point: Box<IfcPropertyValue>
+}
+
+/// Properties that belong together.
+@derive(Eq, Show)
+pub struct IfcComplexProperty {
+    /// What the properties are used for, or `.None` when written as `$`.
+    pub usage_name: Option<str>
+    pub properties: Vec<IfcProperty>
+}
+
+/// One property of a property set, or one quantity of a set of quantities.
+@derive(Eq, Show)
+pub struct IfcProperty {
+    pub name: str
+    pub value: IfcPropertyValue
+    /// Name of the value's measure type, such as `IFCAREAMEASURE` or `IFCLABEL`. For a list or a
+    /// range, that of all its values. `.None` if there is no value, or the file gives no type.
+    pub measure: Option<str>
+    /// Record number of the unit that the property names for itself. Without one, the project's unit
+    /// for the measure counts.
+    pub unit_id: Option<u64>
+}
+
+/// A property set or a set of quantities.
+@derive(Eq, Show)
+pub struct IfcPropertySet {
+    /// Record number of the `IFCPROPERTYSET` or `IFCELEMENTQUANTITY`. If an object and its type both
+    /// have a set of this name, that of the object.
+    pub id: u64
+    /// `.None` when written as `$`.
+    pub name: Option<str>
+    /// The properties or quantities that could be read, in the order of the file. Several can have the
+    /// same name.
+    pub properties: Vec<IfcProperty>
+}
+
+/// The sets of one object.
+@derive(Eq, Show)
+pub struct IfcObjectSets {
+    /// The object's own sets in the order of the file, then those that only its type has. Several can
+    /// have the same name, if the file ties them to the object that way.
+    pub sets: Vec<IfcPropertySet>
+    /// How many sets and properties were left out, because they are broken or of a kind that isn't
+    /// read: property sets with fixed properties, tables, references, and complex quantities.
+    pub left_out: u64
+}
+
+/// Which sets belong to which object, from one pass over the file.
+pub struct IfcPropertyIndex {
+    // Sorted by object. The links of one object stay in the order of the file.
+    priv sets: Vec<IfcPropertyLink>
+    priv types: Vec<IfcPropertyLink>
+}
+
+@derive(Copy)
+priv struct IfcPropertyLink {
+    object: u64
+    // The set or the type.
+    target: u64
+    order: u64
+}
+
+/// Metres, square metres and cubic metres for each unit of the project, or `.None` if the project
+/// gives no unit for them, or none that can be read.
+@derive(Copy, Eq, Show)
+pub struct IfcMeasureUnits {
+    pub metres_per_length_unit: Option<f64>
+    pub square_metres_per_area_unit: Option<f64>
+    pub cubic_metres_per_volume_unit: Option<f64>
+}
+
+/// Finds out which property sets, sets of quantities and types belong to the objects of the file.
+pub fn read_ifc_property_index(file: StepFile) -> IfcPropertyIndex {
+    let sets: Vec<IfcPropertyLink> = []
+    let types: Vec<IfcPropertyLink> = []
+    for entity in file.entities {
+        if entity.records.len() != 1u64 {
+            continue
+        }
+        let rec = entity.records[0u64]
+        if rec.values.len() < 6u64 {
+            continue
+        }
+        if rec.name == "IFCRELDEFINESBYPROPERTIES" {
+            let targets = props_set_ids(rec.values[5u64])
+            for target in targets {
+                props_link(rec.values[4u64], target, mut sets)
+            }
+        } else if rec.name == "IFCRELDEFINESBYTYPE" && rec.values[5u64] is .Ref(target) {
+            props_link(rec.values[4u64], target, mut types)
+        }
+    }
+    sets.sort_by(props_compare_links)
+    types.sort_by(props_compare_links)
+    IfcPropertyIndex { sets, types }
+}
+
+/// The sets of the object with record number `object_id`, with those of its type.
+///
+/// Where the object and its type both have a set of the same name, the object's one comes out, with the
+/// properties added that only the type's has. If the object has several sets of that name, a property in any
+/// of them counts as its own, and those of the type go to the first. A type that gives one name twice does so
+/// here too, in the order of the file. `file` is the file that `index` was read from.
+pub fn IfcPropertyIndex.sets_of(index: IfcPropertyIndex, file: StepFile, object_id: u64) -> IfcObjectSets {
+    let out = IfcObjectSets { sets: [], left_out: 0u64 }
+    let seen = Set.new<u64>()
+    for link in props_links_of(index.sets.view_of(), object_id) {
+        // Some files tie the same set to an object twice.
+        if seen.insert(link.target) {
+            props_read_set(file, link.target, mut out.sets, mut out.left_out)
+        }
+    }
+
+    // An object has one type at most.
+    let types = props_links_of(index.types.view_of(), object_id)
+    if types.len() == 0u64 {
+        return out
+    }
+    let from_type: Vec<IfcPropertySet> = []
+    if props_record(file, types[0u64].target) is .Some(rec) && rec.values.len() > 5u64 && rec.values[5u64] is .List(items) {
+        for item in items {
+            if item is .Ref(id) && seen.insert(id) {
+                props_read_set(file, id, mut from_type, mut out.left_out)
+            }
+        }
+    }
+    // Several of the object's own sets can share a name, as Revit's "Constraints" do. A property in any of
+    // them stands before the type's, and what only the type has goes to the first.
+    let own: Vec<PropsName> = []
+    for i in 0u64..out.sets.len() {
+        if out.sets[i].name is .Some(name) {
+            own.push(PropsName { name: name.clone(), at: i })
+        }
+    }
+    own.sort_by(props_compare_names)
+    // Their property names, each with the first set of the same name.
+    let names: Vec<PropsName> = []
+    for set in out.sets {
+        if set.name is .Some(name) && props_find_name(own.view_of(), name) is .Some(at) {
+            for property in set.properties {
+                names.push(PropsName { name: property.name.clone(), at })
+            }
+        }
+    }
+    names.sort_by(props_compare_names)
+    for set in move from_type {
+        let same: Option<u64> = match set.name {
+            .Some(name) => props_find_name(own.view_of(), name),
+            .None => .None,
+        }
+        let at = same ?? {
+            out.sets.push(set)
+            continue
+        }
+        for property in move set.properties {
+            let place = names.view_of().partition_point({ entry =>
+                entry.name < property.name || (entry.name == property.name && entry.at < at)
+            })
+            if place == names.len() || names[place].name != property.name || names[place].at != at {
+                out.sets[at].properties.push(property)
+            }
+        }
+    }
+    out
+}
+
+/// Whether a measure type is a length, an area, a volume or a plane angle. `.None` for all others.
+pub fn ifc_measure_unit_kind(measure: str) -> Option<IfcUnitKind> {
+    if measure == "IFCLENGTHMEASURE" || measure == "IFCPOSITIVELENGTHMEASURE" || measure == "IFCNONNEGATIVELENGTHMEASURE" {
+        return .Some(.Length)
+    }
+    if measure == "IFCAREAMEASURE" {
+        return .Some(.Area)
+    }
+    if measure == "IFCVOLUMEMEASURE" {
+        return .Some(.Volume)
+    }
+    if measure == "IFCPLANEANGLEMEASURE" || measure == "IFCPOSITIVEPLANEANGLEMEASURE" {
+        return .Some(.PlaneAngle)
+    }
+    .None
+}
+
+/// Reads the units that the project gives for lengths, areas and volumes.
+///
+/// The area unit isn't always the square of the length unit: files in millimetres mostly have areas in
+/// square metres. So nothing is worked out from another unit. A kind with two units that differ gets
+/// `.None`.
+pub fn read_ifc_measure_units(file: StepFile) -> IfcMeasureUnits fails { IfcError } {
+    let project = ifc_parse_project(file, ifc_find_single_project(file)?)?
+    let length: Vec<f64> = []
+    let area: Vec<f64> = []
+    let volume: Vec<f64> = []
+    if props_record(file, project.units_id) is .Some(rec) && rec.values.len() > 0u64 && rec.values[0u64] is .List(items) {
+        for item in items {
+            if item is .Ref(id) && (try ifc_unit_to_si(file, id)) is .Ok(size) {
+                match size.kind {
+                    .Length => length.push(size.si_per_unit),
+                    .Area => area.push(size.si_per_unit),
+                    .Volume => volume.push(size.si_per_unit),
+                    .PlaneAngle => {}
+                }
+            }
+        }
+    }
+    IfcMeasureUnits {
+        metres_per_length_unit: props_single(length.view_of()),
+        square_metres_per_area_unit: props_single(area.view_of()),
+        cubic_metres_per_volume_unit: props_single(volume.view_of()),
+    }
+}
+
+priv fn props_single(sizes: [f64]) -> Option<f64> {
+    if sizes.len() == 0u64 {
+        return .None
+    }
+    for size in sizes {
+        if size != sizes[0u64] {
+            return .None
+        }
+    }
+    .Some(sizes[0u64])
+}
+
+// --- Relations ---
+
+priv fn props_compare_links(a: IfcPropertyLink, b: IfcPropertyLink) -> Ordering {
+    if a.object == b.object { a.order.cmp(b.order) } else { a.object.cmp(b.object) }
+}
+
+// A name and where it stands. Names come from the file, so they are looked up in a sorted list and not
+// in a `Map`, where they could be chosen to fall together.
+priv struct PropsName {
+    name: str
+    at: u64
+}
+
+priv fn props_compare_names(a: PropsName, b: PropsName) -> Ordering {
+    if a.name == b.name { a.at.cmp(b.at) } else { a.name.cmp(b.name) }
+}
+
+// Where the first of this name stands.
+priv fn props_find_name(sorted: [PropsName], name: str) -> Option<u64> {
+    let place = sorted.partition_point({ entry => entry.name < name })
+    if place < sorted.len() && sorted[place].name == name { .Some(sorted[place].at) } else { .None }
+}
+
+// What RelatingPropertyDefinition names: one set, or from IFC4 on a typed list of them.
+priv fn props_set_ids(value: StepValue) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    match value {
+        .Ref(id) => ids.push(id),
+        .Typed { value: inner, .. } => {
+            for list in inner.view_of() {
+                props_push_refs(list, mut ids)
+            }
+        }
+        .List(_) => props_push_refs(value, mut ids),
+        _ => {}
+    }
+    ids
+}
+
+priv fn props_push_refs(value: StepValue, mut ids: Vec<u64>) {
+    if value is .List(items) {
+        for item in items {
+            if item is .Ref(id) {
+                ids.push(id)
+            }
+        }
+    }
+}
+
+priv fn props_link(objects: StepValue, target: u64, mut links: Vec<IfcPropertyLink>) {
+    if objects is .List(items) {
+        for item in items {
+            if item is .Ref(object) {
+                links.push(IfcPropertyLink { object, target, order: links.len() })
+            }
+        }
+    }
+}
+
+priv fn props_links_of(links: [IfcPropertyLink], object: u64) -> [IfcPropertyLink] {
+    let from = links.partition_point({ link => link.object < object })
+    let to = links.partition_point({ link => link.object <= object })
+    links[from..to]
+}
+
+// --- Sets ---
+
+priv fn props_record(file: StepFile, id: u64) -> Option<view StepRecord> {
+    let entity = file.find(id) ?? { return .None }
+    if entity.records.len() == 1u64 { entity.records.get_view(0u64) } else { .None }
+}
+
+priv fn props_read_set(file: StepFile, id: u64, mut sets: Vec<IfcPropertySet>, mut left_out: u64) {
+    let rec = props_record(file, id) ?? {
+        left_out += 1u64
+        return
+    }
+    let members_at = if rec.name == "IFCPROPERTYSET" {
+        4u64
+    } else if rec.name == "IFCELEMENTQUANTITY" {
+        5u64
+    } else {
+        left_out += 1u64
+        return
+    }
+    if rec.values.len() <= members_at {
+        left_out += 1u64
+        return
+    }
+    let name: Option<str> = match rec.values[2u64] {
+        .Text(text) => .Some(text.clone()),
+        _ => .None,
+    }
+    let properties: Vec<IfcProperty> = []
+    if rec.values[members_at] is .List(items) {
+        // Each complex property is opened once in a set. That stops circles, and files that would grow
+        // without end because every level names the next one twice.
+        let opened = Set.new<u64>()
+        for item in items {
+            props_read_member(file, item, 0u64, mut opened, mut properties, mut left_out)
+        }
+    } else {
+        left_out += 1u64
+        return
+    }
+    sets.push(IfcPropertySet { id, name, properties })
+}
+
+priv fn props_read_member(
+    file: StepFile,
+    item: StepValue,
+    depth: u64,
+    mut opened: Set<u64>,
+    mut properties: Vec<IfcProperty>,
+    mut left_out: u64,
+) {
+    if item is .Ref(id) && props_record(file, id) is .Some(rec) && rec.values.len() > 0u64 && rec.values[0u64] is .Text(name) {
+        if rec.name == "IFCCOMPLEXPROPERTY" {
+            if depth < IFC_MAX_PROPERTY_DEPTH && rec.values.len() > 3u64 && rec.values[3u64] is .List(items) && opened.insert(id) {
+                let usage_name: Option<str> = match rec.values[2u64] {
+                    .Text(text) => .Some(text.clone()),
+                    _ => .None,
+                }
+                let inner: Vec<IfcProperty> = []
+                for part in items {
+                    props_read_member(file, part, depth + 1u64, mut opened, mut inner, mut left_out)
+                }
+                properties.push(IfcProperty {
+                    name: name.clone(),
+                    value: .Complex(IfcComplexProperty { usage_name, properties: inner }),
+                    measure: .None,
+                    unit_id: .None,
+                })
+                return
+            }
+        } else {
+            match props_read_simple(file, rec, name.clone()) {
+                .Some(property) => {
+                    properties.push(property)
+                    return
+                }
+                .None => {}
+            }
+        }
+    }
+    left_out += 1u64
+}
+
+// A property without parts, or `.None` if it is broken or of a kind that isn't read.
+priv fn props_read_simple(file: StepFile, rec: StepRecord, move name: str) -> Option<IfcProperty> {
+    let n = rec.values.len()
+    if n < 4u64 {
+        // Unit and what follows it can't be missing, but a value can still be read without them.
+        if n < 3u64 || rec.name != "IFCPROPERTYSINGLEVALUE" {
+            return .None
+        }
+    }
+    let typed = PropsTyped { measure: .None, mixed: false }
+    if rec.name == "IFCPROPERTYSINGLEVALUE" {
+        let value = props_value(rec.values[2u64], mut typed)?
+        let unit = if n > 3u64 { props_ref(rec.values[3u64]) } else { Option.None<u64> }
+        return props_finish(move name, move value, typed, unit)
+    }
+    if rec.name == "IFCPROPERTYENUMERATEDVALUE" {
+        let value = props_values(rec.values[2u64], mut typed)?
+        // The unit stands in the list of allowed values, if the file has that.
+        let unit: Option<u64> = .None
+        if props_ref(rec.values[3u64]) is .Some(id) && props_record(file, id) is .Some(allowed) {
+            if allowed.name == "IFCPROPERTYENUMERATION" && allowed.values.len() > 2u64 {
+                unit = props_ref(allowed.values[2u64])
+            }
+        }
+        return props_finish(move name, move value, typed, unit)
+    }
+    if rec.name == "IFCPROPERTYLISTVALUE" {
+        let value = props_values(rec.values[2u64], mut typed)?
+        return props_finish(move name, move value, typed, props_ref(rec.values[3u64]))
+    }
+    if rec.name == "IFCPROPERTYBOUNDEDVALUE" {
+        let upper = props_value(rec.values[2u64], mut typed)?
+        let lower = props_value(rec.values[3u64], mut typed)?
+        let set_point = if n > 5u64 { props_value(rec.values[5u64], mut typed)? } else { IfcPropertyValue.Null }
+        let unit = if n > 4u64 { props_ref(rec.values[4u64]) } else { Option.None<u64> }
+        let range = IfcPropertyRange {
+            lower: Box.new(lower),
+            upper: Box.new(upper),
+            set_point: Box.new(set_point),
+        }
+        return props_finish(name, .Range(range), typed, unit)
+    }
+    let measure = props_quantity_measure(rec.name)?
+    let value = match rec.values[3u64] {
+        .Integer(i) => IfcPropertyValue.Integer(i),
+        .Real(x) => IfcPropertyValue.Number(x),
+        _ => return .None,
+    }
+    .Some(IfcProperty { name, value, measure: .Some(measure), unit_id: props_ref(rec.values[2u64]) })
+}
+
+priv fn props_quantity_measure(name: str) -> Option<str> {
+    if name == "IFCQUANTITYLENGTH" { return .Some("IFCLENGTHMEASURE") }
+    if name == "IFCQUANTITYAREA" { return .Some("IFCAREAMEASURE") }
+    if name == "IFCQUANTITYVOLUME" { return .Some("IFCVOLUMEMEASURE") }
+    if name == "IFCQUANTITYCOUNT" { return .Some("IFCCOUNTMEASURE") }
+    if name == "IFCQUANTITYWEIGHT" { return .Some("IFCMASSMEASURE") }
+    if name == "IFCQUANTITYTIME" { return .Some("IFCTIMEMEASURE") }
+    .None
+}
+
+priv fn props_ref(value: StepValue) -> Option<u64> {
+    if value is .Ref(id) { .Some(id) } else { .None }
+}
+
+// --- Values ---
+
+// The measure type of the values read so far, and whether one differed.
+priv struct PropsTyped {
+    measure: Option<str>
+    mixed: bool
+}
+
+// Values of different types have no common unit, and the standard doesn't allow them in one property.
+priv fn props_finish(move name: str, move value: IfcPropertyValue, typed: PropsTyped, unit_id: Option<u64>) -> Option<IfcProperty> {
+    if typed.mixed {
+        return .None
+    }
+    .Some(IfcProperty { name, value, measure: typed.measure.clone(), unit_id })
+}
+
+priv fn props_values(value: StepValue, mut typed: PropsTyped) -> Option<IfcPropertyValue> {
+    match value {
+        .Null => .Some(.Null),
+        .List(items) => {
+            let values = Vec.with_capacity<IfcPropertyValue>(items.len())
+            for item in items {
+                values.push(props_value(item, mut typed)?)
+            }
+            .Some(.List(values))
+        }
+        _ => .None,
+    }
+}
+
+// A value with its type, such as `IFCLABEL('x')`, or without one, as some files have it.
+priv fn props_value(value: StepValue, mut typed: PropsTyped) -> Option<IfcPropertyValue> {
+    if value is .Typed { name, value: inner } {
+        if typed.measure is .Some(before) {
+            if before != name {
+                typed.mixed = true
+            }
+        } else {
+            typed.measure = .Some(name.clone())
+        }
+        for bare in inner.view_of() {
+            return props_bare(bare, true)
+        }
+        return .None
+    }
+    props_bare(value, true)
+}
+
+priv fn props_bare(value: StepValue, lists: bool) -> Option<IfcPropertyValue> {
+    match value {
+        .Null => .Some(.Null),
+        .Integer(i) => .Some(.Integer(i)),
+        .Real(x) => .Some(.Number(x)),
+        .Text(text) => .Some(.Text(text.clone())),
+        .Binary(digits) => .Some(.Text(digits.clone())),
+        .Enum(word) => {
+            if word == "T" {
+                .Some(.Bool(true))
+            } else if word == "F" {
+                .Some(.Bool(false))
+            } else if word == "U" {
+                .Some(.Null)
+            } else {
+                .None
+            }
+        }
+        // Measures of several numbers, such as an angle in degrees, minutes and seconds.
+        .List(items) => {
+            if !lists {
+                return .None
+            }
+            let values = Vec.with_capacity<IfcPropertyValue>(items.len())
+            for item in items {
+                values.push(props_bare(item, false)?)
+            }
+            .Some(.List(values))
+        }
+        .Derived | .Ref(_) | .Typed { .. } => .None,
+    }
+}
