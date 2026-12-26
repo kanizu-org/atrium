@@ -1,0 +1,75 @@
+namespace transfuse
+
+// A seeded number in [0, 1).
+priv fn sphere_test_unit(mut rng: std.rand.Rng) -> f64 {
+    rng.below(1u64 << 53u64).to_f64() / 9007199254740992.0
+}
+
+// A seeded wander over the whole globe, crossing the antimeridian and coming near the poles.
+priv fn sphere_test_track(seed: u64, n: u64, step_deg: f64) -> Vec<GeoCoord> {
+    let rng = std.rand.seeded(seed)
+    let points: Vec<GeoCoord> = Vec.with_capacity<GeoCoord>(n)
+    let lat = sphere_test_unit(mut rng) * 160.0 - 80.0
+    let lon = sphere_test_unit(mut rng) * 360.0 - 180.0
+    for _ in 0u64..n {
+        points.push(geo_2d(lat, lon))
+        lat = std.num.clamp(lat + (sphere_test_unit(mut rng) - 0.5) * step_deg, -90.0, 90.0)
+        lon = lon + (sphere_test_unit(mut rng) - 0.5) * step_deg
+        if lon > 180.0 {
+            lon = lon - 360.0
+        } else if lon < -180.0 {
+            lon = lon + 360.0
+        }
+    }
+    points
+}
+
+test "great circle length doesn't depend on direction" {
+    for seed in 1u64..20u64 {
+        let points = sphere_test_track(seed, 50u64, 20.0)
+        let back: Vec<GeoCoord> = Vec.with_capacity<GeoCoord>(points.len())
+        for i in 0u64..points.len() {
+            back.push(points[points.len() - 1u64 - i])
+        }
+        let there = great_circle_length(points.view_of(), 6371008.8)?
+        let again = great_circle_length(back.view_of(), 6371008.8)?
+        assert (there - again).abs() <= 1.0e-14 * 6371008.8 * 50.0
+    }
+}
+
+test "great circle length scales exactly with the radius" {
+    let points = sphere_test_track(7u64, 300u64, 5.0)
+    let one = great_circle_length(points.view_of(), 1.0)?
+    assert great_circle_length(points.view_of(), 2.0)? == 2.0 * one
+    assert great_circle_length(points.view_of(), 0.5)? == 0.5 * one
+}
+
+test "great circle length of a polyline is the sum of its segments" {
+    let points = sphere_test_track(3u64, 40u64, 30.0)
+    let whole = great_circle_length(points.view_of(), 6378137.0)?
+    let parts = 0.0
+    for i in 1u64..points.len() {
+        parts = parts + great_circle_length(points.view_of()[i - 1u64..i + 1u64], 6378137.0)?
+    }
+    assert (whole - parts).abs() <= 1.0e-9 * whole
+}
+
+test "great circle lengths of many polylines match one at a time, bit for bit" {
+    let points = sphere_test_track(11u64, 500u64, 2.0)
+    let ends: Vec<u64> = [0u64, 1u64, 2u64, 2u64, 40u64, 41u64, 300u64, 500u64]
+    let lengths: Vec<f64> = Vec.filled<f64>(ends.len(), -1.0)
+    great_circle_lengths(points.view_of(), ends.view_of(), 1737400.0, mut lengths.slice_mut(0u64, ends.len()))?
+    let start = 0u64
+    for i in 0u64..ends.len() {
+        let one = great_circle_length(points.view_of()[start..ends[i]], 1737400.0)?
+        assert lengths[i].to_bits() == one.to_bits()
+        start = ends[i]
+    }
+}
+
+test "great circle triangle inequality holds through a third point" {
+    let a = sphere_test_track(21u64, 3u64, 170.0)
+    let direct: Vec<GeoCoord> = [a[0u64], a[2u64]]
+    let via = great_circle_length(a.view_of(), 1.0)?
+    assert great_circle_length(direct.view_of(), 1.0)? <= via + 1.0e-15
+}

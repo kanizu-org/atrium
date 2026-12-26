@@ -1,0 +1,41 @@
+namespace atrium_distance_cabi
+
+priv fn same(points: [transfuse.GeoCoord], ends: [u64], radius_m: f64) -> bool {
+    let a: Vec<f64> = Vec.filled<f64>(ends.len(), -1.0)
+    let b: Vec<f64> = Vec.filled<f64>(ends.len(), -2.0)
+    let ra = try transfuse.great_circle_lengths(points, ends, radius_m, mut a.slice_mut(0u64, ends.len()))
+    let rb = try plain_great_circle_lengths(points, ends, radius_m, mut b.slice_mut(0u64, ends.len()))
+    match (ra, rb) {
+        (.Ok(_), .Ok(_)) => {
+            let fine = true
+            for i in 0u64..ends.len() {
+                fine = fine && a[i].to_bits() == b[i].to_bits()
+            }
+            fine
+        }
+        (.Err(x), .Err(y)) => x == y,
+        _ => false,
+    }
+}
+
+test "plain and tuned agree bit for bit, errors included" {
+    let rng = std.rand.seeded(0xD15_7A2Cu64)
+    for round in 0u64..200u64 {
+        let n = rng.below(40u64)
+        let points: Vec<transfuse.GeoCoord> = Vec.with_capacity<transfuse.GeoCoord>(n)
+        for _ in 0u64..n {
+            // Mostly valid, now and then just out of range.
+            let lat = rng.below(18200001u64).to_f64() / 100000.0 - 91.0
+            let lon = rng.below(108200001u64).to_f64() / 100000.0 - 541.0
+            points.push(transfuse.geo_2d(lat, lon))
+        }
+        let ends: Vec<u64> = []
+        let at = 0u64
+        while at < n {
+            at = std.num.min(n, at + rng.below(6u64))
+            ends.push(at)
+        }
+        let radius = if round % 50u64 == 7u64 { 1.0e308 } else { 6371008.8 }
+        assert same(points.view_of(), ends.view_of(), radius)
+    }
+}

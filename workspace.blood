@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.23"
-    members: ["packages/*", "tools/ifc-to-geojson", "tools/sample-floor-to-glb", "compare/plane/blood_cabi", "compare/label/blood_cabi", "compare/wkb/blood_cabi", "compare/route/blood_cabi", "compare/step/blood_cabi", "compare/join/blood_cabi", "compare/mesh/blood_cabi", "compare/cover/blood_show", "compare/save/cli_blood"]
+    members: ["packages/*", "tools/ifc-to-geojson", "tools/sample-floor-to-glb", "compare/plane/blood_cabi", "compare/label/blood_cabi", "compare/wkb/blood_cabi", "compare/route/blood_cabi", "compare/step/blood_cabi", "compare/join/blood_cabi", "compare/mesh/blood_cabi", "compare/cover/blood_show", "compare/save/cli_blood", "compare/distance/blood_cabi"]
 }

@@ -1,0 +1,46 @@
+namespace atrium_distance_cabi
+
+// Error codes for both exports: `0` success, `-1` invalid radius, `-2` buffer length mismatch,
+// `-3` bad ends, `-4` invalid coordinate (its index goes to `bad_index`), `-5` length overflow.
+priv fn code(e: transfuse.GreatCircleError, mut bad_index: u64) -> i32 {
+    match e {
+        transfuse.GreatCircleError.InvalidRadius => -1i32,
+        transfuse.GreatCircleError.BufferLengthMismatch { .. } => -2i32,
+        transfuse.GreatCircleError.BadEnds => -3i32,
+        transfuse.GreatCircleError.InvalidCoordinate { index } => {
+            bad_index = index
+            -4i32
+        }
+        transfuse.GreatCircleError.LengthOverflow => -5i32,
+    }
+}
+
+/// Lengths in metres of many polylines on a sphere. See `transfuse.great_circle_lengths`.
+@export("atrium_great_circle_lengths")
+pub fn atrium_great_circle_lengths(
+    points: [transfuse.GeoCoord],
+    ends: [u64],
+    radius_m: f64,
+    mut lengths: [f64],
+    mut bad_index: u64,
+) -> i32 {
+    match try transfuse.great_circle_lengths(points, ends, radius_m, mut lengths) {
+        .Ok(_) => 0i32,
+        .Err(e) => code(e, mut bad_index),
+    }
+}
+
+/// The same with the first, plain version. See `plain_great_circle_lengths`.
+@export("atrium_great_circle_lengths_plain")
+pub fn atrium_great_circle_lengths_plain(
+    points: [transfuse.GeoCoord],
+    ends: [u64],
+    radius_m: f64,
+    mut lengths: [f64],
+    mut bad_index: u64,
+) -> i32 {
+    match try plain_great_circle_lengths(points, ends, radius_m, mut lengths) {
+        .Ok(_) => 0i32,
+        .Err(e) => code(e, mut bad_index),
+    }
+}
