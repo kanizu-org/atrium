@@ -95,13 +95,15 @@ pub struct Floor {
     /// slabs, its rooms.
     ///
     /// - Slabs are those that `IFCRELCONTAINEDINSPATIALSTRUCTURE` ties to the storey, without roofs
-    ///   and landings. **Openings stay covered**: stairwells and shafts are usually records of their
-    ///   own, and they aren't taken out.
+    ///   and landings. **Openings that go right through are cut out**, such as stairwells and shafts,
+    ///   unless something fills them or another layer of the floor covers them.
     /// - **Rooms joined are not the floor**: the walls between them stay open as gaps.
     pub shape: RoomShape
-    /// Slabs, parts of slabs, or a shape of the storey's own that couldn't be read. The outline is
-    /// made without them.
+    /// Slabs, parts of slabs, openings, or a shape of the storey's own that couldn't be read. The outline
+    /// is made without them. Openings that would take the whole floor away are here too.
     pub unused_shapes: Vec<UnusedShape>
+    /// How many openings were cut out of the slabs.
+    pub cut_openings: u64
 }
 
 /// All floors and rooms extracted from an IFC file in project coordinates (metres).
@@ -123,7 +125,8 @@ pub struct BuildingRooms {
 /// What went wrong when extracting floors and rooms from an IFC `StepFile`.
 @derive(Eq, Show)
 pub enum RoomsError {
-    /// `max_arc_sagitta_m` or `join_grid_m` was NaN, infinite, or not above zero.
+    /// `max_arc_sagitta_m` or `join_grid_m` was NaN, infinite, or not above zero, or `layer_step_m` was NaN,
+    /// infinite, or below zero.
     InvalidOptions { detail: str }
     /// Reading the IFC schema version, project units, or spatial tree failed.
     Ifc(plasma.IfcError)
@@ -140,6 +143,10 @@ pub enum RoomsError {
 /// - `join_grid_m`: step of the square grid on which overlapping and touching parts are joined, in
 ///   **metres** (strictly positive and finite; no default, for example `0.001` for 1 mm). Every
 ///   corner moves to the nearest point of it.
+/// - `layer_step_m`: how far the top of a slab may lie above the top of another one and still be a layer
+///   on it, such as a screed, in **metres** (finite and not negative; no default, for example `0.5`). An
+///   opening in the lower slab stays covered where such a layer has no opening. A slab that lies higher,
+///   such as the ceiling, doesn't cover it.
 /// - Output coordinates and heights are in the project geometry context's X/Y/Z axes in **metres**.
 /// - A room whose shape is missing or unsupported remains in the list with
 ///   `RoomShape.Missing { reason }` rather than failing the whole file.
@@ -148,12 +155,16 @@ pub fn read_building_rooms(
     file: plasma.StepFile,
     max_arc_sagitta_m: f64,
     join_grid_m: f64,
+    layer_step_m: f64,
 ) -> BuildingRooms fails { RoomsError } {
     if !max_arc_sagitta_m.is_finite() || max_arc_sagitta_m <= 0.0 {
         fail RoomsError.InvalidOptions { detail: "max_arc_sagitta_m must be finite and > 0" }
     }
     if !join_grid_m.is_finite() || join_grid_m <= 0.0 {
         fail RoomsError.InvalidOptions { detail: "join_grid_m must be finite and > 0" }
+    }
+    if !layer_step_m.is_finite() || layer_step_m < 0.0 {
+        fail RoomsError.InvalidOptions { detail: "layer_step_m must be finite and >= 0" }
     }
 
     let structure = try {
@@ -175,6 +186,7 @@ pub fn read_building_rooms(
         },
         metres_per_unit: m_per_unit,
         grid_m: join_grid_m,
+        layer_step_m,
     }
 
     // Track nearest ancestor storey index and nearest ancestor site record id for every spatial element.
@@ -215,6 +227,7 @@ pub fn read_building_rooms(
                 rooms: [],
                 shape: RoomShape.Missing { reason: "no_slabs_or_rooms" },
                 unused_shapes: [],
+                cut_openings: 0u64,
             })
         } else {
             if inherited_floor is .Some(f_idx) {
@@ -311,13 +324,33 @@ priv fn outline_floors(
             continue
         }
 
-        let sum = SlabSum { polygons: [], lowest_height_m: std.f64.INFINITY, unused }
+        let sum = SlabSum { layers: [], lowest_height_m: std.f64.INFINITY, unused }
         let visited = Set.new<u64>()
         for id in slabs.by_floor[i] {
-            add_slab(file, id, slabs.parts, options, mut placements, mut visited, mut sum)
+            add_slab(file, id, slabs, [], options, mut placements, mut visited, mut sum)
+        }
+        let polygons: Vec<RoomPolygon2D> = []
+        for layer in sum.layers {
+            for polygon in layer.polygons {
+                polygons.push(polygon.clone())
+            }
         }
         let source = OutlineSource.Slabs
-        let shape = outline_join(source, sum.polygons, sum.lowest_height_m, .None, options.grid_m)
+        let shape = outline_join(source, polygons, sum.lowest_height_m, .None, options.grid_m)
+        if shape is RoomShape.Outline(o) && (try find_floor_cut(sum.layers, options.layer_step_m, options.grid_m)) is .Ok(cut) && !cut.openings.is_empty() {
+            // Cut in one step with joining, so that no corner moves twice.
+            let left = (try cut_polygons(polygons, cut.polygons, options.grid_m)).ok() ?? []
+            if left.is_empty() {
+                for id in cut.openings {
+                    sum.unused.push(unused_shape(file, id, "takes_whole_floor"))
+                }
+            } else {
+                shape = RoomShape.Outline(RoomOutline {
+                    source, polygons: left, lowest_height_m: o.lowest_height_m, highest_height_m: .None,
+                })
+                floors[i].cut_openings = cut.openings.len()
+            }
+        }
         if shape is RoomShape.Missing { .. } {
             let polygons: Vec<RoomPolygon2D> = []
             let lowest = std.f64.INFINITY
@@ -334,7 +367,13 @@ priv fn outline_floors(
         if shape is RoomShape.Outline(_) {
             floors[i].shape = shape
         }
-        floors[i].unused_shapes = sum.unused
+        // An opening of a slab in parts comes up once for each part.
+        let listed = Set.new<u64>()
+        for entry in move sum.unused {
+            if listed.insert(entry.id) {
+                floors[i].unused_shapes.push(entry)
+            }
+        }
     }
 }
 

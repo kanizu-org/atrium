@@ -132,11 +132,13 @@ pub struct GeoJsonExport {
     pub missing_rooms: Vec<MissingRoomReport>
     /// Number of floor features written with a non-null geometry.
     pub outlined_floor_count: u64
-    /// How many of those were made from slabs. Their stairwells and shafts stay covered.
+    /// How many of those were made from slabs.
     pub floors_from_slabs: u64
+    /// How many openings, such as stairwells and shafts, were cut out of those slabs.
+    pub cut_openings: u64
     /// How many of those were made from rooms. The walls between the rooms stay open as gaps.
     pub floors_from_rooms: u64
-    /// Every slab, part of a slab or shape of a storey that a floor's outline does without because
+    /// Every slab, part of a slab, opening or shape of a storey that a floor's outline does without because
     /// it couldn't be read, in feature order, with its reason.
     pub unused_shapes: Vec<UnusedShape>
     /// Position mode label written in every feature's `"position"` property
@@ -266,6 +268,8 @@ pub fn describe_available_positions(avail: AvailablePositions) -> str {
 /// - `join_grid_m`: step of the grid on which overlapping and touching parts are joined, in **metres**
 ///   (no default; e.g. `0.001` for 1 mm). Corners move to it. Use a step above the rounding that
 ///   `decimals` gives.
+/// - `layer_step_m`: how far the top of a slab may lie above another's to be a layer on it, in **metres**
+///   (no default; e.g. `0.5`), as for `read_building_rooms`.
 /// - `position`: caller-selected positioning strategy (`MapConversion`, `Caller`, or `RoughSite`;
 ///   no default).
 /// - `decimals`: GeoJSON coordinate decimal places (`0..=15`; no default; `6` ≈ 10 cm, `9` ≈ 0.1 mm).
@@ -281,13 +285,14 @@ pub fn ifc_to_geojson(
     file: plasma.StepFile,
     max_arc_sagitta_m: f64,
     join_grid_m: f64,
+    layer_step_m: f64,
     position: PositionSource,
     decimals: u8,
     properties: PropertyChoice,
     door_reach_m: Option<f64>,
 ) -> GeoJsonExport fails { GeoJsonExportError } {
     let rooms = try {
-        read_building_rooms(file, max_arc_sagitta_m, join_grid_m)?
+        read_building_rooms(file, max_arc_sagitta_m, join_grid_m, layer_step_m)?
     } catch {
         e => fail GeoJsonExportError.Rooms(e)
     }
@@ -358,6 +363,7 @@ pub fn write_rooms_geojson(
     let outlined_floor_count = 0u64
     let floors_from_slabs = 0u64
     let floors_from_rooms = 0u64
+    let cut_openings = 0u64
     let unused_shapes: Vec<UnusedShape> = []
 
     // Positions in `doors` by floor, and last those without one.
@@ -383,6 +389,7 @@ pub fn write_rooms_geojson(
                 }
             }
         }
+        cut_openings += floor.cut_openings
         for shape in floor.unused_shapes {
             unused_shapes.push(shape.clone())
         }
@@ -452,6 +459,7 @@ pub fn write_rooms_geojson(
         outlined_floor_count,
         floors_from_slabs,
         floors_from_rooms,
+        cut_openings,
         unused_shapes,
         position_label: resolved.position_label,
         map_crs_name: resolved.map_crs_name,

@@ -44,6 +44,7 @@ priv struct OutlineOptions {
     curves: plasma.IfcOutlineOptions
     metres_per_unit: f64
     grid_m: f64
+    layer_step_m: f64
 }
 
 /// Joins polygons that overlap or touch, on a square grid of `grid_m` metres.
@@ -55,44 +56,9 @@ priv struct OutlineOptions {
 /// Fails with `marrow.UnionError` if a coordinate isn't finite or is more than 10^12 grid steps
 /// from zero.
 pub fn join_polygons(polygons: [RoomPolygon2D], grid_m: f64) -> Vec<RoomPolygon2D> fails { marrow.UnionError } {
-    let points: Vec<marrow.Point2> = []
-    let ring_ends: Vec<u64> = []
-    let area_ends: Vec<u64> = []
-    for polygon in polygons {
-        if !outline_push_ring(polygon.outer, mut points, mut ring_ends) {
-            continue
-        }
-        for hole in polygon.holes {
-            outline_push_ring(hole, mut points, mut ring_ends)
-        }
-        area_ends.push(ring_ends.len())
-    }
-    let joined = marrow.union_areas(points, ring_ends, area_ends, grid_m)?
-
-    let out = Vec.with_capacity<RoomPolygon2D>(joined.area_ends.len())
-    let ring = 0u64
-    let start = 0u64
-    for area_end in joined.area_ends {
-        let outer: Vec<RoomPoint2D> = []
-        let holes: Vec<Vec<RoomPoint2D>> = []
-        while ring < area_end {
-            let end = joined.ring_ends[ring]
-            let closed = Vec.with_capacity<RoomPoint2D>(end - start + 1u64)
-            for p in joined.points[start..end] {
-                closed.push(RoomPoint2D { x_m: p.x, y_m: p.y })
-            }
-            closed.push(closed[0u64])
-            if outer.is_empty() {
-                outer = closed
-            } else {
-                holes.push(closed)
-            }
-            start = end
-            ring += 1u64
-        }
-        out.push(RoomPolygon2D { outer, holes })
-    }
-    out
+    let areas = flat_areas()
+    flat_push(mut areas, polygons)
+    joined_polygons(marrow.union_areas(areas.points, areas.ring_ends, areas.area_ends, grid_m)?)
 }
 
 // Answers `false`, with nothing added, if the ring has too few corners to cover anything.
@@ -206,11 +172,15 @@ priv fn outline_mesh_error_reason(e: plasma.IfcMeshError) -> str {
 
 // --- Slabs ---
 
-// The slabs that belong to each floor, by the floors' positions, and the parts of things.
+// The slabs that belong to each floor, by the floors' positions, and what belongs to things.
 priv struct FloorSlabs {
     by_floor: Vec<Vec<u64>>
     // Record numbers of the parts, by the record number of the whole.
     parts: Map<u64, Vec<u64>>
+    // Record numbers of the openings, by that of the slab, or of anything else that has them.
+    openings: Map<u64, Vec<u64>>
+    // Openings with something in them, such as a hatch.
+    filled: Set<u64>
 }
 
 // Finds the floor slabs that `IFCRELCONTAINEDINSPATIALSTRUCTURE` ties to each storey. Records that
@@ -223,6 +193,8 @@ priv fn find_floor_slabs(file: plasma.StepFile, storey_ids: [u64]) -> FloorSlabs
         by_floor.push([])
     }
     let parts = Map.new<u64, Vec<u64>>()
+    let openings = Map.new<u64, Vec<u64>>()
+    let filled = Set.new<u64>()
     let seen = Set.new<(u64, u64)>()
     for entity in file.entities {
         if entity.records.len() != 1u64 || entity.records[0u64].values.len() < 6u64 {
@@ -245,9 +217,15 @@ priv fn find_floor_slabs(file: plasma.StepFile, storey_ids: [u64]) -> FloorSlabs
                 }
             }
             parts.insert(whole, ids)
+        } else if rec.name == "IFCRELVOIDSELEMENT" && rec.values[4u64] is .Ref(slab) && rec.values[5u64] is .Ref(opening) {
+            let ids = openings.lookup(slab) ?? []
+            ids.push(opening)
+            openings.insert(slab, ids)
+        } else if rec.name == "IFCRELFILLSELEMENT" && rec.values[4u64] is .Ref(opening) {
+            filled.insert(opening)
         }
     }
-    FloorSlabs { by_floor, parts }
+    FloorSlabs { by_floor, parts, openings, filled }
 }
 
 // Roofs and landings of stairs are slabs too, but not the floor that people see on a map.
@@ -268,7 +246,7 @@ priv fn is_floor_slab(file: plasma.StepFile, id: u64) -> bool {
 
 // What reading a floor's slabs adds up to.
 priv struct SlabSum {
-    polygons: Vec<RoomPolygon2D>
+    layers: Vec<FloorLayer>
     lowest_height_m: f64
     unused: Vec<UnusedShape>
 }
@@ -278,7 +256,9 @@ priv struct SlabSum {
 priv fn add_slab(
     file: plasma.StepFile,
     id: u64,
-    parts: Map<u64, Vec<u64>>,
+    slabs: FloorSlabs,
+    // Openings of the slab that this one is a part of.
+    whole_openings: [u64],
     options: OutlineOptions,
     mut placements: plasma.IfcPlacementCache,
     mut visited: Set<u64>,
@@ -288,6 +268,14 @@ priv fn add_slab(
     if !visited.insert(id) {
         return
     }
+    let openings = std.slice.to_vec(whole_openings)
+    if slabs.openings.get_view(id) is .Some(own) {
+        for opening in own.view_of() {
+            if !openings.contains(opening) {
+                openings.push(opening)
+            }
+        }
+    }
     let shape = read_product_shape(file, id, options, mut placements)
     if shape is RoomShape.Outline(o) && !fits_grid(o.polygons, options.grid_m) {
         // One slab like this would cost the floor all the others.
@@ -295,20 +283,104 @@ priv fn add_slab(
     }
     if shape is RoomShape.Outline(o) {
         sum.lowest_height_m = std.num.min(sum.lowest_height_m, o.lowest_height_m)
-        for polygon in o.polygons {
-            sum.polygons.push(polygon.clone())
+        let heights = read_product_heights(file, id, o, options, mut placements)
+        let layer = FloorLayer {
+            polygons: o.polygons.clone(),
+            around: polygons_box(o.polygons),
+            top_m: match heights {
+                .Some(h) => h.top_m,
+                .None => o.lowest_height_m,
+            },
+            openings: [],
         }
+        for opening in openings {
+            add_opening(file, opening, slabs.filled, heights, options, mut placements, mut layer, mut sum.unused)
+        }
+        sum.layers.push(layer)
         return
     }
     if shape is RoomShape.Missing { reason } {
         let shapeless = reason == "no_representation" || reason == "no_usable_representation"
-        if shapeless && parts.get_view(id) is .Some(ids) && !ids.is_empty() {
+        if shapeless && slabs.parts.get_view(id) is .Some(ids) && !ids.is_empty() {
             for part in ids.view_of() {
-                add_slab(file, part, parts, options, mut placements, mut visited, mut sum)
+                add_slab(file, part, slabs, openings, options, mut placements, mut visited, mut sum)
             }
             return
         }
         sum.unused.push(unused_shape(file, id, reason))
+    }
+}
+
+// Heights of a slab's or an opening's underside and top.
+@derive(Copy)
+priv struct ProductHeights {
+    bottom_m: f64
+    top_m: f64
+}
+
+// A shape that has a footprint for its outline has its heights in its body.
+priv fn read_product_heights(
+    file: plasma.StepFile,
+    id: u64,
+    outline: RoomOutline,
+    options: OutlineOptions,
+    mut placements: plasma.IfcPlacementCache,
+) -> Option<ProductHeights> {
+    if outline.highest_height_m is .Some(top_m) {
+        return .Some(ProductHeights { bottom_m: outline.lowest_height_m, top_m })
+    }
+    let (shape_id, placement) = (try find_product_shape(file, id, mut placements)).ok()?
+    let m = options.metres_per_unit
+    if (try plasma.read_ifc_body_outline(file, shape_id, placement, options.curves)) is .Ok(body) {
+        return .Some(ProductHeights { bottom_m: body.min_z * m, top_m: (body.max_z ?? body.min_z) * m })
+    }
+    let mesh = (try plasma.read_ifc_mesh_outline(file, shape_id, placement)).ok()?
+    .Some(ProductHeights { bottom_m: mesh.min_z * m, top_m: mesh.max_z * m })
+}
+
+// Adds an opening to its slab if it goes right through. One that can't be read is listed.
+priv fn add_opening(
+    file: plasma.StepFile,
+    id: u64,
+    filled: Set<u64>,
+    slab: Option<ProductHeights>,
+    options: OutlineOptions,
+    mut placements: plasma.IfcPlacementCache,
+    mut layer: FloorLayer,
+    mut unused: Vec<UnusedShape>,
+) {
+    let entity = file.find(id) ?? { return }
+    if entity.records.len() != 1u64 || filled.contains(id) {
+        return
+    }
+    let rec = entity.records[0u64]
+    if rec.name != "IFCOPENINGELEMENT" && rec.name != "IFCOPENINGSTANDARDCASE" {
+        return
+    }
+    if rec.values.len() > 8u64 && rec.values[8u64] is .Enum(kind) && kind == "RECESS" {
+        return
+    }
+    let outline = match read_product_shape(file, id, options, mut placements) {
+        RoomShape.Outline(o) => o,
+        RoomShape.Missing { reason } => {
+            unused.push(unused_shape(file, id, reason))
+            return
+        }
+    }
+    if !fits_grid(outline.polygons, options.grid_m) {
+        unused.push(unused_shape(file, id, "coordinates_out_of_range"))
+        return
+    }
+    let own = read_product_heights(file, id, outline, options, mut placements) ?? {
+        unused.push(unused_shape(file, id, "no_height"))
+        return
+    }
+    let around = slab ?? {
+        unused.push(unused_shape(file, id, "slab_without_height"))
+        return
+    }
+    if own.bottom_m <= around.bottom_m + OPENING_THROUGH_M && own.top_m >= around.top_m - OPENING_THROUGH_M {
+        layer.openings.push(LayerOpening { id, polygons: outline.polygons.clone(), around: polygons_box(outline.polygons) })
     }
 }
 
@@ -345,24 +417,37 @@ priv fn read_product_shape(
     options: OutlineOptions,
     mut placements: plasma.IfcPlacementCache,
 ) -> RoomShape {
-    let entity = file.find(id) ?? { return RoomShape.Missing { reason: "missing_ref" } }
+    match try find_product_shape(file, id, mut placements) {
+        .Ok(found) => outline_read_raw(file, found.0, found.1, options),
+        .Err(none) => RoomShape.Missing { reason: none.reason.clone() },
+    }
+}
+
+// Why something has no shape.
+priv struct NoShape {
+    reason: str
+}
+
+// The shape's record and the place of anything that has them.
+priv fn find_product_shape(
+    file: plasma.StepFile,
+    id: u64,
+    mut placements: plasma.IfcPlacementCache,
+) -> (u64, plasma.IfcTransform) fails { NoShape } {
+    let entity = file.find(id) ?? { fail NoShape { reason: "missing_ref" } }
     if entity.records.len() != 1u64 {
-        return RoomShape.Missing { reason: "wrong_entity" }
+        fail NoShape { reason: "wrong_entity" }
     }
     let values = entity.records[0u64].values.view_of()
     if values.len() < 7u64 {
-        return RoomShape.Missing { reason: "record_too_short" }
+        fail NoShape { reason: "record_too_short" }
     }
-    let shape_id = if values[6u64] is .Ref(s) { s } else {
-        return RoomShape.Missing { reason: "no_representation" }
-    }
+    let shape_id = if values[6u64] is .Ref(s) { s } else { fail NoShape { reason: "no_representation" } }
     let placement = plasma.IfcTransform.identity()
     if values[5u64] is .Ref(p) {
-        placement = (try placements.resolve(file, p)).ok() ?? {
-            return RoomShape.Missing { reason: "placement_error" }
-        }
+        placement = (try placements.resolve(file, p)).ok() ?? { fail NoShape { reason: "placement_error" } }
     }
-    outline_read_raw(file, shape_id, placement, options)
+    (shape_id, placement)
 }
 
 priv fn unused_shape(file: plasma.StepFile, id: u64, reason: str) -> UnusedShape {
