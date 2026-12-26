@@ -120,6 +120,12 @@ test "step_encoding doesn't guess when the file isn't clear" {
         == StepEncodingCheck { found: .None, garbled_texts: 3u64 }
     assert check_step_encoding(step_encoding_test_file([b"Owner\\X\\92s"]), candidates).found is .None
     assert check_step_encoding(step_encoding_test_file([b"\\X\\93Raum\\X\\94"]), candidates).found is .None
+    // A line of dashes from Windows is the same kanji twice, and the accents of `régénération` from DOS
+    // are wide letters.
+    assert check_step_encoding(step_encoding_test_file([b"\\X\\97\\X\\97\\X\\97\\X\\97"]), candidates)
+        == StepEncodingCheck { found: .None, garbled_texts: 1u64 }
+    assert check_step_encoding(step_encoding_test_file([b"r\x82g\x82n\x82ration"]), candidates)
+        == StepEncodingCheck { found: .None, garbled_texts: 1u64 }
     // One kanji and a half-width sign: too little to go by.
     assert check_step_encoding(step_encoding_test_file([b"\x8F\xAB\xA3 1"]), candidates).found is .None
     // Two pages that both fit.

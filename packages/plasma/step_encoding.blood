@@ -153,9 +153,14 @@ priv fn look_at(encoding: TextEncoding, units: [u32]) -> EncodingLook {
     // Characters from 80 on that follow each other.
     let run = 0u64
     let longest = 0u64
-    // How many of them start with a byte that Latin-1 has no letter for, and the most in a run.
-    let marked = 0u64
-    let most_marked = 0u64
+    // The first character of the run that starts with a byte that Latin-1 has no letter for, or 0.
+    let marked = 0u32
+    // The run has another one that isn't the same: `————` from Windows is one kanji twice.
+    let varied = false
+    // One of them has a second byte that is no ASCII letter. The `égéné` of `régénération` from DOS
+    // is three wide letters in Shift-JIS, but it has only such letters as second bytes.
+    let beyond_letters = false
+    let mixed_run = false
     let by_letter = false
     // A form that Latin-1 text doesn't have: `Ã` or `Â` with a sign after it, or three bytes.
     let plain_utf8 = false
@@ -164,7 +169,9 @@ priv fn look_at(encoding: TextEncoding, units: [u32]) -> EncodingLook {
         let unit = units[at]
         if unit > 255u32 {
             run = 0u64
-            marked = 0u64
+            marked = 0u32
+            varied = false
+            beyond_letters = false
             at += 1u64
             continue
         }
@@ -176,7 +183,9 @@ priv fn look_at(encoding: TextEncoding, units: [u32]) -> EncodingLook {
                 by_letter = true
             }
             run = 0u64
-            marked = 0u64
+            marked = 0u32
+            varied = false
+            beyond_letters = false
         } else {
             if run == 0u64 && at > 0u64 && is_ascii_letter(units[at - 1u64]) {
                 by_letter = true
@@ -185,8 +194,12 @@ priv fn look_at(encoding: TextEncoding, units: [u32]) -> EncodingLook {
             longest = std.num.max(longest, run)
             if unit < 0xA0u32 {
                 garbled = true
-                marked += 1u64
-                most_marked = std.num.max(most_marked, marked)
+                if marked == 0u32 {
+                    marked = c.code
+                }
+                varied = varied || c.code != marked
+                beyond_letters = beyond_letters || !is_ascii_letter(units[at + c.size - 1u64])
+                mixed_run = mixed_run || (varied && beyond_letters)
             }
             if unit == 0xC2u32 || unit == 0xC3u32 || c.size > 2u64 {
                 plain_utf8 = true
@@ -206,7 +219,7 @@ priv fn look_at(encoding: TextEncoding, units: [u32]) -> EncodingLook {
     }
     // `élévation` in an old code page of DOS or the Mac fits Shift-JIS too, letter by letter.
     let likely = garbled && (!by_letter || longest > 2u64)
-    EncodingLook { fits: true, sure: likely && most_marked > 1u64, likely, latin }
+    EncodingLook { fits: true, sure: likely && mixed_run, likely, latin }
 }
 
 priv fn is_ascii_letter(unit: u32) -> bool {
