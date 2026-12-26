@@ -42,7 +42,7 @@ How Blood compares with plain Rust. 1 means the same, and below 1 means that Blo
 
 **Where it falls behind.** Long loops over floats: conversion between coordinate systems, and label points in polygons with hundreds of corners or more. The first versions were also less even. Before tuning, single jobs took up to 2.5 times (boxes), 4.1 times (label points) and 2.0 times (triangles) as long. Three causes explain most of that, and each was a small thing to fix once found: `.min` and `.max` on floats, sorting with a comparison of floats, and a list of small structs that is filled and emptied all the time. The same code cost Rust far less or nothing.
 
-**How agents did.** All 78 tries were right, and nearly all of their tests caught every planted bug. What differs is the way there. Writing a part in Blood took about twice the tokens, with 12 to 40 looks at the documentation where Rust had none, and more stops by the compiler. Changing code that is already there cost 1.1 to 1.5 times as much. In three parts the agents' own tests found faults in the versions that were written first for this repository.
+**How agents did.** All 78 tries were right, and nearly all of their tests caught every planted bug. What differs is the way there. Writing a part in Blood took about twice the tokens, with 12 to 40 looks at the documentation where Rust had none, and more stops by the compiler. Changing code that is already there cost 1.1 to 1.5 times as much. In four parts the agents' own tests found faults in the versions that were written first for this repository.
 
 **What this can't tell yet.**
 
