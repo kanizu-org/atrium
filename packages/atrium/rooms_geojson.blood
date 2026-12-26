@@ -112,6 +112,10 @@ pub struct GeoJsonExport {
     pub missing_rooms: Vec<MissingRoomReport>
     /// Number of floor features written with a non-null geometry.
     pub outlined_floor_count: u64
+    /// How many of those were made from slabs. Their stairwells and shafts stay covered.
+    pub floors_from_slabs: u64
+    /// How many of those were made from rooms. The walls between the rooms stay open as gaps.
+    pub floors_from_rooms: u64
     /// Every slab, part of a slab or shape of a storey that a floor's outline does without because
     /// it couldn't be read, in feature order, with its reason.
     pub unused_shapes: Vec<UnusedShape>
@@ -292,12 +296,21 @@ pub fn write_rooms_geojson(
     let outlined_room_count = 0u64
     let missing_rooms: Vec<MissingRoomReport> = []
     let outlined_floor_count = 0u64
+    let floors_from_slabs = 0u64
+    let floors_from_rooms = 0u64
     let unused_shapes: Vec<UnusedShape> = []
 
     for floor in rooms.floors {
         let floor_feat = geojson_make_floor_feature(floor, resolved, decimals)?
         if floor_feat.geometry is .Some(_) {
             outlined_floor_count += 1u64
+            if floor.shape is RoomShape.Outline(o) {
+                if o.source == OutlineSource.Slabs {
+                    floors_from_slabs += 1u64
+                } else if o.source == OutlineSource.Rooms {
+                    floors_from_rooms += 1u64
+                }
+            }
         }
         for shape in floor.unused_shapes {
             unused_shapes.push(shape.clone())
@@ -347,6 +360,8 @@ pub fn write_rooms_geojson(
         outlined_room_count,
         missing_rooms,
         outlined_floor_count,
+        floors_from_slabs,
+        floors_from_rooms,
         unused_shapes,
         position_label: resolved.position_label,
         map_crs_name: resolved.map_crs_name,

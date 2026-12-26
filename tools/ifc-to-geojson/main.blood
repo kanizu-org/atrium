@@ -529,6 +529,9 @@ priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { C
     std.sys.Stdio.eprintln(
         "floors: ${result.floor_count} (outlined: ${result.outlined_floor_count}), rooms: ${result.room_count}, outlined: ${result.outlined_room_count}, without_outline: ${result.missing_rooms.len()}"
     )
+    for note in cli_floor_notes(result.floors_from_slabs, result.floors_from_rooms) {
+        std.sys.Stdio.eprintln(note)
+    }
     let all_rooms = step.ids_of_type("IFCSPACE").len()
     if all_rooms > result.room_count {
         std.sys.Stdio.eprintln(
@@ -543,6 +546,18 @@ priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { C
         let uname = u.name ?? "<unnamed>"
         std.sys.Stdio.eprintln("  not used for its floor: ${u.entity_name} #${u.id} ${u.global_id} (${uname}): ${u.reason}")
     }
+}
+
+/// What the outlines of the floors leave out, for the user who only looks at the result.
+priv fn cli_floor_notes(from_slabs: u64, from_rooms: u64) -> Vec<str> {
+    let notes: Vec<str> = []
+    if from_slabs > 0u64 {
+        notes.push("note: ${from_slabs} floor(s) are made of slabs (outline: slabs); openings cut into them, such as stairwells and shafts, stay covered")
+    }
+    if from_rooms > 0u64 {
+        notes.push("note: ${from_rooms} floor(s) are made of rooms (outline: rooms); walls are left out as gaps")
+    }
+    notes
 }
 
 /// The text shown when the program stops: what is wrong, and what the user can do about it.

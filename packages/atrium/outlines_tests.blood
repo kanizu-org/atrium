@@ -148,8 +148,15 @@ test "outline of a floor takes a slab in parts" {
     let parts = "#401=IFCBUILDINGELEMENTPART('P1',$$,$$,$$,$$,#11,#190,$$,$$);#402=IFCELEMENTASSEMBLY('P2',$$,$$,$$,$$,#11,$$,$$,$$,$$);#403=IFCPLATE('P3',$$,$$,$$,$$,#11,#290,$$,$$);#404=IFCPLATE('P4',$$,$$,$$,$$,#11,#390,$$,$$);"
     let ties = "#17=IFCRELAGGREGATES('X',$$,$$,$$,#400,(#401,#402));#18=IFCRELAGGREGATES('Y',$$,$$,$$,#402,(#403,#400));#19=IFCRELAGGREGATES('Z',$$,$$,$$,#402,(#404));"
     let floor = outline_test_floor("IFC4", OUTLINE_TEST_FEET, "$$", "${shapes}${slab}${parts}${ties}${outline_test_contained("#400")}")?
-    assert outline_test_show(floor.shape) == "OutlineSource.Slabs: 0,0 6096,0 6096,3048 0,3048 | 0,6096 3048,6096 3048,9144 0,9144"
+    let expected = "OutlineSource.Slabs: 0,0 6096,0 6096,3048 0,3048 | 0,6096 3048,6096 3048,9144 0,9144"
+    assert outline_test_show(floor.shape) == expected
     assert floor.unused_shapes.is_empty()
+
+    // The same slab with a box around it, which is no shape to draw.
+    let boxed = "#400=IFCSLABELEMENTEDCASE('E',$$,'Deck',$$,$$,#11,#410,$$,.FLOOR.);#410=IFCPRODUCTDEFINITIONSHAPE($$,$$,(#411));#411=IFCSHAPEREPRESENTATION(#5,'Box','BoundingBox',(#412));#412=IFCBOUNDINGBOX(#3,20.,30.,3.);"
+    let second = outline_test_floor("IFC4", OUTLINE_TEST_FEET, "$$", "${shapes}${boxed}${parts}${ties}${outline_test_contained("#400")}")?
+    assert outline_test_show(second.shape) == expected
+    assert second.unused_shapes.is_empty()
 }
 
 test "outline of a floor made of rooms keeps the gaps of the walls" {
@@ -235,6 +242,7 @@ test "outline of a floor is written to GeoJSON, without holes that rounding clos
     }
     let fine = ifc_to_geojson(file, 0.01, 0.001, place, 9u8)?
     assert fine.floor_count == 1u64 && fine.outlined_floor_count == 1u64
+    assert fine.floors_from_slabs == 1u64 && fine.floors_from_rooms == 0u64
     assert fine.unused_shapes.len() == 1u64 && fine.unused_shapes[0u64].id == 401u64
     assert fine.geojson.contains("\"outline\":\"slabs\"")
     assert fine.geojson.contains("]],[[")

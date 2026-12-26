@@ -70,6 +70,7 @@ Memory is 10 to 13 times the size of the file, because the whole file is held as
 
 ## What to know about real files
 
+- **A floor's outline is not the whole truth.** Its property `outline` says what it is made of, and the program repeats it on stderr. With `slabs`, stairwells and shafts stay covered if the file has them as openings of their own, as most do, because those aren't taken out. With `rooms`, the walls between the rooms are missing, so it has gaps.
 - **Some slabs are cut in a way that isn't read.** 2 slabs in both files of the first DigitalHub version are an `IFCBOOLEANRESULT`. Their floor is right without them, because others cover the same place. The program lists them.
 - **Few say where they are.** Only 4 of the 32 have a map conversion, and one of those puts the building at 0, 0 of its grid. The program warns about that. The rest need `--rough` or `--similarity`.
 - **Old Japanese files have garbled names.** Some programs wrote the bytes of Shift-JIS into escapes that the standard defines as Latin-1, and old versions of BIMserver put a byte order mark into every character. The program reads both, the first only if the whole file is written that way, and says so. The same source ³ as `example.ifc` has six such files, from ArchiCAD, Revit and Vectorworks, each with a good export of the same model beside it. All names in the six are now the same as in the good export, but for two that are damaged there too.

@@ -90,3 +90,11 @@ test "ifc-to-geojson joins on a grid of 1 mm unless told otherwise" {
     }
     assert (try cli_parse_args(["in.ifc", "--grid"])).err() is .Some(CliError.Usage(_))
 }
+
+test "ifc-to-geojson says what the floors leave out" {
+    assert cli_floor_notes(0u64, 0u64).is_empty()
+    let both = cli_floor_notes(3u64, 1u64)
+    assert both.len() == 2u64
+    assert both[0u64].contains("3 floor(s)") && both[0u64].contains("stairwells and shafts, stay covered")
+    assert both[1u64].contains("1 floor(s)") && both[1u64].contains("walls are left out as gaps")
+}

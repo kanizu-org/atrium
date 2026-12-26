@@ -267,7 +267,8 @@ priv struct SlabSum {
     unused: Vec<UnusedShape>
 }
 
-// Adds the shape of a slab, or if it has none, those of its parts.
+// Adds the shape of a slab, or if it has none, those of its parts. A slab in parts can still have a
+// line or a box of its own, which is no shape to draw.
 priv fn add_slab(
     file: plasma.StepFile,
     id: u64,
@@ -290,7 +291,8 @@ priv fn add_slab(
         return
     }
     if shape is RoomShape.Missing { reason } {
-        if reason == "no_representation" && parts.get_view(id) is .Some(ids) && !ids.is_empty() {
+        let shapeless = reason == "no_representation" || reason == "no_usable_representation"
+        if shapeless && parts.get_view(id) is .Some(ids) && !ids.is_empty() {
             for part in ids.view_of() {
                 add_slab(file, part, parts, options, mut placements, mut visited, mut sum)
             }
