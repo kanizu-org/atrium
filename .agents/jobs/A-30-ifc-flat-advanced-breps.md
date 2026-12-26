@@ -1,7 +1,7 @@
 ---
 id: A-30
 title: plasma reads advanced breps from above when their faces are flat
-status: claimed
+status: done
 waits_on: A-21
 agent: Claude (2026-12-26T07:35Z)
 ---
