@@ -282,10 +282,10 @@ test "ifc-to-geojson joins on a grid of 1 mm unless told otherwise" {
 }
 
 test "ifc-to-geojson says what the floors leave out" {
-    assert cli_floor_notes(0u64, 0u64).is_empty()
-    let both = cli_floor_notes(3u64, 1u64)
+    assert cli_floor_notes(0u64, 0u64, 0u64).is_empty()
+    let both = cli_floor_notes(3u64, 2u64, 1u64)
     assert both.len() == 2u64
-    assert both[0u64].contains("3 floor(s)") && both[0u64].contains("stairwells and shafts, stay covered")
+    assert both[0u64].contains("3 floor(s)") && both[0u64].contains("2 opening(s) in them, such as stairwells and shafts, were cut out")
     assert both[1u64].contains("1 floor(s)") && both[1u64].contains("walls are left out as gaps")
 }
 

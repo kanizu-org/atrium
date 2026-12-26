@@ -92,7 +92,7 @@ priv fn outline_test_show_ring(ring: [RoomPoint2D]) -> str {
 
 priv fn outline_test_floor(schema: str, unit: str, storey_shape: str, records: str) -> Floor fails { plasma.StepError, RoomsError } {
     let file = outline_test_file(schema, unit, storey_shape, records)?
-    let building = read_building_rooms(file, 0.01, 0.001)?
+    let building = read_building_rooms(file, 0.01, 0.001, 0.5)?
     building.floors[0u64].clone()
 }
 
@@ -173,7 +173,7 @@ test "outline of a floor made of rooms keeps the gaps of the walls" {
     let rooms = "${outline_test_room(410u64, 190u64)}${outline_test_room(411u64, 290u64)}${outline_test_room(412u64, 390u64)}${outline_test_room(413u64, 390u64)}#414=IFCBUILDINGSTOREY('M',$$,'Mezzanine',$$,$$,#11,$$,$$,.ELEMENT.,2000.);"
     let ties = "${outline_test_rooms("#410,#411,#414")}#17=IFCRELAGGREGATES('X',$$,$$,$$,#410,(#412));#18=IFCRELAGGREGATES('Y',$$,$$,$$,#414,(#413));"
     let file = outline_test_file("IFC2X3", OUTLINE_TEST_MILLIMETRES, "$$", "${shapes}${rooms}${ties}")?
-    let building = read_building_rooms(file, 0.01, 0.001)?
+    let building = read_building_rooms(file, 0.01, 0.001, 0.5)?
     assert building.floors.len() == 2u64
     assert outline_test_show(building.floors[0u64].shape) == "OutlineSource.Rooms: 0,0 4000,0 4000,3000 0,3000 | 4200,0 6000,0 6000,3000 4200,3000"
     assert outline_test_show(building.floors[1u64].shape) == "OutlineSource.Rooms: 1000,1000 2000,1000 2000,2000 1000,2000"
@@ -232,7 +232,7 @@ test "outline joining answers what it can't do" {
     let file = outline_test_file("IFC4", OUTLINE_TEST_MILLIMETRES, "$$", "")?
     let grids: [f64; 4] = [0.0, -1.0, std.f64.INFINITY, std.f64.NAN]
     for grid in grids {
-        assert (try read_building_rooms(file, 0.01, grid)).err() is .Some(RoomsError.InvalidOptions { .. })
+        assert (try read_building_rooms(file, 0.01, grid, 0.5)).err() is .Some(RoomsError.InvalidOptions { .. })
     }
 }
 
@@ -247,13 +247,13 @@ test "outline of a floor is written to GeoJSON, without holes that rounding clos
         transform: transfuse.Similarity2D { tx: 500000.0, ty: 0.0, rotation_rad: 0.0, scale: 1.0 },
         projection: transfuse.UtmZone.from_wgs84_epsg(32631u32)?.projection(),
     }
-    let fine = ifc_to_geojson(file, 0.01, 0.001, place, 9u8, .Nothing, false)?
+    let fine = ifc_to_geojson(file, 0.01, 0.001, 0.5, place, 9u8, .Nothing, false)?
     assert fine.floor_count == 1u64 && fine.outlined_floor_count == 1u64
     assert fine.floors_from_slabs == 1u64 && fine.floors_from_rooms == 0u64
     assert fine.unused_shapes.len() == 1u64 && fine.unused_shapes[0u64].id == 401u64
     assert fine.geojson.contains("\"outline\":\"slabs\"")
     assert fine.geojson.contains("]],[[")
-    let coarse = ifc_to_geojson(file, 0.01, 0.001, place, 5u8, .Nothing, false)?
+    let coarse = ifc_to_geojson(file, 0.01, 0.001, 0.5, place, 5u8, .Nothing, false)?
     assert coarse.outlined_floor_count == 1u64
     assert !coarse.geojson.contains("]],[[")
 }

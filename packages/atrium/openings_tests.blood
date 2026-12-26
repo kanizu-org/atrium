@@ -1,0 +1,155 @@
+namespace atrium
+
+// Tests for `openings.blood` on made-up floors, with the outlines worked out by hand. They use the
+// building of `outlines_tests.blood`.
+
+const CUT_TEST_METRES: str = "#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);"
+const CUT_TEST_WHOLE: str = "OutlineSource.Slabs: 0,0 10000,0 10000,8000 0,8000"
+const CUT_TEST_HOLED: str = "OutlineSource.Slabs: 0,0 10000,0 10000,8000 0,8000 / 2000,3000 2000,6000 4000,6000 4000,3000"
+
+// A box between two corners seen from above and two heights, as the shape `#base + 5`.
+priv fn cut_test_box(base: u64, from: (f64, f64), to: (f64, f64), low: f64, high: f64) -> str {
+    let out = "#${base}=IFCCARTESIANPOINT((${(from.0 + to.0) / 2.0},${(from.1 + to.1) / 2.0},${low}));#${base + 1u64}=IFCAXIS2PLACEMENT3D(#${base},$$,$$);"
+    out.push("#${base + 2u64}=IFCRECTANGLEPROFILEDEF(.AREA.,$$,$$,${to.0 - from.0},${to.1 - from.1});#${base + 3u64}=IFCEXTRUDEDAREASOLID(#${base + 2u64},#${base + 1u64},#9,${high - low});")
+    out.push("#${base + 4u64}=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#${base + 3u64}));#${base + 5u64}=IFCPRODUCTDEFINITIONSHAPE($$,$$,(#${base + 4u64}));\n")
+    out
+}
+
+// The slab `#base` of 10 by 8 between two heights.
+priv fn cut_test_slab(base: u64, low: f64, high: f64) -> str {
+    "${cut_test_box(base + 1u64, (0.0, 0.0), (10.0, 8.0), low, high)}${outline_test_slab(base, "#${base + 6u64}", ".FLOOR.")}"
+}
+
+// The opening `#base` in a slab. `kind` is what stands behind its eighth attribute.
+priv fn cut_test_opening(base: u64, slab: u64, from: (f64, f64), to: (f64, f64), low: f64, high: f64, kind: str) -> str {
+    "${cut_test_box(base + 1u64, from, to, low, high)}${cut_test_void(base, slab, "#${base + 6u64}", kind)}"
+}
+
+priv fn cut_test_void(id: u64, slab: u64, shape: str, kind: str) -> str {
+    "#${id}=IFCOPENINGELEMENT('O${id}',$$,'Shaft',$$,$$,#11,${shape},$$${kind});#${id + 9u64}=IFCRELVOIDSELEMENT('V${id}',$$,$$,$$,#${slab},#${id});\n"
+}
+
+// The outline, how many openings were cut, and what is listed as unused.
+priv fn cut_test_floor(schema: str, records: str, slabs: str) -> str fails { plasma.StepError, RoomsError } {
+    let floor = outline_test_floor(schema, CUT_TEST_METRES, "$$", "${records}${outline_test_contained(slabs)}")?
+    let out = "${outline_test_show(floor.shape)}; cut ${floor.cut_openings}"
+    for shape in floor.unused_shapes {
+        out.push("; #${shape.id} ${shape.reason}")
+    }
+    out
+}
+
+test "openings that go right through are cut out of their slab" {
+    let slab = cut_test_slab(100u64, -0.2, 0.0)
+    // From under the slab to over it, exactly as thick as the slab, and half a millimetre short.
+    for heights in [(-0.3f64, 0.1f64), (-0.2, 0.0), (-0.1995, -0.0005)] {
+        let opening = cut_test_opening(200u64, 100u64, (2.0, 3.0), (4.0, 6.0), heights.0, heights.1, "")
+        assert cut_test_floor("IFC2X3", "${slab}${opening}", "#100")? == "${CUT_TEST_HOLED}; cut 1"
+    }
+    // Recesses: from above, from below, and by name.
+    for heights in [(-0.1f64, 0.1f64), (-0.3, -0.1), (-0.2, -0.002)] {
+        let recess = cut_test_opening(200u64, 100u64, (2.0, 3.0), (4.0, 6.0), heights.0, heights.1, ",.OPENING.")
+        assert cut_test_floor("IFC4", "${slab}${recess}", "#100")? == "${CUT_TEST_WHOLE}; cut 0"
+    }
+    let named = cut_test_opening(200u64, 100u64, (2.0, 3.0), (4.0, 6.0), -0.3, 0.1, ",.RECESS.")
+    assert cut_test_floor("IFC4X3_ADD2", "${slab}${named}", "#100")? == "${CUT_TEST_WHOLE}; cut 0"
+
+    // Filled by a hatch.
+    let shaft = cut_test_opening(200u64, 100u64, (2.0, 3.0), (4.0, 6.0), -0.3, 0.1, ",.OPENING.")
+    let hatch = "#300=IFCDOOR('D',$$,'Hatch',$$,$$,#11,$$,$$,$$,$$);#301=IFCRELFILLSELEMENT('F',$$,$$,$$,#200,#300);"
+    assert cut_test_floor("IFC4", "${slab}${shaft}${hatch}", "#100")? == "${CUT_TEST_WHOLE}; cut 0"
+
+    // The same relation twice.
+    let again = "#310=IFCRELVOIDSELEMENT('W',$$,$$,$$,#100,#200);"
+    assert cut_test_floor("IFC4", "${slab}${shaft}${again}", "#100")? == "${CUT_TEST_HOLED}; cut 1"
+}
+
+test "openings can overlap and reach out of their slab" {
+    let slab = cut_test_slab(100u64, -0.2, 0.0)
+    let first = cut_test_opening(200u64, 100u64, (2.0, 3.0), (4.0, 6.0), -0.3, 0.1, "")
+    let second = cut_test_opening(220u64, 100u64, (3.0, 4.0), (5.0, 7.0), -0.3, 0.1, "")
+    assert cut_test_floor("IFC2X3", "${slab}${first}${second}", "#100")?
+        == "OutlineSource.Slabs: 0,0 10000,0 10000,8000 0,8000 / 2000,3000 2000,6000 3000,6000 3000,7000 5000,7000 5000,4000 4000,4000 4000,3000; cut 2"
+    let partly = cut_test_opening(200u64, 100u64, (8.0, 3.0), (12.0, 5.0), -0.3, 0.1, "")
+    let beside = cut_test_opening(220u64, 100u64, (20.0, 3.0), (22.0, 5.0), -0.3, 0.1, "")
+    assert cut_test_floor("IFC2X3", "${slab}${partly}${beside}", "#100")?
+        == "OutlineSource.Slabs: 0,0 10000,0 10000,3000 8000,3000 8000,5000 10000,5000 10000,8000 0,8000; cut 1"
+}
+
+test "openings follow the layers of a floor" {
+    // A raw slab, a screed on it, and the next ceiling, which reaches 2 m farther.
+    let raw = "${cut_test_slab(100u64, -0.2, 0.0)}${cut_test_opening(110u64, 100u64, (2.0, 3.0), (4.0, 6.0), -0.3, 0.1, "")}"
+    let screed = cut_test_slab(200u64, 0.0, 0.1)
+    let screed_hole = cut_test_opening(210u64, 200u64, (2.0, 3.0), (4.0, 6.0), -0.1, 0.2, "")
+    let ceiling = "${cut_test_box(301u64, (0.0, 0.0), (12.0, 8.0), 2.8, 3.0)}${outline_test_slab(300u64, "#306", ".FLOOR.")}"
+    // One opening of the ceiling lies over the solid floor, and one where there is no floor.
+    let ceiling_holes = "${cut_test_opening(310u64, 300u64, (6.0, 3.0), (8.0, 6.0), 2.7, 3.1, "")}${cut_test_opening(330u64, 300u64, (10.5, 3.0), (11.5, 6.0), 2.7, 3.1, "")}"
+    assert cut_test_floor("IFC2X3", "${raw}${screed}${screed_hole}${ceiling}${ceiling_holes}", "#100,#200,#300")?
+        == "OutlineSource.Slabs: 0,0 12000,0 12000,8000 0,8000 / 2000,3000 2000,6000 4000,6000 4000,3000 / 10500,3000 10500,6000 11500,6000 11500,3000; cut 3"
+
+    // A screed without the hole closes it, and one with a smaller hole leaves that. The order in the
+    // file is of no matter.
+    assert cut_test_floor("IFC2X3", "${raw}${screed}", "#200,#100")? == "${CUT_TEST_WHOLE}; cut 0"
+    let smaller = cut_test_opening(210u64, 200u64, (2.5, 3.5), (3.5, 5.5), -0.1, 0.2, "")
+    assert cut_test_floor("IFC2X3", "${raw}${screed}${smaller}", "#200,#100")?
+        == "OutlineSource.Slabs: 0,0 10000,0 10000,8000 0,8000 / 2500,3500 2500,5500 3500,5500 3500,3500; cut 2"
+
+    // The caller says how far apart layers may lie.
+    let file = outline_test_file("IFC2X3", CUT_TEST_METRES, "$$", "${raw}${screed}${outline_test_contained("#100,#200")}")?
+    assert outline_test_show(read_building_rooms(file, 0.01, 0.001, 0.05)?.floors[0u64].shape) == CUT_TEST_HOLED
+    assert outline_test_show(read_building_rooms(file, 0.01, 0.001, 0.1)?.floors[0u64].shape) == CUT_TEST_WHOLE
+    for bad in [-0.1f64, std.f64.NAN, std.f64.INFINITY] {
+        assert (try read_building_rooms(file, 0.01, 0.001, bad)).err() is .Some(RoomsError.InvalidOptions { .. })
+    }
+}
+
+test "openings of a slab in parts, in feet" {
+    // Two plates side by side. One opening belongs to the whole and lies across both, and one to the
+    // second plate.
+    let plates = "${cut_test_box(101u64, (0.0, 0.0), (10.0, 10.0), -1.0, 0.0)}${cut_test_box(111u64, (10.0, 0.0), (20.0, 10.0), -1.0, 0.0)}#100=IFCPLATE('P1',$$,$$,$$,$$,#11,#106,$$,$$);#110=IFCPLATE('P2',$$,$$,$$,$$,#11,#116,$$,$$);"
+    let slab = "#120=IFCSLABELEMENTEDCASE('E',$$,'Deck',$$,$$,#11,$$,$$,.FLOOR.);#121=IFCRELAGGREGATES('X',$$,$$,$$,#120,(#100,#110));"
+    let openings = "${cut_test_opening(200u64, 120u64, (9.0, 2.0), (12.0, 4.0), -2.0, 1.0, ",.OPENING.")}${cut_test_opening(220u64, 110u64, (15.0, 5.0), (16.0, 6.0), -2.0, 1.0, ",.OPENING.")}"
+    let floor = outline_test_floor("IFC4", OUTLINE_TEST_FEET, "$$", "${plates}${slab}${openings}${outline_test_contained("#120")}")?
+    let polygons = if floor.shape is RoomShape.Outline(o) { o.polygons.clone() } else { [] }
+    assert polygons.len() == 1u64 && polygons[0u64].holes.len() == 2u64
+    // Corners go to the millimetre, so 9 ft are 2.743 m.
+    assert polygons[0u64].holes[0u64][0u64] == RoomPoint2D { x_m: 2.743, y_m: 0.61 }
+    assert polygons[0u64].holes[0u64][2u64] == RoomPoint2D { x_m: 3.658, y_m: 1.219 }
+    assert polygons[0u64].holes[1u64][0u64] == RoomPoint2D { x_m: 4.572, y_m: 1.524 }
+    assert floor.cut_openings == 2u64 && floor.unused_shapes.is_empty()
+}
+
+test "openings that can't be read, or would take the whole floor, are listed" {
+    let slab = cut_test_slab(100u64, -0.2, 0.0)
+    let good = cut_test_opening(200u64, 100u64, (2.0, 3.0), (4.0, 6.0), -0.3, 0.1, "")
+    let sphere = "#250=IFCPRODUCTDEFINITIONSHAPE($$,$$,(#251));#251=IFCSHAPEREPRESENTATION(#5,'Body','CSG',(#252));#252=IFCSPHERE(#4,1.);${cut_test_void(260u64, 100u64, "#250", "")}"
+    let bare = cut_test_void(280u64, 100u64, "$$", "")
+    assert cut_test_floor("IFC2X3", "${slab}${good}${sphere}${bare}", "#100")?
+        == "${CUT_TEST_HOLED}; cut 1; #260 unsupported:IFCSPHERE; #280 no_representation"
+    let all = cut_test_opening(200u64, 100u64, (-1.0, -1.0), (11.0, 9.0), -0.3, 0.1, "")
+    assert cut_test_floor("IFC2X3", "${slab}${all}", "#100")? == "${CUT_TEST_WHOLE}; cut 0; #200 takes_whole_floor"
+}
+
+test "openings that a slab's own shape leaves out already change nothing" {
+    // The profile has the hole. A ceiling over it doesn't close it, since the opening is there too.
+    let shape = "#101=IFCCARTESIANPOINT((0.,0.,-0.2));#102=IFCAXIS2PLACEMENT3D(#101,$$,$$);#103=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$$,#110,(#120));#104=IFCEXTRUDEDAREASOLID(#103,#102,#9,0.2);#105=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#104));#106=IFCPRODUCTDEFINITIONSHAPE($$,$$,(#105));"
+    let lines = "${outline_test_line(110u64, "0.,0. 10.,0. 10.,8. 0.,8.")}${outline_test_line(120u64, "2.,3. 4.,3. 4.,6. 2.,6.")}"
+    let slab = "${shape}${lines}${outline_test_slab(100u64, "#106", ".FLOOR.")}"
+    let opening = cut_test_opening(200u64, 100u64, (2.0, 3.0), (4.0, 6.0), -0.3, 0.1, "")
+    assert cut_test_floor("IFC2X3", slab, "#100")? == "${CUT_TEST_HOLED}; cut 0"
+    assert cut_test_floor("IFC2X3", "${slab}${opening}", "#100")? == "${CUT_TEST_HOLED}; cut 0"
+    let ceiling = cut_test_slab(300u64, 2.8, 3.0)
+    assert cut_test_floor("IFC2X3", "${slab}${opening}${ceiling}", "#100,#300")? == "${CUT_TEST_HOLED}; cut 1"
+}
+
+test "openings compare with the body of a slab that has a footprint too" {
+    let line = outline_test_line(110u64, "0.,0. 10.,0. 10.,8. 0.,8.")
+    let both = "${cut_test_box(101u64, (0.0, 0.0), (10.0, 8.0), -0.2, 0.0)}${line}#120=IFCGEOMETRICCURVESET((#110));#121=IFCSHAPEREPRESENTATION(#5,'FootPrint','GeometricCurveSet',(#120));#122=IFCPRODUCTDEFINITIONSHAPE($$,$$,(#121,#105));${outline_test_slab(100u64, "#122", ".FLOOR.")}"
+    let through = cut_test_opening(200u64, 100u64, (2.0, 3.0), (4.0, 6.0), -0.2, 0.0, ",.OPENING.")
+    assert cut_test_floor("IFC4", "${both}${through}", "#100")? == "${CUT_TEST_HOLED}; cut 1"
+    let recess = cut_test_opening(200u64, 100u64, (2.0, 3.0), (4.0, 6.0), -0.1, 0.1, ",.OPENING.")
+    assert cut_test_floor("IFC4", "${both}${recess}", "#100")? == "${CUT_TEST_WHOLE}; cut 0"
+    // Without a body, nothing says how thick the slab is.
+    let flat = both.replace("(#121,#105)", "(#121)")
+    assert cut_test_floor("IFC4", "${flat}${through}", "#100")? == "${CUT_TEST_WHOLE}; cut 0; #200 slab_without_height"
+}

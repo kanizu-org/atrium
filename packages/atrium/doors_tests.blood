@@ -86,7 +86,7 @@ priv fn DoorTestFile.rooms(mut file: DoorTestFile) -> [u64; 4] {
 }
 
 priv fn door_test_read(file: plasma.StepFile) -> Vec<Door> fails { RoomsError } {
-    read_doors(file, read_building_rooms(file, 0.01, 0.001)?, 0.01)?
+    read_doors(file, read_building_rooms(file, 0.01, 0.001, 0.5)?, 0.01)?
 }
 
 priv fn door_test_near(a: f64, b: f64) -> bool {
@@ -225,9 +225,9 @@ test "doors come behind the rooms of their floor in GeoJSON, as points" {
         transform: transfuse.Similarity2D { tx: 499995.9, ty: 0.0, rotation_rad: 0.0, scale: 1.0 },
         projection: grid,
     }
-    let plain = ifc_to_geojson(step, 0.01, 0.001, place.clone(), 6u8, .Nothing, false)?
+    let plain = ifc_to_geojson(step, 0.01, 0.001, 0.5, place.clone(), 6u8, .Nothing, false)?
     assert !plain.geojson.contains("door") && plain.door_count == 0u64
-    let result = ifc_to_geojson(step, 0.01, 0.001, place, 6u8, .Nothing, true)?
+    let result = ifc_to_geojson(step, 0.01, 0.001, 0.5, place, 6u8, .Nothing, true)?
     assert result.door_count == 2u64 && result.doors_from_shapes == 1u64 && result.doors_from_boundaries == 0u64
     assert result.missing_doors == [MissingDoorReport { id: bare, global_id: "bare", name: .None, reason: "no_representation" }]
     // The door's middle comes to lie on the central meridian of zone 31, 1.5 m north of the equator.

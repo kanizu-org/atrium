@@ -138,6 +138,27 @@ pub fn read_ifc_room_outline(
     placement: IfcTransform,
     options: IfcOutlineOptions,
 ) -> IfcRoomOutline fails { IfcOutlineError } {
+    ifc_outline_read_shape(file, shape_id, placement, options, true)?
+}
+
+/// The same as `read_ifc_room_outline`, but passes over a `'FootPrint'`. So it also gives the heights of a
+/// shape that has one.
+pub fn read_ifc_body_outline(
+    file: StepFile,
+    shape_id: u64,
+    placement: IfcTransform,
+    options: IfcOutlineOptions,
+) -> IfcRoomOutline fails { IfcOutlineError } {
+    ifc_outline_read_shape(file, shape_id, placement, options, false)?
+}
+
+priv fn ifc_outline_read_shape(
+    file: StepFile,
+    shape_id: u64,
+    placement: IfcTransform,
+    options: IfcOutlineOptions,
+    with_footprint: bool,
+) -> IfcRoomOutline fails { IfcOutlineError } {
     if !options.max_arc_sagitta.is_finite() || options.max_arc_sagitta <= 0.0 {
         fail ifc_outline_err(.InvalidOptions, shape_id, "max_arc_sagitta must be finite and > 0")
     }
@@ -175,7 +196,9 @@ pub fn read_ifc_room_outline(
         }
         if rrec.values[1u64] is .Text(ident) {
             if ifc_outline_eq_ascii_ci(ident, "footprint") {
-                footprint_reps.push(rid)
+                if with_footprint {
+                    footprint_reps.push(rid)
+                }
             } else if ifc_outline_eq_ascii_ci(ident, "body") {
                 body_reps.push(rid)
             } else if ifc_outline_eq_ascii_ci(ident, "reference") {
