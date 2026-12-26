@@ -28,7 +28,7 @@ Checked at `8d05120`: a floor that is made from its slabs covers its stairwells 
 
 Things to get right:
 
-- **A storey can hold several layers.** In `DigitalHub.ifc`, the floor `E01_OKRD` has the raw slab, with its top at 3.75 m, a screed on it at 3.90 m, and the next ceiling at 7.65 m, each with openings of its own. So the ceiling must not cover the stairwell, but a screed without the opening does. The rule: an opening is cut unless another slab of the same floor covers the place and has its top at most 0.5 m higher or lower than the top of the slab that the opening is in. That slab counts without its own openings. The caller chooses the 0.5 m, and there is no default in the library.
+- **A storey can hold several layers.** In `DigitalHub.ifc`, the floor `E01_OKRD` has the raw slab, with its top at 3.75 m, a screed on it at 3.90 m, and the next ceiling at 7.65 m, each with openings of its own. So the ceiling must not cover the stairwell, a screed without the opening does, and an opening that only the ceiling has leaves the solid floor below it whole. The rule: an opening is cut unless another slab of the same floor covers the place, with its top at most 0.5 m above the top of the slab that the opening is in. It can lie any distance below. A slab covers a place only where it has no opening itself. The caller chooses the 0.5 m, and there is no default in the library.
 - For that rule you need the height of a slab's top. Today only the lowest height is read. A solid that is extruded at a slant, a mesh, and a mapped item all have one.
 - **Only holes that go right through.** The opening has to reach from the slab's underside to its top, to 1 mm. It can go farther. A recess in the floor, by its heights or because `PredefinedType` says `RECESS`, isn't cut.
 - An opening that is filled, by a hatch or a skylight, stays covered.
@@ -44,7 +44,7 @@ Made with IfcOpenShell 0.9.0 and Shapely 2.2.0 by the rule above, in m². Floors
 | Model | Floor | Slabs joined | With the openings cut |
 |---|---|---:|---:|
 | `DigitalHub.ifc` | E00_OKRD | 2964.18 | 2911.17 |
-| `DigitalHub.ifc` | E01_OKRD | 1255.51 | 1089.99 |
+| `DigitalHub.ifc` | E01_OKRD | 1255.51 | 1126.10 |
 | `Institute.ifc` | Erdgeschoss | 537.00 | 521.40 |
 | `Institute.ifc` | 1. Obergeschoss | 544.00 | 528.40 |
 | `Institute.ifc` | 2. Obergeschoss and Dachgeschoss | 516.00 | 500.40 |
@@ -61,7 +61,7 @@ They were made once, by one script. If you get another value, find out which is 
 
 ## Done when
 
-- Made-up buildings, with the result worked out by hand, cover: one opening; an opening in a slab in parts; the three layers above; a screed that closes the hole; a recess; a filled opening; two that overlap; one partly outside; and one that can't be read. They use IFC2X3, IFC4 and IFC4X3, and millimetres and feet.
+- Made-up buildings, with the result worked out by hand, cover: one opening; an opening in a slab in parts; the three layers above; a screed that closes the hole; an opening only in the ceiling above a solid floor, which leaves the floor whole; a recess; a filled opening; two that overlap; one partly outside; and one that can't be read. They use IFC2X3, IFC4 and IFC4X3, and millimetres and feet.
 - The reference values match to 0.05 m², and floors that aren't listed keep their outline to the last byte.
 - Every polygon in the output is valid in Shapely.
 - `REAL-FILES.md` says what is new for the models that you ran, and no more than that.
