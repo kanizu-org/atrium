@@ -1,9 +1,9 @@
 ---
 id: A-21
 title: plasma reads IFC shapes that are stored as meshes, seen from above
-status: waiting
+status: done
 waits_on: A-15
-agent:
+agent: Antigravity, 2026-12-26T06:01:38Z
 ---
 
 # A-21: Read IFC meshes from above

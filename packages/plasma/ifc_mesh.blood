@@ -1,0 +1,973 @@
+namespace plasma
+
+// IFC 3D mesh outline reader (seen from above) for faceted breps, triangulated and polygonal
+// face sets, shell-based and face-based surface models, and mapped items (ISO 16739: IFC2X3,
+// IFC4, IFC4X3).
+//
+// Reads an already-parsed `StepFile` using `IfcTransform` from `ifc_place.blood` and returns
+// `IfcPolygon2D` pieces from `ifc_outline.blood`, without modifying `step.blood`, `lib.blood`,
+// `ifc_place.blood`, or `ifc_outline.blood`. All coordinates and `min_z` stay in the IFC file's
+// own project length unit, in the project geometry context's X/Y/Z axes.
+
+/// Maximum nesting depth for `IFCMAPPEDITEM` chains when unwrapping a `'Body'` mesh representation.
+pub const IFC_MESH_MAX_DEPTH: u64 = 32u64
+
+/// Non-upright projected faces and lowest height of an IFC mesh shape seen from above.
+///
+/// - `polygons`: projected 2D faces (`IfcPolygon2D` from `ifc_outline.blood`) in project X and Y,
+///   in the file's own length unit. Each ring is closed (`first == last`). Non-self-crossing faces
+///   have counter-clockwise `outer` and clockwise `holes`; slightly bent faces whose 2D projection
+///   crosses itself are preserved so a downstream polygon union (such as `marrow.union_areas`) can
+///   resolve them. Faces from floor and ceiling alike are included without trusting face winding.
+/// - `min_z`: lowest project Z coordinate over all 3D points actually used by at least one face
+///   (unused points in `IFCCARTESIANPOINTLIST3D` do not affect `min_z`), in the file's own length unit.
+@derive(Eq, Show)
+pub struct IfcMeshOutline {
+    pub polygons: Vec<IfcPolygon2D>
+    pub min_z: f64
+}
+
+/// What went wrong when extracting projected mesh faces from an IFC shape.
+@derive(Copy, Eq, Show)
+pub enum IfcMeshErrorKind {
+    /// `IFCPRODUCTDEFINITIONSHAPE` has no `'Body'` `IFCSHAPEREPRESENTATION` (or it has no items).
+    NoBodyRepresentation
+    /// A `'Body'` representation mixes a supported mesh item with another non-mesh item (such as
+    /// `IFCEXTRUDEDAREASOLID` or `IFCBOOLEANCLIPPINGRESULT`). `target_id` and `detail` name the
+    /// other record and its uppercase STEP entity name.
+    MixedShapeItem
+    /// An unsupported curved/boolean/non-mesh entity (`IFCADVANCEDBREP`, `IFCADVANCEDFACE`,
+    /// `IFCTRIANGULATEDIRREGULARNETWORK`, `IFCBOOLEANRESULT`, `IFCBOOLEANCLIPPINGRESULT`,
+    /// non-`IFCPOLYLOOP` face bound, or non-mesh-only `'Body'`). `target_id` and `detail` name
+    /// the record and its entity name.
+    UnsupportedEntity
+    /// A 1-based point index in `CoordIndex`, `InnerCoordIndices`, or `PnIndex` is `<= 0` or
+    /// exceeds the referenced list length.
+    IndexOutOfRange
+    /// A face loop (`IFCPOLYLOOP`, `IFCTRIANGULATEDFACESET` triple, `IFCINDEXEDPOLYGONALFACE`
+    /// outer or inner ring) has fewer than 3 points, or an `IFCFACE` has no bounds.
+    TooFewPoints
+    /// The mesh had no faces, or all faces were upright (zero coverage seen from above).
+    DegenerateMesh
+    /// An `IFCMAPPEDITEM` transform failed to resolve.
+    PlacementError
+    /// An `IFCMAPPEDITEM` chain looped back on itself or exceeded `IFC_MESH_MAX_DEPTH`.
+    Cycle
+    /// A `#id` reference does not point to any entity in the `StepFile`.
+    MissingRef
+    /// A `#id` reference points to an entity of the wrong IFC type or a complex multi-record entity.
+    WrongEntity
+    /// A record has fewer attributes than the IFC schema requires.
+    RecordTooShort
+    /// An attribute has the wrong STEP value kind, wrong coordinate count, or non-finite value.
+    UnexpectedValue
+}
+
+/// Error returned by `read_ifc_mesh_outline`.
+@derive(Eq, Show)
+pub struct IfcMeshError {
+    pub kind: IfcMeshErrorKind
+    /// STEP record number (`#id`) where the error occurred.
+    pub record_id: u64
+    /// Referenced or offending STEP record number (`#id`) when relevant, otherwise `.None`.
+    pub target_id: Option<u64>
+    /// Uppercase STEP entity name or short explanation.
+    pub detail: str
+}
+
+/// Reads an IFC mesh shape (`IFCPRODUCTDEFINITIONSHAPE` at `shape_id`, `'Body'` representation)
+/// seen from above, placed by `placement` (`IfcTransform` from `ifc_place.blood`).
+///
+/// Supports `IFCFACETEDBREP`, `IFCFACETEDBREPWITHVOIDS` (outer shell only; interior voids are
+/// omitted because they cannot be seen from above), `IFCTRIANGULATEDFACESET`,
+/// `IFCPOLYGONALFACESET` (with `IFCINDEXEDPOLYGONALFACE` and `IFCINDEXEDPOLYGONALFACEWITHVOIDS`),
+/// `IFCSHELLBASEDSURFACEMODEL`, and `IFCFACEBASEDSURFACEMODEL`, unwrapping `IFCMAPPEDITEM` via
+/// `read_ifc_mapped_item`.
+///
+/// - Coordinates and `min_z` are in project X/Y/Z in the file's own length unit.
+/// - Upright (vertical) faces are skipped; all non-upright faces (floor, ceiling, sloped) are
+///   returned regardless of face orientation so inverted or open meshes produce the same cover.
+/// - Slightly bent faces whose 2D projection crosses itself are passed through intact.
+/// - `min_z` is computed strictly over 3D points referenced by at least one face.
+/// - Mixing a mesh item with a non-mesh item in `'Body'` fails with `IfcMeshErrorKind.MixedShapeItem`
+///   naming the other record. Curved faces (`IFCADVANCEDBREP`, `IFCADVANCEDFACE`),
+///   `IFCTRIANGULATEDIRREGULARNETWORK`, and boolean cuts fail with `IfcMeshErrorKind.UnsupportedEntity`.
+pub fn read_ifc_mesh_outline(
+    file: StepFile,
+    shape_id: u64,
+    placement: IfcTransform,
+) -> IfcMeshOutline fails { IfcMeshError } {
+    let entity = file.find(shape_id) ?? {
+        fail ifc_mesh_ref_err(.MissingRef, shape_id, shape_id, "IFCPRODUCTDEFINITIONSHAPE")
+    }
+    if entity.records.len() != 1u64 || entity.records[0u64].name != "IFCPRODUCTDEFINITIONSHAPE" {
+        fail ifc_mesh_ref_err(.WrongEntity, shape_id, shape_id, ifc_mesh_entity_label(entity))
+    }
+    let rec = entity.records[0u64]
+    if rec.values.len() < 3u64 {
+        fail ifc_mesh_err(.RecordTooShort, shape_id, "IFCPRODUCTDEFINITIONSHAPE")
+    }
+    let rep_ids = ifc_mesh_expect_ref_list(rec.values[2u64], shape_id, "Representations")?
+
+    let body_reps: Vec<u64> = []
+    for rid in rep_ids {
+        let rep_ent = file.find(rid) ?? {
+            fail ifc_mesh_ref_err(.MissingRef, shape_id, rid, "Representations")
+        }
+        if rep_ent.records.len() != 1u64 || rep_ent.records[0u64].name != "IFCSHAPEREPRESENTATION" {
+            continue
+        }
+        let rrec = rep_ent.records[0u64]
+        if rrec.values.len() < 4u64 {
+            fail ifc_mesh_err(.RecordTooShort, rid, "IFCSHAPEREPRESENTATION")
+        }
+        if rrec.values[1u64] is .Text(ident) {
+            if ifc_mesh_eq_ascii_ci(ident, "body") {
+                body_reps.push(rid)
+            }
+        }
+    }
+
+    if body_reps.len() == 0u64 {
+        fail ifc_mesh_err(.NoBodyRepresentation, shape_id, "no Body representation")
+    }
+
+    // Unwrap all leaf items across the Body representation(s) so mixed mesh + non-mesh shapes
+    // are caught reliably regardless of item ordering.
+    let leaves: Vec<IfcMeshLeaf> = []
+    let visiting = Set.new<u64>()
+    for rid in body_reps {
+        let rep_ent = file.find(rid) ?? {
+            fail ifc_mesh_ref_err(.MissingRef, shape_id, rid, "Representations")
+        }
+        let rrec = rep_ent.records[0u64]
+        let item_ids = ifc_mesh_expect_ref_list(rrec.values[3u64], rid, "Items")?
+        for item_id in item_ids {
+            ifc_mesh_collect_leaves(file, item_id, rid, placement, mut leaves, mut visiting, 0u64)?
+        }
+    }
+
+    if leaves.len() == 0u64 {
+        fail ifc_mesh_err(.NoBodyRepresentation, shape_id, "Body representation has no items")
+    }
+
+    // Check for supported mesh items vs non-mesh / unsupported items.
+    let has_mesh = false
+    let first_non_mesh: Option<IfcMeshLeaf> = .None
+    for lf in leaves {
+        if ifc_mesh_is_supported_mesh_name(lf.entity_name) {
+            has_mesh = true
+        } else if first_non_mesh is .None {
+            first_non_mesh = .Some(lf.clone())
+        }
+    }
+
+    if has_mesh {
+        if first_non_mesh is .Some(other) {
+            fail ifc_mesh_ref_err(.MixedShapeItem, other.parent_rep_id, other.item_id, other.entity_name)
+        }
+    } else if first_non_mesh is .Some(other) {
+        fail ifc_mesh_ref_err(.UnsupportedEntity, other.item_id, other.item_id, other.entity_name)
+    }
+
+    let acc = IfcMeshAcc {
+        polygons: [],
+        has_z: false,
+        min_z: 0.0,
+    }
+
+    for lf in leaves {
+        ifc_mesh_read_leaf(file, lf.item_id, lf.transform, mut acc)?
+    }
+
+    if acc.polygons.len() == 0u64 || !acc.has_z {
+        fail ifc_mesh_err(.DegenerateMesh, shape_id, "mesh has no non-upright faces")
+    }
+
+    IfcMeshOutline {
+        polygons: acc.polygons,
+        min_z: acc.min_z,
+    }
+}
+
+// --- Private helpers (all prefixed with `ifc_mesh_` so parallel plasma jobs cannot clash) ---
+
+/// Relative perpendicularity tolerance below which a face's 2D XY projection is considered upright
+/// (collinear in XY, zero area seen from above). Unit-independent (`1e-9 * 2D span`).
+const IFC_MESH_UPRIGHT_REL_TOL: f64 = 1.0e-9
+const IFC_MESH_POINT_EPS: f64 = 1.0e-12
+
+@derive(Eq)
+priv struct IfcMeshLeaf {
+    item_id: u64
+    parent_rep_id: u64
+    entity_name: str
+    transform: IfcTransform
+}
+
+priv struct IfcMeshAcc {
+    polygons: Vec<IfcPolygon2D>
+    has_z: bool
+    min_z: f64
+}
+
+priv fn ifc_mesh_err(kind: IfcMeshErrorKind, record_id: u64, detail: str) -> IfcMeshError {
+    IfcMeshError { kind, record_id, target_id: .None, detail: detail.clone() }
+}
+
+priv fn ifc_mesh_ref_err(kind: IfcMeshErrorKind, record_id: u64, target_id: u64, detail: str) -> IfcMeshError {
+    IfcMeshError { kind, record_id, target_id: .Some(target_id), detail: detail.clone() }
+}
+
+priv fn ifc_mesh_from_place_err(e: IfcPlaceError) -> IfcMeshError {
+    IfcMeshError {
+        kind: .PlacementError,
+        record_id: e.record_id,
+        target_id: e.target_id,
+        detail: e.detail.clone(),
+    }
+}
+
+priv fn ifc_mesh_entity_label(entity: StepEntity) -> str {
+    if entity.records.len() == 1u64 {
+        entity.records[0u64].name.clone()
+    } else {
+        "complex entity"
+    }
+}
+
+priv fn ifc_mesh_eq_ascii_ci(a: str, lower_target: str) -> bool {
+    if a.len() != lower_target.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        if la != lower_target.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ifc_mesh_is_supported_mesh_name(name: str) -> bool {
+    name == "IFCFACETEDBREP"
+        || name == "IFCFACETEDBREPWITHVOIDS"
+        || name == "IFCTRIANGULATEDFACESET"
+        || name == "IFCPOLYGONALFACESET"
+        || name == "IFCSHELLBASEDSURFACEMODEL"
+        || name == "IFCFACEBASEDSURFACEMODEL"
+}
+
+priv fn ifc_mesh_expect_ref(val: StepValue, record_id: u64, attr: str) -> u64 fails { IfcMeshError } {
+    match val {
+        StepValue.Ref(id) => id,
+        StepValue.Typed { value, .. } => ifc_mesh_expect_ref(value.view_of()[0u64], record_id, attr)?,
+        _ => fail ifc_mesh_err(.UnexpectedValue, record_id, "expected #id for ${attr}"),
+    }
+}
+
+priv fn ifc_mesh_expect_ref_list(val: StepValue, record_id: u64, attr: str) -> Vec<u64> fails { IfcMeshError } {
+    match val {
+        StepValue.List(items) => {
+            let out = Vec.with_capacity<u64>(items.len())
+            for it in items {
+                out.push(ifc_mesh_expect_ref(it, record_id, attr)?)
+            }
+            out
+        }
+        StepValue.Typed { value, .. } => ifc_mesh_expect_ref_list(value.view_of()[0u64], record_id, attr)?,
+        _ => fail ifc_mesh_err(.UnexpectedValue, record_id, "expected list of #id for ${attr}"),
+    }
+}
+
+priv fn ifc_mesh_expect_f64(val: StepValue, record_id: u64, attr: str) -> f64 fails { IfcMeshError } {
+    let x = match val {
+        StepValue.Real(r) => r,
+        StepValue.Integer(i) => i.to_f64(),
+        StepValue.Typed { value, .. } => return ifc_mesh_expect_f64(value.view_of()[0u64], record_id, attr)?,
+        _ => fail ifc_mesh_err(.UnexpectedValue, record_id, "expected number for ${attr}"),
+    }
+    if !x.is_finite() {
+        fail ifc_mesh_err(.UnexpectedValue, record_id, "non-finite number for ${attr}")
+    }
+    x
+}
+
+priv fn ifc_mesh_expect_i64(val: StepValue, record_id: u64, attr: str) -> i64 fails { IfcMeshError } {
+    match val {
+        StepValue.Integer(i) => i,
+        StepValue.Typed { value, .. } => ifc_mesh_expect_i64(value.view_of()[0u64], record_id, attr)?,
+        _ => fail ifc_mesh_err(.UnexpectedValue, record_id, "expected integer for ${attr}"),
+    }
+}
+
+priv fn ifc_mesh_expect_bool_enum(val: StepValue, record_id: u64, attr: str) -> bool fails { IfcMeshError } {
+    match val {
+        StepValue.Enum(s) => {
+            if s == "T" {
+                true
+            } else if s == "F" {
+                false
+            } else {
+                fail ifc_mesh_err(.UnexpectedValue, record_id, "expected .T. or .F. for ${attr}")
+            }
+        }
+        StepValue.Typed { value, .. } => ifc_mesh_expect_bool_enum(value.view_of()[0u64], record_id, attr)?,
+        _ => fail ifc_mesh_err(.UnexpectedValue, record_id, "expected boolean enum for ${attr}"),
+    }
+}
+
+priv fn ifc_mesh_expect_index_list(val: StepValue, record_id: u64, attr: str) -> Vec<i64> fails { IfcMeshError } {
+    match val {
+        StepValue.List(items) => {
+            let out = Vec.with_capacity<i64>(items.len())
+            for it in items {
+                out.push(ifc_mesh_expect_i64(it, record_id, attr)?)
+            }
+            out
+        }
+        StepValue.Typed { value, .. } => ifc_mesh_expect_index_list(value.view_of()[0u64], record_id, attr)?,
+        _ => fail ifc_mesh_err(.UnexpectedValue, record_id, "expected integer list for ${attr}"),
+    }
+}
+
+priv fn ifc_mesh_expect_index_matrix(val: StepValue, record_id: u64, attr: str) -> Vec<Vec<i64>> fails { IfcMeshError } {
+    match val {
+        StepValue.List(rows) => {
+            let out = Vec.with_capacity<Vec<i64>>(rows.len())
+            for r in rows {
+                out.push(ifc_mesh_expect_index_list(r, record_id, attr)?)
+            }
+            out
+        }
+        StepValue.Typed { value, .. } => ifc_mesh_expect_index_matrix(value.view_of()[0u64], record_id, attr)?,
+        _ => fail ifc_mesh_err(.UnexpectedValue, record_id, "expected list of index lists for ${attr}"),
+    }
+}
+
+priv fn ifc_mesh_expect_vec3(val: StepValue, record_id: u64, attr: str) -> IfcVec3 fails { IfcMeshError } {
+    match val {
+        StepValue.List(coords) => {
+            if coords.len() != 3u64 {
+                fail ifc_mesh_err(.UnexpectedValue, record_id, "${attr} must have 3 coordinates")
+            }
+            let x = ifc_mesh_expect_f64(coords[0u64], record_id, "x")?
+            let y = ifc_mesh_expect_f64(coords[1u64], record_id, "y")?
+            let z = ifc_mesh_expect_f64(coords[2u64], record_id, "z")?
+            IfcVec3 { x, y, z }
+        }
+        StepValue.Typed { value, .. } => ifc_mesh_expect_vec3(value.view_of()[0u64], record_id, attr)?,
+        _ => fail ifc_mesh_err(.UnexpectedValue, record_id, "expected 3D coordinate list for ${attr}"),
+    }
+}
+
+priv fn ifc_mesh_expect_vec3_list(
+    val: StepValue,
+    record_id: u64,
+    transform: IfcTransform,
+) -> Vec<IfcVec3> fails { IfcMeshError } {
+    match val {
+        StepValue.List(rows) => {
+            let out = Vec.with_capacity<IfcVec3>(rows.len())
+            for row in rows {
+                let raw = ifc_mesh_expect_vec3(row, record_id, "CoordList point")?
+                let p = transform.apply_point(raw)
+                if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+                    fail ifc_mesh_err(.UnexpectedValue, record_id, "non-finite transformed point")
+                }
+                out.push(p)
+            }
+            out
+        }
+        StepValue.Typed { value, .. } => ifc_mesh_expect_vec3_list(value.view_of()[0u64], record_id, transform)?,
+        _ => fail ifc_mesh_err(.UnexpectedValue, record_id, "expected CoordList in IFCCARTESIANPOINTLIST3D"),
+    }
+}
+
+priv fn ifc_mesh_find_single(
+    file: StepFile,
+    parent_id: u64,
+    target_id: u64,
+    context: str,
+) -> view StepRecord from { file } fails { IfcMeshError } {
+    let ent = file.find(target_id) ?? {
+        fail ifc_mesh_ref_err(.MissingRef, parent_id, target_id, context)
+    }
+    if ent.records.len() != 1u64 {
+        fail ifc_mesh_ref_err(.WrongEntity, parent_id, target_id, "complex entity")
+    }
+    ent.records[0u64]
+}
+
+priv fn ifc_mesh_record_z(mut acc: IfcMeshAcc, z: f64) {
+    if !acc.has_z || z < acc.min_z {
+        acc.min_z = z
+        acc.has_z = true
+    }
+}
+
+priv fn ifc_mesh_collect_leaves(
+    file: StepFile,
+    item_id: u64,
+    parent_rep_id: u64,
+    cur_t: IfcTransform,
+    mut leaves: Vec<IfcMeshLeaf>,
+    mut visiting: Set<u64>,
+    depth: u64,
+) -> () fails { IfcMeshError } {
+    if depth > IFC_MESH_MAX_DEPTH {
+        fail ifc_mesh_ref_err(.Cycle, parent_rep_id, item_id, "IFCMAPPEDITEM depth exceeded")
+    }
+    if visiting.contains(item_id) {
+        fail ifc_mesh_ref_err(.Cycle, parent_rep_id, item_id, "IFCMAPPEDITEM cycle")
+    }
+    let rec = ifc_mesh_find_single(file, parent_rep_id, item_id, "Items")?
+    if rec.name == "IFCMAPPEDITEM" {
+        let _ = visiting.insert(item_id)
+        let mapped = match try read_ifc_mapped_item(file, item_id) {
+            .Ok(m) => m,
+            .Err(e) => {
+                let _ = visiting.remove(item_id)
+                fail ifc_mesh_from_place_err(e)
+            }
+        }
+        let child_t = mapped.transform.then(cur_t)
+        let mrec = match try ifc_mesh_find_single(file, item_id, mapped.mapped_representation_id, "MappedRepresentation") {
+            .Ok(r) => r,
+            .Err(e) => {
+                let _ = visiting.remove(item_id)
+                fail e
+            }
+        }
+        if mrec.name != "IFCSHAPEREPRESENTATION" {
+            let _ = visiting.remove(item_id)
+            fail ifc_mesh_ref_err(.WrongEntity, item_id, mapped.mapped_representation_id, mrec.name)
+        }
+        if mrec.values.len() < 4u64 {
+            let _ = visiting.remove(item_id)
+            fail ifc_mesh_err(.RecordTooShort, mapped.mapped_representation_id, "IFCSHAPEREPRESENTATION")
+        }
+        let sub_ids = match try ifc_mesh_expect_ref_list(mrec.values[3u64], mapped.mapped_representation_id, "Items") {
+            .Ok(ids) => ids,
+            .Err(e) => {
+                let _ = visiting.remove(item_id)
+                fail e
+            }
+        }
+        for sid in sub_ids {
+            match try ifc_mesh_collect_leaves(
+                file,
+                sid,
+                mapped.mapped_representation_id,
+                child_t,
+                mut leaves,
+                mut visiting,
+                depth + 1u64,
+            ) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    let _ = visiting.remove(item_id)
+                    fail e
+                }
+            }
+        }
+        let _ = visiting.remove(item_id)
+        return
+    }
+
+    leaves.push(IfcMeshLeaf {
+        item_id,
+        parent_rep_id,
+        entity_name: rec.name.clone(),
+        transform: cur_t.clone(),
+    })
+}
+
+priv fn ifc_mesh_read_leaf(
+    file: StepFile,
+    item_id: u64,
+    transform: IfcTransform,
+    mut acc: IfcMeshAcc,
+) -> () fails { IfcMeshError } {
+    let rec = ifc_mesh_find_single(file, item_id, item_id, "mesh item")?
+    if rec.name == "IFCFACETEDBREP" {
+        if rec.values.len() < 1u64 {
+            fail ifc_mesh_err(.RecordTooShort, item_id, "IFCFACETEDBREP")
+        }
+        let outer_id = ifc_mesh_expect_ref(rec.values[0u64], item_id, "Outer")?
+        ifc_mesh_read_shell(file, item_id, outer_id, true, false, transform, mut acc)?
+    } else if rec.name == "IFCFACETEDBREPWITHVOIDS" {
+        if rec.values.len() < 2u64 {
+            fail ifc_mesh_err(.RecordTooShort, item_id, "IFCFACETEDBREPWITHVOIDS")
+        }
+        // Only Outer (position 1) is projected; Voids (position 2) are interior cavities not visible from above.
+        let outer_id = ifc_mesh_expect_ref(rec.values[0u64], item_id, "Outer")?
+        ifc_mesh_read_shell(file, item_id, outer_id, true, false, transform, mut acc)?
+    } else if rec.name == "IFCSHELLBASEDSURFACEMODEL" {
+        if rec.values.len() < 1u64 {
+            fail ifc_mesh_err(.RecordTooShort, item_id, "IFCSHELLBASEDSURFACEMODEL")
+        }
+        let shell_ids = ifc_mesh_expect_ref_list(rec.values[0u64], item_id, "SbsmBoundary")?
+        for sid in shell_ids {
+            ifc_mesh_read_shell(file, item_id, sid, false, false, transform, mut acc)?
+        }
+    } else if rec.name == "IFCFACEBASEDSURFACEMODEL" {
+        if rec.values.len() < 1u64 {
+            fail ifc_mesh_err(.RecordTooShort, item_id, "IFCFACEBASEDSURFACEMODEL")
+        }
+        let fset_ids = ifc_mesh_expect_ref_list(rec.values[0u64], item_id, "FbsmFaces")?
+        for fid in fset_ids {
+            ifc_mesh_read_shell(file, item_id, fid, false, true, transform, mut acc)?
+        }
+    } else if rec.name == "IFCTRIANGULATEDFACESET" {
+        ifc_mesh_read_triangulated_face_set(file, item_id, rec, transform, mut acc)?
+    } else if rec.name == "IFCPOLYGONALFACESET" {
+        ifc_mesh_read_polygonal_face_set(file, item_id, rec, transform, mut acc)?
+    } else {
+        fail ifc_mesh_ref_err(.UnsupportedEntity, item_id, item_id, rec.name)
+    }
+}
+
+priv fn ifc_mesh_read_shell(
+    file: StepFile,
+    parent_id: u64,
+    shell_id: u64,
+    require_closed: bool,
+    allow_connected_face_set: bool,
+    transform: IfcTransform,
+    mut acc: IfcMeshAcc,
+) -> () fails { IfcMeshError } {
+    let rec = ifc_mesh_find_single(file, parent_id, shell_id, "shell")?
+    let ok_name = if require_closed {
+        rec.name == "IFCCLOSEDSHELL"
+    } else if allow_connected_face_set {
+        rec.name == "IFCCONNECTEDFACESET" || rec.name == "IFCCLOSEDSHELL" || rec.name == "IFCOPENSHELL"
+    } else {
+        rec.name == "IFCCLOSEDSHELL" || rec.name == "IFCOPENSHELL"
+    }
+    if !ok_name {
+        fail ifc_mesh_ref_err(.WrongEntity, parent_id, shell_id, rec.name)
+    }
+    if rec.values.len() < 1u64 {
+        fail ifc_mesh_err(.RecordTooShort, shell_id, rec.name)
+    }
+    let face_ids = ifc_mesh_expect_ref_list(rec.values[0u64], shell_id, "CfsFaces")?
+    for fid in face_ids {
+        ifc_mesh_read_face(file, shell_id, fid, transform, mut acc)?
+    }
+}
+
+priv fn ifc_mesh_read_cartesian_point_3d(
+    file: StepFile,
+    parent_id: u64,
+    pt_id: u64,
+) -> IfcVec3 fails { IfcMeshError } {
+    let rec = ifc_mesh_find_single(file, parent_id, pt_id, "IFCCARTESIANPOINT")?
+    if rec.name != "IFCCARTESIANPOINT" {
+        fail ifc_mesh_ref_err(.WrongEntity, parent_id, pt_id, rec.name)
+    }
+    if rec.values.len() < 1u64 {
+        fail ifc_mesh_err(.RecordTooShort, pt_id, "IFCCARTESIANPOINT")
+    }
+    ifc_mesh_expect_vec3(rec.values[0u64], pt_id, "IFCCARTESIANPOINT")?
+}
+
+priv fn ifc_mesh_read_polyloop(
+    file: StepFile,
+    bound_id: u64,
+    loop_id: u64,
+    transform: IfcTransform,
+    mut acc: IfcMeshAcc,
+) -> Vec<IfcPoint2D> fails { IfcMeshError } {
+    let rec = ifc_mesh_find_single(file, bound_id, loop_id, "Bound")?
+    if rec.name != "IFCPOLYLOOP" {
+        fail ifc_mesh_ref_err(.UnsupportedEntity, bound_id, loop_id, rec.name)
+    }
+    if rec.values.len() < 1u64 {
+        fail ifc_mesh_err(.RecordTooShort, loop_id, "IFCPOLYLOOP")
+    }
+    let pt_ids = ifc_mesh_expect_ref_list(rec.values[0u64], loop_id, "Polygon")?
+    if pt_ids.len() < 3u64 {
+        fail ifc_mesh_err(.TooFewPoints, loop_id, "IFCPOLYLOOP has fewer than 3 points")
+    }
+    let pts = Vec.with_capacity<IfcPoint2D>(pt_ids.len())
+    let first_p3 = IfcVec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let last_p3 = IfcVec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let idx_i = 0u64
+    for pid in pt_ids {
+        let p3 = transform.apply_point(ifc_mesh_read_cartesian_point_3d(file, loop_id, pid)?)
+        if !p3.x.is_finite() || !p3.y.is_finite() || !p3.z.is_finite() {
+            fail ifc_mesh_err(.UnexpectedValue, loop_id, "non-finite transformed point")
+        }
+        if idx_i == 0u64 {
+            first_p3 = p3
+        }
+        last_p3 = p3
+        idx_i += 1u64
+        ifc_mesh_record_z(mut acc, p3.z)
+        pts.push(IfcPoint2D { x: p3.x, y: p3.y })
+    }
+    // Strip a trailing 3D duplicate of the first point if the file repeated it.
+    if pts.len() >= 2u64 && ifc_mesh_vec3_same(first_p3, last_p3) {
+        match try pts.pop() {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    if pts.len() < 3u64 {
+        fail ifc_mesh_err(.TooFewPoints, loop_id, "IFCPOLYLOOP has fewer than 3 distinct points")
+    }
+    pts
+}
+
+priv fn ifc_mesh_read_face(
+    file: StepFile,
+    shell_id: u64,
+    face_id: u64,
+    transform: IfcTransform,
+    mut acc: IfcMeshAcc,
+) -> () fails { IfcMeshError } {
+    let rec = ifc_mesh_find_single(file, shell_id, face_id, "CfsFaces")?
+    if rec.name == "IFCADVANCEDFACE" {
+        fail ifc_mesh_ref_err(.UnsupportedEntity, face_id, face_id, "IFCADVANCEDFACE")
+    }
+    if rec.name != "IFCFACE" {
+        fail ifc_mesh_ref_err(.WrongEntity, shell_id, face_id, rec.name)
+    }
+    if rec.values.len() < 1u64 {
+        fail ifc_mesh_err(.RecordTooShort, face_id, "IFCFACE")
+    }
+    let bound_ids = ifc_mesh_expect_ref_list(rec.values[0u64], face_id, "Bounds")?
+    if bound_ids.len() == 0u64 {
+        fail ifc_mesh_err(.TooFewPoints, face_id, "IFCFACE has no bounds")
+    }
+
+    let outer_ring: Option<Vec<IfcPoint2D>> = .None
+    let inner_rings: Vec<Vec<IfcPoint2D>> = []
+    for bid in bound_ids {
+        let brec = ifc_mesh_find_single(file, face_id, bid, "Bounds")?
+        let is_outer = if brec.name == "IFCFACEOUTERBOUND" {
+            true
+        } else if brec.name == "IFCFACEBOUND" {
+            false
+        } else {
+            fail ifc_mesh_ref_err(.WrongEntity, face_id, bid, brec.name)
+        }
+        if brec.values.len() < 2u64 {
+            fail ifc_mesh_err(.RecordTooShort, bid, brec.name)
+        }
+        let loop_id = ifc_mesh_expect_ref(brec.values[0u64], bid, "Bound")?
+        // Validate Orientation (.T. / .F.) per schema, but do not trust it for 2D winding.
+        let _ = ifc_mesh_expect_bool_enum(brec.values[1u64], bid, "Orientation")?
+        let ring = ifc_mesh_read_polyloop(file, bid, loop_id, transform, mut acc)?
+        if is_outer {
+            if outer_ring is .Some(_) {
+                fail ifc_mesh_err(.UnexpectedValue, face_id, "IFCFACE has multiple IFCFACEOUTERBOUND records")
+            }
+            outer_ring = .Some(move ring)
+        } else {
+            inner_rings.push(move ring)
+        }
+    }
+
+    match outer_ring {
+        .Some(outer) => ifc_mesh_emit_face(move outer, move inner_rings, mut acc),
+        .None => {
+            // Valid IFC files sometimes omit IFCFACEOUTERBOUND and use IFCFACEBOUND only.
+            // Pick the bound with the largest absolute 2D area as the outer ring.
+            let best_idx = 0u64
+            let best_area = -1.0
+            for i in 0u64..inner_rings.len() {
+                let a = ifc_mesh_signed_area(inner_rings[i].view_of()).abs()
+                if a > best_area {
+                    best_area = a
+                    best_idx = i
+                }
+            }
+            let outer: Vec<IfcPoint2D> = []
+            let holes: Vec<Vec<IfcPoint2D>> = []
+            for i in 0u64..inner_rings.len() {
+                if i == best_idx {
+                    outer = inner_rings[i].clone()
+                } else {
+                    holes.push(inner_rings[i].clone())
+                }
+            }
+            ifc_mesh_emit_face(move outer, move holes, mut acc)
+        }
+    }
+}
+
+priv fn ifc_mesh_read_point_list_3d(
+    file: StepFile,
+    parent_id: u64,
+    list_id: u64,
+    transform: IfcTransform,
+) -> Vec<IfcVec3> fails { IfcMeshError } {
+    let rec = ifc_mesh_find_single(file, parent_id, list_id, "Coordinates")?
+    if rec.name != "IFCCARTESIANPOINTLIST3D" {
+        fail ifc_mesh_ref_err(.WrongEntity, parent_id, list_id, rec.name)
+    }
+    if rec.values.len() < 1u64 {
+        fail ifc_mesh_err(.RecordTooShort, list_id, "IFCCARTESIANPOINTLIST3D")
+    }
+    ifc_mesh_expect_vec3_list(rec.values[0u64], list_id, transform)?
+}
+
+priv fn ifc_mesh_read_optional_pn_index(
+    rec: StepRecord,
+    pos: u64,
+    record_id: u64,
+) -> Option<Vec<i64>> fails { IfcMeshError } {
+    if rec.values.len() <= pos {
+        return .None
+    }
+    match rec.values[pos] {
+        StepValue.Null | StepValue.Derived => .None,
+        _ => .Some(ifc_mesh_expect_index_list(rec.values[pos], record_id, "PnIndex")?),
+    }
+}
+
+priv fn ifc_mesh_lookup_point(
+    raw_idx: i64,
+    coords: [IfcVec3],
+    pn_index: Option<Vec<i64>>,
+    record_id: u64,
+) -> IfcVec3 fails { IfcMeshError } {
+    let coord_1based = match pn_index {
+        .None => raw_idx,
+        .Some(pn) => {
+            if raw_idx < 1i64 || raw_idx.to_u64() > pn.len() {
+                fail ifc_mesh_err(.IndexOutOfRange, record_id, "index ${raw_idx} out of PnIndex bounds (1..=${pn.len()})")
+            }
+            pn[raw_idx.to_u64() - 1u64]
+        }
+    }
+    if coord_1based < 1i64 || coord_1based.to_u64() > coords.len() {
+        fail ifc_mesh_err(.IndexOutOfRange, record_id, "point index ${coord_1based} out of CoordList bounds (1..=${coords.len()})")
+    }
+    coords[coord_1based.to_u64() - 1u64]
+}
+
+priv fn ifc_mesh_resolve_index_ring(
+    indices: [i64],
+    coords: [IfcVec3],
+    pn_index: Option<Vec<i64>>,
+    record_id: u64,
+    mut acc: IfcMeshAcc,
+) -> Vec<IfcPoint2D> fails { IfcMeshError } {
+    if indices.len() < 3u64 {
+        fail ifc_mesh_err(.TooFewPoints, record_id, "face ring has fewer than 3 indices")
+    }
+    let pts = Vec.with_capacity<IfcPoint2D>(indices.len())
+    let first_p3 = IfcVec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let last_p3 = IfcVec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let idx_i = 0u64
+    for idx in indices {
+        let p = ifc_mesh_lookup_point(idx, coords, pn_index, record_id)?
+        if idx_i == 0u64 {
+            first_p3 = p
+        }
+        last_p3 = p
+        idx_i += 1u64
+        ifc_mesh_record_z(mut acc, p.z)
+        pts.push(IfcPoint2D { x: p.x, y: p.y })
+    }
+    if pts.len() >= 2u64 && ifc_mesh_vec3_same(first_p3, last_p3) {
+        match try pts.pop() {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    if pts.len() < 3u64 {
+        fail ifc_mesh_err(.TooFewPoints, record_id, "face ring has fewer than 3 distinct points")
+    }
+    pts
+}
+
+priv fn ifc_mesh_read_triangulated_face_set(
+    file: StepFile,
+    item_id: u64,
+    rec: StepRecord,
+    transform: IfcTransform,
+    mut acc: IfcMeshAcc,
+) -> () fails { IfcMeshError } {
+    // 1 Coordinates, 2 Normals, 3 Closed, 4 CoordIndex, 5 PnIndex (optional)
+    if rec.values.len() < 4u64 {
+        fail ifc_mesh_err(.RecordTooShort, item_id, "IFCTRIANGULATEDFACESET")
+    }
+    let coords_id = ifc_mesh_expect_ref(rec.values[0u64], item_id, "Coordinates")?
+    let coords = ifc_mesh_read_point_list_3d(file, item_id, coords_id, transform)?
+    let pn_index = ifc_mesh_read_optional_pn_index(rec, 4u64, item_id)?
+    let tris = ifc_mesh_expect_index_matrix(rec.values[3u64], item_id, "CoordIndex")?
+
+    for idxs in tris {
+        if idxs.len() < 3u64 {
+            fail ifc_mesh_err(.TooFewPoints, item_id, "triangle in CoordIndex has fewer than 3 indices")
+        }
+        if idxs.len() != 3u64 {
+            fail ifc_mesh_err(.UnexpectedValue, item_id, "triangle in CoordIndex must have 3 indices")
+        }
+        let ring = ifc_mesh_resolve_index_ring(idxs.view_of(), coords.view_of(), pn_index, item_id, mut acc)?
+        ifc_mesh_emit_face(move ring, [], mut acc)
+    }
+}
+
+priv fn ifc_mesh_read_polygonal_face_set(
+    file: StepFile,
+    item_id: u64,
+    rec: StepRecord,
+    transform: IfcTransform,
+    mut acc: IfcMeshAcc,
+) -> () fails { IfcMeshError } {
+    // 1 Coordinates, 2 Closed, 3 Faces, 4 PnIndex (optional)
+    if rec.values.len() < 3u64 {
+        fail ifc_mesh_err(.RecordTooShort, item_id, "IFCPOLYGONALFACESET")
+    }
+    let coords_id = ifc_mesh_expect_ref(rec.values[0u64], item_id, "Coordinates")?
+    let coords = ifc_mesh_read_point_list_3d(file, item_id, coords_id, transform)?
+    let face_ids = ifc_mesh_expect_ref_list(rec.values[2u64], item_id, "Faces")?
+    let pn_index = ifc_mesh_read_optional_pn_index(rec, 3u64, item_id)?
+
+    for fid in face_ids {
+        let frec = ifc_mesh_find_single(file, item_id, fid, "Faces")?
+        if frec.name == "IFCINDEXEDPOLYGONALFACE" {
+            if frec.values.len() < 1u64 {
+                fail ifc_mesh_err(.RecordTooShort, fid, "IFCINDEXEDPOLYGONALFACE")
+            }
+            let outer_idxs = ifc_mesh_expect_index_list(frec.values[0u64], fid, "CoordIndex")?
+            let outer = ifc_mesh_resolve_index_ring(outer_idxs.view_of(), coords.view_of(), pn_index, fid, mut acc)?
+            ifc_mesh_emit_face(move outer, [], mut acc)
+        } else if frec.name == "IFCINDEXEDPOLYGONALFACEWITHVOIDS" {
+            if frec.values.len() < 2u64 {
+                fail ifc_mesh_err(.RecordTooShort, fid, "IFCINDEXEDPOLYGONALFACEWITHVOIDS")
+            }
+            let outer_idxs = ifc_mesh_expect_index_list(frec.values[0u64], fid, "CoordIndex")?
+            let outer = ifc_mesh_resolve_index_ring(outer_idxs.view_of(), coords.view_of(), pn_index, fid, mut acc)?
+            let inner_lists = ifc_mesh_expect_index_matrix(frec.values[1u64], fid, "InnerCoordIndices")?
+            let holes = Vec.with_capacity<Vec<IfcPoint2D>>(inner_lists.len())
+            for inner_idxs in inner_lists {
+                let hole = ifc_mesh_resolve_index_ring(inner_idxs.view_of(), coords.view_of(), pn_index, fid, mut acc)?
+                holes.push(move hole)
+            }
+            ifc_mesh_emit_face(move outer, move holes, mut acc)
+        } else {
+            fail ifc_mesh_ref_err(.WrongEntity, item_id, fid, frec.name)
+        }
+    }
+}
+
+priv fn ifc_mesh_vec3_same(a: IfcVec3, b: IfcVec3) -> bool {
+    (a.x - b.x).abs() <= IFC_MESH_POINT_EPS
+        && (a.y - b.y).abs() <= IFC_MESH_POINT_EPS
+        && (a.z - b.z).abs() <= IFC_MESH_POINT_EPS
+}
+
+priv fn ifc_mesh_signed_area(pts: [IfcPoint2D]) -> f64 {
+    let n = pts.len()
+    if n < 3u64 {
+        return 0.0
+    }
+    let ox = pts[0u64].x
+    let oy = pts[0u64].y
+    let sum = 0.0
+    for i in 0u64..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        sum += (a.x - ox) * (b.y - oy) - (b.x - ox) * (a.y - oy)
+    }
+    sum * 0.5
+}
+
+/// Returns `true` iff all 2D points lie on a single line (an upright/vertical face in 3D, covering
+/// zero area when seen from above). A slightly bent bowtie face whose vertices are NOT collinear
+/// returns `false` even if its signed area happens to cancel to zero.
+priv fn ifc_mesh_is_upright_ring(pts: [IfcPoint2D]) -> bool {
+    let n = pts.len()
+    if n < 3u64 {
+        return true
+    }
+    let min_x = pts[0u64].x
+    let max_x = min_x
+    let min_y = pts[0u64].y
+    let max_y = min_y
+    for p in pts {
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+    }
+    let sx = max_x - min_x
+    let sy = max_y - min_y
+    let span = if sx > sy { sx } else { sy }
+    if span <= IFC_MESH_POINT_EPS {
+        return true
+    }
+
+    // Pick the vertex farthest from pts[0] to establish a well-conditioned baseline.
+    let p0 = pts[0u64]
+    let best_d2 = 0.0
+    let far = p0
+    for i in 1u64..n {
+        let dx = pts[i].x - p0.x
+        let dy = pts[i].y - p0.y
+        let d2 = dx * dx + dy * dy
+        if d2 > best_d2 {
+            best_d2 = d2
+            far = pts[i]
+        }
+    }
+    let base_len = best_d2.sqrt()
+    if base_len <= IFC_MESH_POINT_EPS {
+        return true
+    }
+    let bx = far.x - p0.x
+    let by = far.y - p0.y
+    let max_perp = 0.0
+    for i in 1u64..n {
+        let perp = ((pts[i].x - p0.x) * by - (pts[i].y - p0.y) * bx).abs() / base_len
+        if perp > max_perp {
+            max_perp = perp
+        }
+    }
+    max_perp <= IFC_MESH_UPRIGHT_REL_TOL * span
+}
+
+priv fn ifc_mesh_close_oriented_ring(move pts: Vec<IfcPoint2D>, want_ccw: bool) -> Vec<IfcPoint2D> {
+    let area = ifc_mesh_signed_area(pts.view_of())
+    let need_rev = if want_ccw { area < 0.0 } else { area > 0.0 }
+    let n = pts.len()
+    let out = Vec.with_capacity<IfcPoint2D>(n + 1u64)
+    if need_rev {
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            out.push(pts[i])
+        }
+    } else {
+        for p in pts {
+            out.push(p)
+        }
+    }
+    out.push(out[0u64])
+    out
+}
+
+priv fn ifc_mesh_emit_face(
+    move outer: Vec<IfcPoint2D>,
+    move raw_holes: Vec<Vec<IfcPoint2D>>,
+    mut acc: IfcMeshAcc,
+) {
+    if ifc_mesh_is_upright_ring(outer.view_of()) {
+        return
+    }
+    let closed_outer = ifc_mesh_close_oriented_ring(move outer, true)
+    let holes: Vec<Vec<IfcPoint2D>> = []
+    for h in raw_holes {
+        if !ifc_mesh_is_upright_ring(h.view_of()) {
+            holes.push(ifc_mesh_close_oriented_ring(h.clone(), false))
+        }
+    }
+    acc.polygons.push(IfcPolygon2D { outer: closed_outer, holes })
+}
