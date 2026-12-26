@@ -708,6 +708,13 @@ priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { C
         let uname = u.name ?? "<unnamed>"
         std.sys.Stdio.eprintln("  not used for its floor: ${u.entity_name} #${u.id} ${u.global_id} (${uname}): ${u.reason}")
     }
+
+    // Freeing all records at once makes a list of them first, and memory peaks there. One by one, it
+    // doesn't.
+    let entities = step.entities
+    for entity in move entities {
+        let _ = move entity
+    }
 }
 
 /// Reads the text of `--crs` and makes its grid.

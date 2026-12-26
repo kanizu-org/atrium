@@ -49,18 +49,10 @@ pub struct StepFile {
     pub header: Vec<StepRecord>
     /// The numbered records of all data sections, in file order.
     pub entities: Vec<StepEntity>
-    priv index: Vec<StepIndex>
-}
-
-// Where to find a record number. The list is sorted by number instead of hashed, because a file
-// from a stranger could hold numbers chosen to fall together in a `Map`.
-@derive(Copy)
-priv struct StepIndex {
-    id: u64
-    // Position in `entities`.
-    entity: u64
-    // Position of its `#` in the file.
-    at: u64
+    // Positions in `entities` by rising record number, or empty if the numbers rise in the file
+    // itself, as they often do. Sorted instead of hashed, because a file from a stranger could hold
+    // numbers chosen to fall together in a `Map`.
+    priv order: Vec<u64>
 }
 
 /// What is wrong with a STEP file.
@@ -93,16 +85,18 @@ pub struct StepError {
 /// It reads records and values and knows nothing of what they mean. The input is not trusted:
 /// anything that isn't a STEP file is an error that says where.
 pub fn read_step(bytes: [u8]) -> StepFile fails { StepError } {
-    let file = StepFile { header: [], entities: [], index: [] }
+    let file = StepFile { header: [], entities: [], order: [] }
+    let marks: Vec<u64> = []
     let wrong: Option<StepError> = .None
     try {
-        read_sections(bytes, mut file)?
+        read_sections(bytes, mut file, mut marks)?
     } catch {
         error => wrong = .Some(error),
     }
     // Only now can a number that was used twice show up. It stands before whatever else is wrong.
-    if sort_index(mut file.index) is .Some(at) {
-        fail StepError { kind: .DuplicateId, at }
+    file.order = order_by_id(file.entities.view_of())
+    if first_repeated(file) is .Some(entity) {
+        fail StepError { kind: .DuplicateId, at: start_of_record(bytes, marks, entity)? }
     }
     if wrong is .Some(error) {
         fail error
@@ -110,19 +104,54 @@ pub fn read_step(bytes: [u8]) -> StepFile fails { StepError } {
     file
 }
 
-// Sorts by number and answers where the first repeated number of the file stands.
-priv fn sort_index(mut index: Vec<StepIndex>) -> Option<u64> {
-    index.sort_by({ a, b => if a.id == b.id { a.at.cmp(b.at) } else { a.id.cmp(b.id) } })
+// The positions of `entities` by rising number, or nothing if their numbers rise already.
+priv fn order_by_id(entities: [StepEntity]) -> Vec<u64> {
+    let rising = true
+    for i in 1u64..entities.len() {
+        rising = rising && entities[i - 1u64].id < entities[i].id
+    }
+    if rising {
+        return []
+    }
+    let order = Vec.from_fn(entities.len(), { i => i })
+    order.sort_unstable_by({ a, b =>
+        if entities[a].id == entities[b].id { a.cmp(b) } else { entities[a].id.cmp(entities[b].id) }
+    })
+    order
+}
+
+// Position of the first entity whose number an earlier one has too.
+priv fn first_repeated(file: StepFile) -> Option<u64> {
     let first: Option<u64> = .None
-    for i in 1u64..index.len() {
-        if index[i].id == index[i - 1u64].id && index[i].at < (first ?? u64.MAX) {
-            first = .Some(index[i].at)
+    for i in 1u64..file.order.len() {
+        let entity = file.order[i]
+        if file.entities[entity].id == file.entities[file.order[i - 1u64]].id && entity < (first ?? u64.MAX) {
+            first = .Some(entity)
         }
     }
     first
 }
 
-priv fn read_sections(bytes: [u8], mut file: StepFile) fails { StepError } {
+// `read_sections` keeps the start of one record in so many. That is enough to find any other start
+// by reading a few records again, and only an error needs one.
+const STEP_MARK_EVERY: u64 = 256u64
+
+// Where the `#` of record number `record` stands, counted from 0 in file order. `read_sections`
+// must have read its number.
+priv fn start_of_record(bytes: [u8], marks: Vec<u64>, record: u64) -> u64 fails { StepError } {
+    let at = marks[record / STEP_MARK_EVERY]
+    let open: Vec<StepValue> = []
+    for _ in 0u64..record % STEP_MARK_EVERY {
+        let _ = read_id(bytes, mut at)?
+        let _ = read_records(bytes, mut at, mut open)?
+        let _ = next_record(bytes, mut at)?
+    }
+    at
+}
+
+// Fills `file` and `marks`. If a record is wrong after its number, `file` ends with that number.
+priv fn read_sections(bytes: [u8], mut file: StepFile, mut marks: Vec<u64>) fails { StepError } {
+    let open: Vec<StepValue> = []
     let at: u64 = 0u64
     expect_word(bytes, mut at, "ISO-10303-21")?
     expect_byte(bytes, mut at, ';')?
@@ -133,7 +162,7 @@ priv fn read_sections(bytes: [u8], mut file: StepFile) fails { StepError } {
         if name == "ENDSEC" {
             break
         }
-        let values = read_list(bytes, mut at, 1u64)?
+        let values = read_list(bytes, mut at, 1u64, mut open)?
         file.header.push(StepRecord { name, values })
         expect_byte(bytes, mut at, ';')?
         continue()
@@ -142,25 +171,18 @@ priv fn read_sections(bytes: [u8], mut file: StepFile) fails { StepError } {
 
     expect_word(bytes, mut at, "DATA")?
     expect_byte(bytes, mut at, ';')?
-    loop () {
-        // Inside a data section: another record, or its end.
-        if peek(bytes, mut at)? == '#' {
-            let start = at
-            let id = read_id(bytes, mut at)?
-            file.index.push(StepIndex { id, entity: file.entities.len(), at: start })
-            let records = read_records(bytes, mut at)?
-            file.entities.push(StepEntity { id, records })
-            continue()
+    // Room for a record in every 32 bytes; buildings have one in 50 to 75. Pages that stay unused
+    // cost no memory on most systems, while a list that grows is there twice for a moment.
+    file.entities.reserve(bytes.len() / 32u64)
+    while next_record(bytes, mut at)? {
+        let entity = file.entities.len()
+        if entity % STEP_MARK_EVERY == 0u64 {
+            marks.push(at)
         }
-        expect_word(bytes, mut at, "ENDSEC")?
-        expect_byte(bytes, mut at, ';')?
-        // After it: another data section, or the end of the file.
-        if peek(bytes, mut at)? == 'D' {
-            expect_word(bytes, mut at, "DATA")?
-            expect_byte(bytes, mut at, ';')?
-            continue()
-        }
-        break
+        let id = read_id(bytes, mut at)?
+        file.entities.push(StepEntity { id, records: [] })
+        let records = read_records(bytes, mut at, mut open)?
+        file.entities[entity].records = records
     }
     expect_word(bytes, mut at, "END-ISO-10303-21")?
     expect_byte(bytes, mut at, ';')?
@@ -170,15 +192,37 @@ priv fn read_sections(bytes: [u8], mut file: StepFile) fails { StepError } {
     }
 }
 
-/// The entity with this number, or `.None`.
-pub fn StepFile.find(file: StepFile, id: u64) -> Option<view StepEntity> {
-    let place = find_place(file.index.view_of(), id) ?? { return .None }
-    file.entities.get_view(file.index[place].entity)
+// Moves to the `#` of the next record, in the next data section if this one ends here. Answers
+// `false` past the end of the last one.
+priv fn next_record(bytes: [u8], mut at: u64) -> bool fails { StepError } {
+    while peek(bytes, mut at)? != '#' {
+        expect_word(bytes, mut at, "ENDSEC")?
+        expect_byte(bytes, mut at, ';')?
+        if peek(bytes, mut at)? != 'D' {
+            return false
+        }
+        expect_word(bytes, mut at, "DATA")?
+        expect_byte(bytes, mut at, ';')?
+    }
+    true
 }
 
-priv fn find_place(index: [StepIndex], id: u64) -> Option<u64> {
-    let place = index.partition_point({ entry => entry.id < id })
-    if place < index.len() && index[place].id == id { .Some(place) } else { .None }
+/// The entity with this number, or `.None`.
+pub fn StepFile.find(file: StepFile, id: u64) -> Option<view StepEntity> {
+    let place = if file.order.len() == 0u64 {
+        file.entities.view_of().partition_point({ entity => entity.id < id })
+    } else {
+        // `entities` is public, so it could be shorter by now.
+        let rank = file.order.view_of().partition_point({ place =>
+            file.entities.get_view(place) is .Some(entity) && entity.id < id
+        })
+        if rank == file.order.len() {
+            return .None
+        }
+        file.order[rank]
+    }
+    let entity = file.entities.get_view(place) ?? { return .None }
+    if entity.id == id { .Some(entity) } else { .None }
 }
 
 /// Numbers of the entities where any record has exactly this name, in file order.
@@ -200,7 +244,7 @@ pub fn StepFile.missing_refs(file: StepFile) -> Vec<u64> {
     let missing: Vec<u64> = []
     for entity in file.entities {
         for record in entity.records {
-            collect_missing(file.index.view_of(), record.values.view_of(), mut missing)
+            collect_missing(file, record.values.view_of(), mut missing)
         }
     }
     missing.sort()
@@ -213,16 +257,16 @@ pub fn StepFile.missing_refs(file: StepFile) -> Vec<u64> {
     kept
 }
 
-priv fn collect_missing(index: [StepIndex], values: [StepValue], mut missing: Vec<u64>) {
+priv fn collect_missing(file: StepFile, values: [StepValue], mut missing: Vec<u64>) {
     for value in values {
         match value {
             .Ref(id) => {
-                if find_place(index, id) is .None {
+                if file.find(id) is .None {
                     missing.push(id)
                 }
             }
-            .List(items) => collect_missing(index, items.view_of(), mut missing),
-            .Typed { value, .. } => collect_missing(index, value.view_of(), mut missing),
+            .List(items) => collect_missing(file, items.view_of(), mut missing),
+            .Typed { value, .. } => collect_missing(file, value.view_of(), mut missing),
             _ => {}
         }
     }
@@ -270,7 +314,13 @@ priv fn byte_at(bytes: [u8], at: u64) -> u8 fails { StepError } {
 }
 
 // The next byte that isn't blank, without taking it.
+@inline(always)
 priv fn peek(bytes: [u8], mut at: u64) -> u8 fails { StepError } {
+    let b = byte_at(bytes, at)?
+    // Nothing to skip, as nearly always.
+    if b > ' ' && b != '/' {
+        return b
+    }
     skip_blanks(bytes, mut at)?
     byte_at(bytes, at)?
 }
@@ -366,14 +416,15 @@ priv fn read_id(bytes: [u8], mut at: u64) -> u64 fails { StepError } {
     id
 }
 
-// The rest of an entity after its number, from `=` to `;`.
-priv fn read_records(bytes: [u8], mut at: u64) -> Vec<StepRecord> fails { StepError } {
+// The rest of an entity after its number, from `=` to `;`. For `open`, see `read_list`.
+priv fn read_records(bytes: [u8], mut at: u64, mut open: Vec<StepValue>) -> Vec<StepRecord> fails { StepError } {
     expect_byte(bytes, mut at, '=')?
-    let records: Vec<StepRecord> = []
+    // Nearly every entity has one record.
+    let records = Vec.with_capacity<StepRecord>(1u64)
     if peek(bytes, mut at)? == '(' {
         at += 1u64
         loop () {
-            records.push(read_record(bytes, mut at)?)
+            records.push(read_record(bytes, mut at, mut open)?)
             if peek(bytes, mut at)? != ')' {
                 continue()
             }
@@ -381,15 +432,15 @@ priv fn read_records(bytes: [u8], mut at: u64) -> Vec<StepRecord> fails { StepEr
             break
         }
     } else {
-        records.push(read_record(bytes, mut at)?)
+        records.push(read_record(bytes, mut at, mut open)?)
     }
     expect_byte(bytes, mut at, ';')?
     records
 }
 
-priv fn read_record(bytes: [u8], mut at: u64) -> StepRecord fails { StepError } {
+priv fn read_record(bytes: [u8], mut at: u64, mut open: Vec<StepValue>) -> StepRecord fails { StepError } {
     let name = read_name(bytes, mut at)?
-    let values = read_list(bytes, mut at, 1u64)?
+    let values = read_list(bytes, mut at, 1u64, mut open)?
     StepRecord { name, values }
 }
 
@@ -404,18 +455,29 @@ priv fn open_bracket(bytes: [u8], mut at: u64, depth: u64) fails { StepError } {
     at += 1u64
 }
 
-priv fn read_list(bytes: [u8], mut at: u64, depth: u64) -> Vec<StepValue> fails { StepError } {
+// A list with more values than this doesn't wait for the rest of them, see `read_list`.
+const STEP_OPEN_VALUES: u64 = 1024u64
+
+// A file has millions of short lists, so a list asks for no more memory than its values need. Until
+// their number is known, they wait at the end of `open`, after those of the lists around it. A long
+// list grows by itself after its first values, so that `open` stays small.
+priv fn read_list(bytes: [u8], mut at: u64, depth: u64, mut open: Vec<StepValue>) -> Vec<StepValue> fails { StepError } {
     open_bracket(bytes, mut at, depth)?
     let values: Vec<StepValue> = []
     if peek(bytes, mut at)? == ')' {
         at += 1u64
         return values
     }
+    let from = open.len()
     loop () {
-        values.push(read_value(bytes, mut at, depth)?)
+        let value = read_value(bytes, mut at, depth, mut open)?
+        if values.len() == 0u64 { open.push(move value) } else { values.push(move value) }
         let b = peek(bytes, mut at)?
         if b == ',' {
             at += 1u64
+            if open.len() - from == STEP_OPEN_VALUES {
+                take_values(mut open, from, mut values)
+            }
             continue()
         }
         if b != ')' {
@@ -424,11 +486,23 @@ priv fn read_list(bytes: [u8], mut at: u64, depth: u64) -> Vec<StepValue> fails 
         at += 1u64
         break
     }
+    if values.len() == 0u64 {
+        take_values(mut open, from, mut values)
+    }
     values
 }
 
-// Reads one value inside a list at level `depth`.
-priv fn read_value(bytes: [u8], mut at: u64, depth: u64) -> StepValue fails { StepError } {
+// Moves the values of `open` from position `from` on into `values`, which is empty.
+priv fn take_values(mut open: Vec<StepValue>, from: u64, mut values: Vec<StepValue>) {
+    values.reserve(open.len() - from)
+    for i in from..open.len() {
+        values.push(std.mem.replace(mut open[i], StepValue.Null))
+    }
+    open.truncate(from)
+}
+
+// Reads one value inside a list at level `depth`. For `open`, see `read_list`.
+priv fn read_value(bytes: [u8], mut at: u64, depth: u64, mut open: Vec<StepValue>) -> StepValue fails { StepError } {
     let b = peek(bytes, mut at)?
     if b == '#' {
         return .Ref(read_id(bytes, mut at)?)
@@ -448,7 +522,7 @@ priv fn read_value(bytes: [u8], mut at: u64, depth: u64) -> StepValue fails { St
         return .Derived
     }
     if b == '(' {
-        return .List(read_list(bytes, mut at, depth + 1u64)?)
+        return .List(read_list(bytes, mut at, depth + 1u64, mut open)?)
     }
     if b == '.' {
         let from = at + 1u64
@@ -465,7 +539,7 @@ priv fn read_value(bytes: [u8], mut at: u64, depth: u64) -> StepValue fails { St
     }
     let name = read_name(bytes, mut at)?
     open_bracket(bytes, mut at, depth + 1u64)?
-    let value = read_value(bytes, mut at, depth + 1u64)?
+    let value = read_value(bytes, mut at, depth + 1u64, mut open)?
     expect_byte(bytes, mut at, ')')?
     .Typed { name, value: Box.new(move value) }
 }
@@ -552,9 +626,18 @@ priv fn read_text(bytes: [u8], mut at: u64) -> str fails { StepError } {
         }
         let special = byte_at(bytes, at)?
         try {
+            // Nearly every text is plain up to its end.
+            if special == '\'' && out.is_empty() {
+                let text = std.bytes.to_str(bytes[from..at])?
+                if byte_at(bytes, at + 1u64)? != '\'' {
+                    at += 1u64
+                    return text
+                }
+            }
             out.push_utf8(bytes[from..at])?
         } catch {
             std.Malformed { .. } => fail StepError { kind: .InvalidText, at: bad_character(bytes, from) },
+            _ => ?,
         }
         if special == '\\' {
             read_escape(bytes, mut at, mut out)?
@@ -573,7 +656,9 @@ priv fn read_text(bytes: [u8], mut at: u64) -> str fails { StepError } {
         }
         continue()
     }
-    out.finish()
+    // A copy takes only the memory it needs, which for a short text is none. Long ones are rare, so
+    // they aren't copied.
+    if out.len() < 4096u64 { out.to_str() } else { out.finish() }
 }
 
 // One of the forms that start with `\`.

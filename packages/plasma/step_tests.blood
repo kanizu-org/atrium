@@ -58,3 +58,78 @@ test "step never traps on damaged input" (seed: u64) {
         }
     }
 }
+
+priv fn step_error_of(file: str) -> Option<StepError> {
+    try {
+        let _ = read_step(file)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+}
+
+test "step keeps every value of a long list in its place" {
+    for count in [1u64, 2u64, 1023u64, 1024u64, 1025u64, 2048u64, 2049u64, 5000u64] {
+        let list = "0"
+        for i in 1u64..count {
+            list.push(",$i")
+        }
+        let file = read_step("ISO-10303-21;HEADER;ENDSEC;DATA;#1=A($list);#2=A(#7,(($list),.B.),$list);ENDSEC;END-ISO-10303-21;")?
+        let wanted = Vec.from_fn(count, { i => StepValue.Integer(i.to_i64()) })
+        assert file.entities[0u64].records[0u64].values == wanted
+        let values = file.entities[1u64].records[0u64].values
+        assert values.len() == count + 2u64
+        assert values[0u64] == .Ref(7u64)
+        assert values[1u64] == .List([.List(wanted.clone()), .Enum("B")])
+        assert values[2u64..] == wanted
+    }
+}
+
+// 700 records of different lengths, in two data sections, with numbers that jump up and down.
+priv fn step_jumping_file(numbers: Vec<u64>, mut starts: Vec<u64>) -> str {
+    let text = "ISO-10303-21;HEADER;ENDSEC;DATA;"
+    for i in 0u64..numbers.len() {
+        if i == 300u64 {
+            text.push("ENDSEC; DATA;")
+        }
+        starts.push(text.len())
+        text.push("#${numbers[i]}=")
+        text.push(if i % 3u64 == 0u64 { "A();" } else if i % 3u64 == 1u64 { "(A('#1=;')B(#2));/* # */ " } else { "C((1.,2.),$$); " })
+    }
+    text.push("ENDSEC;END-ISO-10303-21;")
+    text
+}
+
+test "step finds records whose numbers don't rise" {
+    // 0 to 699 in steps of 271, so each once; then only odd ones.
+    let numbers = Vec.from_fn(700u64, { i => i * 271u64 % 700u64 * 2u64 + 1u64 })
+    let starts: Vec<u64> = []
+    let file = read_step(step_jumping_file(numbers, mut starts))?
+    for number in numbers {
+        assert file.find(number) is .Some(entity) && entity.id == number
+        assert file.find(number - 1u64) is .None
+    }
+    assert file.find(1401u64) is .None
+    assert file.missing_refs() == [2u64]
+}
+
+test "step says where the first repeated number stands in a long file" {
+    for (first, again) in [(0u64, 1u64), (0u64, 255u64), (254u64, 256u64), (3u64, 257u64), (299u64, 300u64), (511u64, 512u64), (698u64, 699u64)] {
+        let numbers = Vec.from_fn(700u64, { i => i * 271u64 % 700u64 + 1u64 })
+        numbers[again] = numbers[first]
+        let starts: Vec<u64> = []
+        let text = step_jumping_file(numbers, mut starts)
+        let wanted = Option.Some(StepError { kind: .DuplicateId, at: starts[again] })
+        assert step_error_of(text) == wanted
+        // Whatever is wrong later, or behind the repeated number itself, doesn't count.
+        assert step_error_of("${text}x") == wanted
+        let number_end = starts[again] + "#${numbers[again]}".len()
+        assert step_error_of("${text[0u64..number_end]}?") == wanted
+        // Nor does another number that is repeated later.
+        if again < 699u64 {
+            numbers[699u64] = numbers[5u64]
+            let more: Vec<u64> = []
+            assert step_error_of(step_jumping_file(numbers, mut more)) == wanted
+        }
+    }
+}
