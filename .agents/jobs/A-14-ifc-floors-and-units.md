@@ -1,7 +1,7 @@
 ---
 id: A-14
 title: plasma finds the floors, rooms and units in an IFC file
-status: claimed
+status: done
 waits_on:
 agent: Antigravity, 2026-12-26T03:03:02Z
 ---

@@ -1,0 +1,946 @@
+namespace plasma
+
+// IFC schema version, project units, and spatial breakdown reader (ISO 16739).
+//
+// Reads an already-parsed `StepFile` without modifying `step.blood`. Never guesses
+// missing length units, never assumes a country or default datum, and validates
+// references, record arities, cycles, and parent uniqueness in linear time.
+
+/// Supported IFC schema family read from `FILE_SCHEMA` in a STEP header.
+@derive(Copy, Eq, Show)
+pub enum IfcVersion {
+    /// IFC2X3 (ISO/PAS 16739:2005).
+    Ifc2x3
+    /// IFC4 (ISO 16739:2013).
+    Ifc4
+    /// IFC4X3 family (ISO 16739-1:2024; any `FILE_SCHEMA` name starting with `IFC4X3`).
+    Ifc4x3
+}
+
+/// Kind of IFC unit converted to SI by `ifc_unit_to_si`.
+@derive(Copy, Eq, Show)
+pub enum IfcUnitKind {
+    /// Length unit; `si_per_unit` is metres per unit.
+    Length
+    /// Plane angle unit; `si_per_unit` is radians per unit.
+    PlaneAngle
+}
+
+/// SI scale factor for a single IFC length or plane-angle unit record.
+@derive(Copy, Eq, Show)
+pub struct IfcUnitSize {
+    pub kind: IfcUnitKind
+    /// Metres per unit when `kind` is `.Length`, or radians per unit when `kind` is `.PlaneAngle`.
+    pub si_per_unit: f64
+}
+
+/// Project length unit and optional plane-angle unit from `IFCPROJECT.UnitsInContext`.
+@derive(Copy, Eq, Show)
+pub struct IfcProjectUnits {
+    /// Metres per project length unit (e.g. `0.001` for millimetres, `0.3048` for international feet).
+    pub metres_per_length_unit: f64
+    /// Radians per project plane-angle unit when the file names a `PLANEANGLEUNIT`, or `.None`.
+    pub radians_per_angle_unit: Option<f64>
+}
+
+/// Root `IFCPROJECT` record of an IFC file.
+@derive(Eq, Show)
+pub struct IfcProject {
+    /// STEP record number (`#id`) of the `IFCPROJECT`.
+    pub id: u64
+    /// `GlobalId` (attribute 1) as written.
+    pub global_id: str
+    /// `Name` (attribute 3), or `.None` when written as `$`.
+    pub name: Option<str>
+    /// `LongName` (attribute 6), or `.None` when written as `$`.
+    pub long_name: Option<str>
+    /// Record numbers from `RepresentationContexts` (attribute 8), in file order.
+    pub representation_contexts: Vec<u64>
+    /// Record number of `UnitsInContext` (attribute 9).
+    pub units_id: u64
+}
+
+/// One spatial element in the `IFCRELAGGREGATES` tree under `IFCPROJECT`.
+///
+/// All lengths (including `elevation`) are in the file's own project length unit; multiply by
+/// `IfcStructure.units.metres_per_length_unit` to convert to metres.
+@derive(Eq, Show)
+pub struct IfcSpatialElement {
+    /// STEP record number (`#id`) of this element.
+    pub id: u64
+    /// Entity name as written in the STEP file (e.g. `"IFCSITE"`, `"IFCBUILDINGSTOREY"`, `"IFCBRIDGEPART"`).
+    pub entity_name: str
+    /// `GlobalId` (attribute 1) as written.
+    pub global_id: str
+    /// `Name` (attribute 3), or `.None` when written as `$`.
+    pub name: Option<str>
+    /// `LongName` (attribute 8), or `.None` when written as `$`.
+    pub long_name: Option<str>
+    /// STEP record number (`#id`) of this element's parent (`IFCPROJECT` or another spatial element).
+    pub parent_id: u64
+    /// Record number of `ObjectPlacement` (attribute 6), or `.None` when written as `$`.
+    pub placement_id: Option<u64>
+    /// Record number of `Representation` (attribute 7), or `.None` when written as `$`.
+    pub representation_id: Option<u64>
+    /// Storey `Elevation` (attribute 10) in the file's project length unit for `IFCBUILDINGSTOREY`
+    /// when not `$`; `.None` when written as `$` or for non-storey spatial elements.
+    pub elevation: Option<f64>
+}
+
+/// Schema version, project units, and spatial breakdown read from an IFC `StepFile`.
+@derive(Eq, Show)
+pub struct IfcStructure {
+    /// Schema family (`Ifc2x3`, `Ifc4`, or `Ifc4x3`).
+    pub version: IfcVersion
+    /// Exact schema name as written in `FILE_SCHEMA` (e.g. `"IFC4X3_ADD2"`).
+    pub schema_name: str
+    /// The single `IFCPROJECT` record.
+    pub project: IfcProject
+    /// Project length unit (metres per unit) and optional plane-angle unit (radians per unit).
+    pub units: IfcProjectUnits
+    /// Spatial elements reachable from `IFCPROJECT` via `IFCRELAGGREGATES`, in pre-order depth-first
+    /// order (every parent appears before its children; siblings stay in file and list order).
+    pub elements: Vec<IfcSpatialElement>
+}
+
+/// What is wrong with an IFC header, unit definition, or spatial tree.
+@derive(Copy, Eq, Show)
+pub enum IfcErrorKind {
+    /// `FILE_SCHEMA` is missing, duplicated, or malformed in the STEP header.
+    MissingSchema
+    /// `FILE_SCHEMA` names an unsupported schema. `detail` holds the schema name as written.
+    UnsupportedSchema
+    /// No `IFCPROJECT` record exists in the file.
+    MissingProject
+    /// More than one `IFCPROJECT` record exists in the file.
+    DuplicateProject
+    /// `IFCPROJECT.UnitsInContext` is `$` or the `IFCUNITASSIGNMENT` has no `LENGTHUNIT`.
+    MissingLengthUnit
+    /// `IFCUNITASSIGNMENT` defines more than one `LENGTHUNIT` or `PLANEANGLEUNIT`.
+    DuplicateUnit
+    /// A unit record uses an unsupported unit type, SI prefix, SI unit name, or non-positive/non-finite factor.
+    InvalidUnit
+    /// A record has fewer attributes than the IFC schema requires.
+    RecordTooShort
+    /// An attribute has the wrong STEP value kind or a non-finite number.
+    UnexpectedValue
+    /// A `#id` reference does not point to any entity in the `StepFile`.
+    MissingRef
+    /// A `#id` reference points to an entity of the wrong IFC type or a complex multi-record entity.
+    WrongEntity
+    /// A unit conversion chain or `IFCRELAGGREGATES` spatial hierarchy contains a cycle.
+    Cycle
+    /// A spatial element appears under more than one parent (or twice in the same parent).
+    MultipleParents
+}
+
+/// Error returned when reading IFC version, units, or spatial structure from a `StepFile`.
+@derive(Eq, Show)
+pub struct IfcError {
+    pub kind: IfcErrorKind
+    /// STEP record number (`#id`) where the error occurred, or `.None` for header/file-level errors.
+    pub record_id: Option<u64>
+    /// Referenced STEP record number (`#id`) when a reference is missing, cyclic, duplicated, or wrong.
+    pub target_id: Option<u64>
+    /// Schema name, entity name, or short context message.
+    pub detail: str
+}
+
+/// Reads the IFC schema version from `FILE_SCHEMA` in `file.header`.
+///
+/// Accepts `"IFC2X3"`, `"IFC4"`, and any schema name starting with `"IFC4X3"`.
+/// Any other schema name fails with `IfcErrorKind.UnsupportedSchema` and `detail` set to that name.
+pub fn read_ifc_version(file: StepFile) -> IfcVersion fails { IfcError } {
+    let parsed = ifc_read_schema(file)?
+    parsed.version
+}
+
+/// Turns one IFC length or plane-angle unit record (`IFCSIUNIT` or `IFCCONVERSIONBASEDUNIT`)
+/// into its SI scale factor.
+///
+/// For a `LENGTHUNIT`, returns `IfcUnitKind.Length` and metres per unit.
+/// For a `PLANEANGLEUNIT`, returns `IfcUnitKind.PlaneAngle` and radians per unit.
+/// Follows chained `IFCCONVERSIONBASEDUNIT` -> `IFCMEASUREWITHUNIT` links using the numeric
+/// factors written in the file (never guessing from unit names), accepts integer or real factors,
+/// and fails with `IfcErrorKind.Cycle` on loops. Runs in O(depth * log N) time using `StepFile.find`.
+pub fn ifc_unit_to_si(file: StepFile, unit_id: u64) -> IfcUnitSize fails { IfcError } {
+    ifc_resolve_unit_to_si(file, unit_id, .None)?
+}
+
+/// Reads the project's length unit (metres per unit) and optional plane-angle unit (radians per unit)
+/// from the single `IFCPROJECT` in `file`.
+///
+/// Fails with `IfcErrorKind.MissingLengthUnit` if `UnitsInContext` is `$` or defines no `LENGTHUNIT`.
+/// A project without a `PLANEANGLEUNIT` succeeds with `radians_per_angle_unit == .None`.
+pub fn read_ifc_units(file: StepFile) -> IfcProjectUnits fails { IfcError } {
+    let project_idx = ifc_find_single_project(file)?
+    let project = ifc_parse_project(file, project_idx)?
+    ifc_read_unit_assignment(file, project.units_id)?
+}
+
+/// Reads the IFC schema version, project units, and `IFCRELAGGREGATES` spatial tree from `file`.
+///
+/// Starts at the single `IFCPROJECT` and follows `IFCRELAGGREGATES` down through spatial elements:
+/// `IFCSITE`, `IFCBUILDING`, `IFCBUILDINGSTOREY`, `IFCSPACE`, and in IFC4X3 also `IFCFACILITY`,
+/// `IFCBRIDGE`, `IFCROAD`, `IFCRAILWAY`, `IFCMARINEFACILITY`, `IFCBRIDGEPART`, `IFCROADPART`,
+/// `IFCRAILWAYPART`, `IFCMARINEPART`, and `IFCFACILITYPARTCOMMON`. Non-spatial aggregates (such as
+/// roofs to slabs or stairs to flights) are skipped.
+///
+/// All lengths (such as storey `elevation`) remain in the file's own project length unit; multiply
+/// by `units.metres_per_length_unit` to convert to metres. Runs in linear time in the size of `file`
+/// for dense record numbering and O(N log N) for sparse record numbers.
+pub fn read_ifc_structure(file: StepFile) -> IfcStructure fails { IfcError } {
+    let schema = ifc_read_schema(file)?
+    let n = file.entities.len()
+
+    let project_idx: Option<u64> = .None
+    let rel_indices: Vec<u64> = []
+    let is_spatial = Vec.filled<u8>(n, 0u8)
+    let max_id: u64 = 0u64
+
+    for i in 0u64..n {
+        let e = file.entities[i]
+        if e.id > max_id {
+            max_id = e.id
+        }
+        if e.records.len() == 1u64 {
+            let name = e.records[0u64].name
+            if name == "IFCPROJECT" {
+                if project_idx is .Some(_) {
+                    fail ifc_err(.DuplicateProject, .Some(e.id), "IFCPROJECT")
+                }
+                project_idx = .Some(i)
+            } else if name == "IFCRELAGGREGATES" {
+                rel_indices.push(i)
+            } else if ifc_is_spatial_name(schema.version, name) {
+                is_spatial[i] = 1u8
+            }
+        } else {
+            for rec in e.records {
+                if rec.name == "IFCPROJECT" {
+                    fail ifc_err(.WrongEntity, .Some(e.id), "complex IFCPROJECT")
+                }
+                if rec.name == "IFCRELAGGREGATES" {
+                    fail ifc_err(.WrongEntity, .Some(e.id), "complex IFCRELAGGREGATES")
+                }
+            }
+        }
+    }
+
+    let proj_i = project_idx ?? {
+        fail ifc_err(.MissingProject, .None, "missing IFCPROJECT")
+    }
+
+    let lookup = ifc_build_lookup(file, max_id)
+    let project = ifc_parse_project(file, proj_i)?
+    let units = ifc_read_unit_assignment(file, project.units_id)?
+
+    // Flat adjacency arrays indexed by entity position in `file.entities`.
+    // Each spatial element may have at most one parent, so singly-linked child lists
+    // preserve exact file/list order with zero per-node heap allocations.
+    let no_idx = u32.MAX
+    let proj_u32 = proj_i.to_u32()
+    let parent_idx = Vec.filled<u32>(n, no_idx)
+    let first_child = Vec.filled<u32>(n, no_idx)
+    let last_child = Vec.filled<u32>(n, no_idx)
+    let next_sibling = Vec.filled<u32>(n, no_idx)
+    let spatial_count: u64 = 0u64
+
+    for rel_i in rel_indices {
+        let rel_entity = file.entities[rel_i]
+        let rel_id = rel_entity.id
+        let rel_rec = rel_entity.records[0u64]
+        if rel_rec.values.len() < 6u64 {
+            fail ifc_err(.RecordTooShort, .Some(rel_id), "IFCRELAGGREGATES")
+        }
+
+        let relating_id = ifc_expect_ref(rel_rec.values[4u64], rel_id, "RelatingObject")?
+        let relating_u32 = ifc_lookup_idx(lookup, relating_id)
+        if relating_u32 == no_idx {
+            fail ifc_ref_err(.MissingRef, rel_id, relating_id, "RelatingObject")
+        }
+        let relating_i = relating_u32.to_u64()
+        let relating_ok = relating_i == proj_i || is_spatial[relating_i] == 1u8
+
+        match rel_rec.values[5u64] {
+            .List(items) => {
+                for item in items {
+                    let child_id = ifc_expect_ref(item, rel_id, "RelatedObjects")?
+                    let child_u32 = ifc_lookup_idx(lookup, child_id)
+                    if child_u32 == no_idx {
+                        fail ifc_ref_err(.MissingRef, rel_id, child_id, "RelatedObjects")
+                    }
+                    let child_i = child_u32.to_u64()
+
+                    if child_i == proj_i {
+                        fail ifc_ref_err(.Cycle, rel_id, child_id, "IFCPROJECT cannot be aggregated")
+                    }
+
+                    if is_spatial[child_i] == 0u8 {
+                        continue
+                    }
+
+                    if !relating_ok {
+                        let rel_name = ifc_entity_label(file.entities[relating_i])
+                        fail ifc_ref_err(.WrongEntity, rel_id, relating_id, rel_name)
+                    }
+
+                    if child_i == relating_i {
+                        fail ifc_ref_err(.Cycle, rel_id, child_id, "self-aggregating spatial element")
+                    }
+
+                    if parent_idx[child_i] != no_idx {
+                        fail ifc_ref_err(.MultipleParents, child_id, relating_id, "spatial element has more than one parent")
+                    }
+
+                    parent_idx[child_i] = relating_u32
+                    spatial_count += 1u64
+                    if first_child[relating_i] == no_idx {
+                        first_child[relating_i] = child_u32
+                        last_child[relating_i] = child_u32
+                    } else {
+                        let prev_last = last_child[relating_i].to_u64()
+                        next_sibling[prev_last] = child_u32
+                        last_child[relating_i] = child_u32
+                    }
+                }
+            }
+            _ => fail ifc_err(.UnexpectedValue, .Some(rel_id), "RelatedObjects"),
+        }
+    }
+
+    // Iterative pre-order DFS starting from `IFCPROJECT`.
+    // Because `proj_i` has in-degree 0 and every other node has in-degree <= 1,
+    // any node reachable from `proj_i` lies on a unique acyclic path.
+    let elements = Vec.with_capacity<IfcSpatialElement>(spatial_count)
+    let stack: Vec<IfcDfsFrame> = []
+    if first_child[proj_i] != no_idx {
+        stack.push(IfcDfsFrame { idx: first_child[proj_i], parent_id: project.id })
+    }
+    while !stack.is_empty() {
+        let frame = stack.pop() ?? IfcDfsFrame { idx: no_idx, parent_id: 0u64 }
+        if frame.idx == no_idx {
+            break
+        }
+        let cur = frame.idx.to_u64()
+        let sib = next_sibling[cur]
+        if sib != no_idx {
+            stack.push(IfcDfsFrame { idx: sib, parent_id: frame.parent_id })
+        }
+        let elem = ifc_parse_spatial_element(file, lookup, cur, frame.parent_id)?
+        let elem_id = elem.id
+        elements.push(move elem)
+        let child = first_child[cur]
+        if child != no_idx {
+            stack.push(IfcDfsFrame { idx: child, parent_id: elem_id })
+        }
+    }
+
+    // If every linked spatial element was visited from `IFCPROJECT`, the graph is a tree
+    // and cannot contain a cycle. Only check for detached cycles when unvisited links remain.
+    if elements.len() < spatial_count {
+        let visit = Vec.filled<u8>(n, 0u8)
+        let trail: Vec<u32> = []
+        for i in 0u64..n {
+            if parent_idx[i] == no_idx || visit[i] != 0u8 {
+                continue
+            }
+            trail.clear()
+            let cur_u32 = i.to_u32()
+            while cur_u32 != no_idx && cur_u32 != proj_u32 && visit[cur_u32.to_u64()] == 0u8 {
+                visit[cur_u32.to_u64()] = 1u8
+                trail.push(cur_u32)
+                cur_u32 = parent_idx[cur_u32.to_u64()]
+            }
+            if cur_u32 != no_idx && cur_u32 != proj_u32 && visit[cur_u32.to_u64()] == 1u8 {
+                let last_node = trail[trail.len() - 1u64].to_u64()
+                fail ifc_ref_err(.Cycle, file.entities[last_node].id, file.entities[cur_u32.to_u64()].id, "spatial hierarchy cycle")
+            }
+            for node in trail {
+                visit[node.to_u64()] = 2u8
+            }
+        }
+    }
+
+    IfcStructure {
+        version: schema.version,
+        schema_name: schema.name,
+        project,
+        units,
+        elements,
+    }
+}
+
+// --- Private helpers (prefixed with `ifc_` so parallel plasma jobs cannot clash) ---
+
+priv struct IfcParsedSchema {
+    version: IfcVersion
+    name: str
+}
+
+@derive(Copy)
+priv struct IfcDfsFrame {
+    idx: u32
+    parent_id: u64
+}
+
+@derive(Copy)
+priv struct IfcIdEntry {
+    id: u64
+    idx: u32
+}
+
+// O(1) dense lookup table when entity IDs are reasonably compact, falling back to
+// O(log N) binary search over a sorted `(id, idx)` table for sparse IDs.
+priv struct IfcEntityLookup {
+    use_dense: bool
+    dense: Vec<u32>
+    sparse: Vec<IfcIdEntry>
+}
+
+priv fn ifc_err(kind: IfcErrorKind, record_id: Option<u64>, detail: str) -> IfcError {
+    IfcError { kind, record_id, target_id: .None, detail: detail.clone() }
+}
+
+priv fn ifc_ref_err(kind: IfcErrorKind, record_id: u64, target_id: u64, detail: str) -> IfcError {
+    IfcError { kind, record_id: .Some(record_id), target_id: .Some(target_id), detail: detail.clone() }
+}
+
+priv fn ifc_entity_label(entity: StepEntity) -> str {
+    if entity.records.len() == 1u64 { entity.records[0u64].name.clone() } else { "complex entity" }
+}
+
+priv fn ifc_build_lookup(file: StepFile, max_id: u64) -> IfcEntityLookup {
+    let n = file.entities.len()
+    let dense_limit = if n <= (u64.MAX - 64u64) / 4u64 { n * 4u64 + 64u64 } else { u64.MAX }
+    if max_id < dense_limit {
+        let dense = Vec.filled<u32>(max_id + 1u64, u32.MAX)
+        for i in 0u64..n {
+            dense[file.entities[i].id] = i.to_u32()
+        }
+        return IfcEntityLookup { use_dense: true, dense, sparse: [] }
+    }
+    let sparse = Vec.with_capacity<IfcIdEntry>(n)
+    for i in 0u64..n {
+        sparse.push(IfcIdEntry { id: file.entities[i].id, idx: i.to_u32() })
+    }
+    sparse.sort_by({ a, b => a.id.cmp(b.id) })
+    IfcEntityLookup { use_dense: false, dense: [], sparse }
+}
+
+priv fn ifc_lookup_idx(lookup: IfcEntityLookup, id: u64) -> u32 {
+    if lookup.use_dense {
+        if id < lookup.dense.len() { lookup.dense[id] } else { u32.MAX }
+    } else {
+        let place = lookup.sparse.view_of().partition_point({ entry => entry.id < id })
+        if place < lookup.sparse.len() && lookup.sparse[place].id == id {
+            lookup.sparse[place].idx
+        } else {
+            u32.MAX
+        }
+    }
+}
+
+priv fn ifc_read_schema(file: StepFile) -> IfcParsedSchema fails { IfcError } {
+    let found_name: Option<str> = .None
+    for rec in file.header {
+        if rec.name != "FILE_SCHEMA" {
+            continue
+        }
+        if found_name is .Some(_) {
+            fail ifc_err(.MissingSchema, .None, "duplicate FILE_SCHEMA")
+        }
+        if rec.values.len() != 1u64 {
+            fail ifc_err(.MissingSchema, .None, "malformed FILE_SCHEMA")
+        }
+        match rec.values[0u64] {
+            .List(items) => {
+                if items.len() != 1u64 {
+                    fail ifc_err(.MissingSchema, .None, "FILE_SCHEMA must name exactly one schema")
+                }
+                match items[0u64] {
+                    .Text(s) => found_name = .Some(s.clone()),
+                    _ => fail ifc_err(.MissingSchema, .None, "FILE_SCHEMA entry is not text"),
+                }
+            }
+            _ => fail ifc_err(.MissingSchema, .None, "FILE_SCHEMA argument is not a list"),
+        }
+    }
+
+    let name = found_name ?? {
+        fail ifc_err(.MissingSchema, .None, "missing FILE_SCHEMA")
+    }
+
+    let version = if name == "IFC2X3" {
+        IfcVersion.Ifc2x3
+    } else if name == "IFC4" {
+        IfcVersion.Ifc4
+    } else if name.starts_with("IFC4X3") {
+        IfcVersion.Ifc4x3
+    } else {
+        fail ifc_err(.UnsupportedSchema, .None, name)
+    }
+
+    IfcParsedSchema { version, name }
+}
+
+priv fn ifc_find_single_project(file: StepFile) -> u64 fails { IfcError } {
+    let found: Option<u64> = .None
+    for i in 0u64..file.entities.len() {
+        let e = file.entities[i]
+        if e.records.len() == 1u64 {
+            if e.records[0u64].name == "IFCPROJECT" {
+                if found is .Some(_) {
+                    fail ifc_err(.DuplicateProject, .Some(e.id), "IFCPROJECT")
+                }
+                found = .Some(i)
+            }
+        } else {
+            for rec in e.records {
+                if rec.name == "IFCPROJECT" {
+                    fail ifc_err(.WrongEntity, .Some(e.id), "complex IFCPROJECT")
+                }
+            }
+        }
+    }
+    found ?? {
+        fail ifc_err(.MissingProject, .None, "missing IFCPROJECT")
+    }
+}
+
+priv fn ifc_parse_project(file: StepFile, proj_idx: u64) -> IfcProject fails { IfcError } {
+    let entity = file.entities[proj_idx]
+    let id = entity.id
+    let rec = entity.records[0u64]
+    if rec.values.len() < 9u64 {
+        fail ifc_err(.RecordTooShort, .Some(id), "IFCPROJECT")
+    }
+
+    let global_id = ifc_expect_text(rec.values[0u64], id, "GlobalId")?
+    let name = ifc_expect_opt_text(rec.values[2u64], id, "Name")?
+    let long_name = ifc_expect_opt_text(rec.values[5u64], id, "LongName")?
+
+    let contexts: Vec<u64> = []
+    match rec.values[7u64] {
+        .Null => {}
+        .List(items) => {
+            for item in items {
+                let cid = ifc_expect_ref(item, id, "RepresentationContexts")?
+                let ce = file.find(cid) ?? {
+                    fail ifc_ref_err(.MissingRef, id, cid, "RepresentationContexts")
+                }
+                if ce.records.len() != 1u64 || !ifc_is_representation_context_name(ce.records[0u64].name) {
+                    fail ifc_ref_err(.WrongEntity, id, cid, ifc_entity_label(ce))
+                }
+                contexts.push(cid)
+            }
+        }
+        _ => fail ifc_err(.UnexpectedValue, .Some(id), "RepresentationContexts"),
+    }
+
+    let units_id = match rec.values[8u64] {
+        .Null => fail ifc_err(.MissingLengthUnit, .Some(id), "UnitsInContext is $"),
+        .Ref(uid) => uid,
+        _ => fail ifc_err(.UnexpectedValue, .Some(id), "UnitsInContext"),
+    }
+
+    let ua_entity = file.find(units_id) ?? {
+        fail ifc_ref_err(.MissingRef, id, units_id, "UnitsInContext")
+    }
+    if ua_entity.records.len() != 1u64 || ua_entity.records[0u64].name != "IFCUNITASSIGNMENT" {
+        fail ifc_ref_err(.WrongEntity, id, units_id, ifc_entity_label(ua_entity))
+    }
+
+    IfcProject {
+        id,
+        global_id,
+        name,
+        long_name,
+        representation_contexts: contexts,
+        units_id,
+    }
+}
+
+priv fn ifc_read_unit_assignment(file: StepFile, ua_id: u64) -> IfcProjectUnits fails { IfcError } {
+    let ua_entity = file.find(ua_id) ?? {
+        fail ifc_ref_err(.MissingRef, ua_id, ua_id, "IFCUNITASSIGNMENT")
+    }
+    if ua_entity.records.len() != 1u64 || ua_entity.records[0u64].name != "IFCUNITASSIGNMENT" {
+        fail ifc_ref_err(.WrongEntity, ua_id, ua_id, ifc_entity_label(ua_entity))
+    }
+    let ua_rec = ua_entity.records[0u64]
+    if ua_rec.values.len() < 1u64 {
+        fail ifc_err(.RecordTooShort, .Some(ua_id), "IFCUNITASSIGNMENT")
+    }
+
+    let length_m: Option<f64> = .None
+    let angle_rad: Option<f64> = .None
+
+    match ua_rec.values[0u64] {
+        .List(items) => {
+            for item in items {
+                let uid = ifc_expect_ref(item, ua_id, "Units")?
+                let ue = file.find(uid) ?? {
+                    fail ifc_ref_err(.MissingRef, ua_id, uid, "Units")
+                }
+                if ue.records.len() != 1u64 {
+                    fail ifc_ref_err(.WrongEntity, ua_id, uid, "complex unit entity")
+                }
+                let urec = ue.records[0u64]
+                if urec.name == "IFCDERIVEDUNIT" || urec.name == "IFCMONETARYUNIT" {
+                    continue
+                }
+                if urec.name != "IFCSIUNIT"
+                    && urec.name != "IFCCONVERSIONBASEDUNIT"
+                    && urec.name != "IFCCONVERSIONBASEDUNITWITHOFFSET"
+                    && urec.name != "IFCCONTEXTDEPENDENTUNIT"
+                {
+                    fail ifc_ref_err(.WrongEntity, ua_id, uid, urec.name)
+                }
+                if urec.values.len() < 2u64 {
+                    fail ifc_err(.RecordTooShort, .Some(uid), urec.name)
+                }
+                let unit_type = ifc_expect_enum(urec.values[1u64], uid, "UnitType")?
+                if unit_type == "LENGTHUNIT" {
+                    if length_m is .Some(_) {
+                        fail ifc_err(.DuplicateUnit, .Some(uid), "LENGTHUNIT")
+                    }
+                    let size = ifc_resolve_unit_to_si(file, uid, .Some(ua_id))?
+                    length_m = .Some(size.si_per_unit)
+                } else if unit_type == "PLANEANGLEUNIT" {
+                    if angle_rad is .Some(_) {
+                        fail ifc_err(.DuplicateUnit, .Some(uid), "PLANEANGLEUNIT")
+                    }
+                    let size = ifc_resolve_unit_to_si(file, uid, .Some(ua_id))?
+                    angle_rad = .Some(size.si_per_unit)
+                }
+            }
+        }
+        _ => fail ifc_err(.UnexpectedValue, .Some(ua_id), "Units"),
+    }
+
+    let metres_per_length_unit = length_m ?? {
+        fail ifc_err(.MissingLengthUnit, .Some(ua_id), "no LENGTHUNIT in IFCUNITASSIGNMENT")
+    }
+
+    IfcProjectUnits {
+        metres_per_length_unit,
+        radians_per_angle_unit: angle_rad,
+    }
+}
+
+priv fn ifc_resolve_unit_to_si(
+    file: StepFile,
+    unit_id: u64,
+    referrer: Option<u64>,
+) -> IfcUnitSize fails { IfcError } {
+    let visited: Vec<u64> = []
+    let scale: f64 = 1.0
+    let expected_kind: Option<IfcUnitKind> = .None
+    let cur_id = unit_id
+    let prev_id = referrer
+
+    loop () {
+        if visited.contains(cur_id) {
+            fail ifc_ref_err(.Cycle, prev_id ?? cur_id, cur_id, "unit conversion cycle")
+        }
+        visited.push(cur_id)
+
+        let entity = file.find(cur_id) ?? {
+            fail ifc_ref_err(.MissingRef, prev_id ?? cur_id, cur_id, "missing unit record")
+        }
+        if entity.records.len() != 1u64 {
+            fail ifc_ref_err(.WrongEntity, prev_id ?? cur_id, cur_id, "complex unit entity")
+        }
+        let rec = entity.records[0u64]
+
+        if rec.name == "IFCSIUNIT" {
+            if rec.values.len() < 4u64 {
+                fail ifc_err(.RecordTooShort, .Some(cur_id), "IFCSIUNIT")
+            }
+            ifc_check_dimensions_attr(file, rec.values[0u64], cur_id)?
+            let ut_name = ifc_expect_enum(rec.values[1u64], cur_id, "UnitType")?
+            let kind = ifc_parse_unit_kind(ut_name, cur_id)?
+            if expected_kind is .Some(ek) && ek != kind {
+                fail ifc_err(.InvalidUnit, .Some(cur_id), "unit type mismatch in conversion chain")
+            }
+            let prefix_mult = match rec.values[2u64] {
+                .Null => 1.0,
+                .Enum(p) => ifc_si_prefix_factor(p) ?? {
+                    fail IfcError {
+                        kind: .InvalidUnit,
+                        record_id: .Some(cur_id),
+                        target_id: .None,
+                        detail: p.clone(),
+                    }
+                },
+                _ => fail ifc_err(.UnexpectedValue, .Some(cur_id), "Prefix"),
+            }
+            let si_name = ifc_expect_enum(rec.values[3u64], cur_id, "Name")?
+            let base_ok = match kind {
+                .Length => si_name == "METRE",
+                .PlaneAngle => si_name == "RADIAN",
+            }
+            if !base_ok {
+                fail ifc_err(.InvalidUnit, .Some(cur_id), si_name)
+            }
+            let total = scale * prefix_mult
+            if !total.is_finite() || total <= 0.0 {
+                fail ifc_err(.InvalidUnit, .Some(cur_id), "non-positive or non-finite unit scale")
+            }
+            return IfcUnitSize { kind, si_per_unit: total }
+        }
+
+        if rec.name == "IFCCONVERSIONBASEDUNIT" {
+            if rec.values.len() < 4u64 {
+                fail ifc_err(.RecordTooShort, .Some(cur_id), "IFCCONVERSIONBASEDUNIT")
+            }
+            ifc_check_dimensions_attr(file, rec.values[0u64], cur_id)?
+            let ut_name = ifc_expect_enum(rec.values[1u64], cur_id, "UnitType")?
+            let kind = ifc_parse_unit_kind(ut_name, cur_id)?
+            if expected_kind is .Some(ek) {
+                if ek != kind {
+                    fail ifc_err(.InvalidUnit, .Some(cur_id), "unit type mismatch in conversion chain")
+                }
+            } else {
+                expected_kind = .Some(kind)
+            }
+            let _ = ifc_expect_text(rec.values[2u64], cur_id, "Name")?
+            let mwu_id = ifc_expect_ref(rec.values[3u64], cur_id, "ConversionFactor")?
+            let mwu_entity = file.find(mwu_id) ?? {
+                fail ifc_ref_err(.MissingRef, cur_id, mwu_id, "ConversionFactor")
+            }
+            if mwu_entity.records.len() != 1u64 || mwu_entity.records[0u64].name != "IFCMEASUREWITHUNIT" {
+                fail ifc_ref_err(.WrongEntity, cur_id, mwu_id, ifc_entity_label(mwu_entity))
+            }
+            let mwu_rec = mwu_entity.records[0u64]
+            if mwu_rec.values.len() < 2u64 {
+                fail ifc_err(.RecordTooShort, .Some(mwu_id), "IFCMEASUREWITHUNIT")
+            }
+            let factor = ifc_extract_number(mwu_rec.values[0u64], mwu_id, "ValueComponent")?
+            if !factor.is_finite() || factor <= 0.0 {
+                fail ifc_err(.InvalidUnit, .Some(mwu_id), "conversion factor must be positive and finite")
+            }
+            let next_id = ifc_expect_ref(mwu_rec.values[1u64], mwu_id, "UnitComponent")?
+            scale = scale * factor
+            if !scale.is_finite() || scale <= 0.0 {
+                fail ifc_err(.InvalidUnit, .Some(mwu_id), "unit scale overflow")
+            }
+            prev_id = .Some(mwu_id)
+            cur_id = next_id
+            continue()
+        }
+
+        fail ifc_ref_err(.WrongEntity, prev_id ?? cur_id, cur_id, rec.name)
+    }
+}
+
+priv fn ifc_check_dimensions_attr(file: StepFile, value: StepValue, record_id: u64) fails { IfcError } {
+    match value {
+        .Derived => {}
+        .Null => {}
+        .Ref(dim_id) => {
+            if file.find(dim_id) is .None {
+                fail ifc_ref_err(.MissingRef, record_id, dim_id, "Dimensions")
+            }
+        }
+        _ => fail ifc_err(.UnexpectedValue, .Some(record_id), "Dimensions"),
+    }
+}
+
+priv fn ifc_parse_unit_kind(unit_type: str, record_id: u64) -> IfcUnitKind fails { IfcError } {
+    if unit_type == "LENGTHUNIT" {
+        return .Length
+    }
+    if unit_type == "PLANEANGLEUNIT" {
+        return .PlaneAngle
+    }
+    fail ifc_err(.InvalidUnit, .Some(record_id), unit_type)
+}
+
+priv fn ifc_si_prefix_factor(prefix: str) -> Option<f64> {
+    if prefix == "EXA" { return .Some(1.0e18) }
+    if prefix == "PETA" { return .Some(1.0e15) }
+    if prefix == "TERA" { return .Some(1.0e12) }
+    if prefix == "GIGA" { return .Some(1.0e9) }
+    if prefix == "MEGA" { return .Some(1.0e6) }
+    if prefix == "KILO" { return .Some(1.0e3) }
+    if prefix == "HECTO" { return .Some(1.0e2) }
+    if prefix == "DECA" { return .Some(1.0e1) }
+    if prefix == "DECI" { return .Some(1.0e-1) }
+    if prefix == "CENTI" { return .Some(1.0e-2) }
+    if prefix == "MILLI" { return .Some(1.0e-3) }
+    if prefix == "MICRO" { return .Some(1.0e-6) }
+    if prefix == "NANO" { return .Some(1.0e-9) }
+    if prefix == "PICO" { return .Some(1.0e-12) }
+    if prefix == "FEMTO" { return .Some(1.0e-15) }
+    if prefix == "ATTO" { return .Some(1.0e-18) }
+    .None
+}
+
+priv fn ifc_is_spatial_name(version: IfcVersion, name: str) -> bool {
+    if name == "IFCSITE"
+        || name == "IFCBUILDING"
+        || name == "IFCBUILDINGSTOREY"
+        || name == "IFCSPACE"
+    {
+        return true
+    }
+    if version != .Ifc4x3 {
+        return false
+    }
+    name == "IFCFACILITY"
+        || name == "IFCBRIDGE"
+        || name == "IFCROAD"
+        || name == "IFCRAILWAY"
+        || name == "IFCMARINEFACILITY"
+        || name == "IFCBRIDGEPART"
+        || name == "IFCROADPART"
+        || name == "IFCRAILWAYPART"
+        || name == "IFCMARINEPART"
+        || name == "IFCFACILITYPARTCOMMON"
+}
+
+priv fn ifc_is_placement_name(name: str) -> bool {
+    name == "IFCLOCALPLACEMENT"
+        || name == "IFCGRIDPLACEMENT"
+        || name == "IFCLINEARPLACEMENT"
+}
+
+priv fn ifc_is_representation_name(name: str) -> bool {
+    name == "IFCPRODUCTDEFINITIONSHAPE"
+        || name == "IFCPRODUCTREPRESENTATION"
+}
+
+priv fn ifc_is_representation_context_name(name: str) -> bool {
+    name == "IFCGEOMETRICREPRESENTATIONCONTEXT"
+        || name == "IFCGEOMETRICREPRESENTATIONSUBCONTEXT"
+        || name == "IFCREPRESENTATIONCONTEXT"
+}
+
+priv fn ifc_parse_spatial_element(
+    file: StepFile,
+    lookup: IfcEntityLookup,
+    idx: u64,
+    parent_id: u64,
+) -> IfcSpatialElement fails { IfcError } {
+    let entity = file.entities[idx]
+    let id = entity.id
+    let rec = entity.records[0u64]
+    let entity_name = rec.name.clone()
+    let is_storey = rec.name == "IFCBUILDINGSTOREY"
+    let min_attrs = if is_storey { 10u64 } else { 8u64 }
+    if rec.values.len() < min_attrs {
+        fail ifc_err(.RecordTooShort, .Some(id), entity_name)
+    }
+
+    let global_id = ifc_expect_text(rec.values[0u64], id, "GlobalId")?
+    let name = ifc_expect_opt_text(rec.values[2u64], id, "Name")?
+
+    let placement_id: Option<u64> = match rec.values[5u64] {
+        .Null => .None,
+        .Ref(pid) => {
+            let p_idx = ifc_lookup_idx(lookup, pid)
+            if p_idx == u32.MAX {
+                fail ifc_ref_err(.MissingRef, id, pid, "ObjectPlacement")
+            }
+            let pe = file.entities[p_idx.to_u64()]
+            if pe.records.len() != 1u64 || !ifc_is_placement_name(pe.records[0u64].name) {
+                fail ifc_ref_err(.WrongEntity, id, pid, ifc_entity_label(pe))
+            }
+            .Some(pid)
+        }
+        _ => fail ifc_err(.UnexpectedValue, .Some(id), "ObjectPlacement"),
+    }
+
+    let representation_id: Option<u64> = match rec.values[6u64] {
+        .Null => .None,
+        .Ref(rid) => {
+            let r_idx = ifc_lookup_idx(lookup, rid)
+            if r_idx == u32.MAX {
+                fail ifc_ref_err(.MissingRef, id, rid, "Representation")
+            }
+            let re = file.entities[r_idx.to_u64()]
+            if re.records.len() != 1u64 || !ifc_is_representation_name(re.records[0u64].name) {
+                fail ifc_ref_err(.WrongEntity, id, rid, ifc_entity_label(re))
+            }
+            .Some(rid)
+        }
+        _ => fail ifc_err(.UnexpectedValue, .Some(id), "Representation"),
+    }
+
+    let long_name = ifc_expect_opt_text(rec.values[7u64], id, "LongName")?
+
+    let elevation: Option<f64> = if is_storey {
+        match rec.values[9u64] {
+            .Null => .None,
+            .Real(v) => {
+                if !v.is_finite() {
+                    fail ifc_err(.UnexpectedValue, .Some(id), "Elevation")
+                }
+                .Some(v)
+            }
+            .Integer(i) => .Some(i.to_f64()),
+            _ => fail ifc_err(.UnexpectedValue, .Some(id), "Elevation"),
+        }
+    } else {
+        .None
+    }
+
+    IfcSpatialElement {
+        id,
+        entity_name,
+        global_id,
+        name,
+        long_name,
+        parent_id,
+        placement_id,
+        representation_id,
+        elevation,
+    }
+}
+
+priv fn ifc_expect_text(value: StepValue, record_id: u64, attr: str) -> str fails { IfcError } {
+    match value {
+        .Text(s) => s.clone(),
+        _ => fail ifc_err(.UnexpectedValue, .Some(record_id), attr),
+    }
+}
+
+priv fn ifc_expect_opt_text(value: StepValue, record_id: u64, attr: str) -> Option<str> fails { IfcError } {
+    match value {
+        .Null => .None,
+        .Text(s) => .Some(s.clone()),
+        _ => fail ifc_err(.UnexpectedValue, .Some(record_id), attr),
+    }
+}
+
+priv fn ifc_expect_enum(value: StepValue, record_id: u64, attr: str) -> str fails { IfcError } {
+    match value {
+        .Enum(s) => s.clone(),
+        _ => fail ifc_err(.UnexpectedValue, .Some(record_id), attr),
+    }
+}
+
+priv fn ifc_expect_ref(value: StepValue, record_id: u64, attr: str) -> u64 fails { IfcError } {
+    match value {
+        .Ref(id) => id,
+        _ => fail ifc_err(.UnexpectedValue, .Some(record_id), attr),
+    }
+}
+
+priv fn ifc_extract_number(value: StepValue, record_id: u64, attr: str) -> f64 fails { IfcError } {
+    match value {
+        .Real(v) => v,
+        .Integer(i) => i.to_f64(),
+        .Typed { value: inner, .. } => ifc_extract_number_slice(inner.view_of(), record_id, attr)?,
+        _ => fail ifc_err(.UnexpectedValue, .Some(record_id), attr),
+    }
+}
+
+priv fn ifc_extract_number_slice(values: [StepValue], record_id: u64, attr: str) -> f64 fails { IfcError } {
+    if values.len() != 1u64 {
+        fail ifc_err(.UnexpectedValue, .Some(record_id), attr)
+    }
+    ifc_extract_number(values[0u64], record_id, attr)?
+}
