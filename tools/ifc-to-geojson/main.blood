@@ -388,10 +388,56 @@ priv fn cli_run(argv: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { C
     }
 }
 
-/// CLI entry point for `ifc-to-geojson`.
-pub fn main() fails { CliError } {
+/// The text shown when the program stops: what is wrong, and what the user can do about it.
+priv fn cli_error_text(error: CliError) -> str {
+    match error {
+        CliError.Usage(detail) => detail.clone(),
+        CliError.Io(detail) => detail.clone(),
+        CliError.Projection(detail) => detail.clone(),
+        CliError.Step(e) => "the input is not a readable IFC (STEP) file: ${std.text.show(e)}",
+        CliError.MapPos(e) => "failed to read the file's map position: ${std.text.show(e)}",
+        CliError.Export(e) => cli_export_error_text(e),
+    }
+}
+
+priv fn cli_export_error_text(error: atrium.GeoJsonExportError) -> str {
+    match error {
+        atrium.GeoJsonExportError.MissingMapConversion { detail, .. } => detail.clone(),
+        atrium.GeoJsonExportError.MissingSitePosition { detail, .. } => detail.clone(),
+        atrium.GeoJsonExportError.MapUnit { detail, .. } => detail.clone(),
+        atrium.GeoJsonExportError.MapScaleMismatch { actual_scale, expected_scale, project_unit_m, map_unit_m } => {
+            "the map conversion's scale ${actual_scale} does not fit the file's units; ${expected_scale} would (the file's length unit is ${project_unit_m} m, the map's is ${map_unit_m} m)"
+        }
+        atrium.GeoJsonExportError.NonPlainWorldCoordinateSystem { context_id, .. } => {
+            "the WorldCoordinateSystem of context #${context_id} is not the plain origin, so the map conversion can be read in two ways; pass --similarity with --epsg or --tmerc instead"
+        }
+        atrium.GeoJsonExportError.Ifc2x3LongitudeSignRequired => {
+            "IFC2X3 files count longitude either way; pass --ifc2x3-lon east or --ifc2x3-lon west"
+        }
+        atrium.GeoJsonExportError.AmbiguousSites { site_ids } => {
+            let ids = ""
+            for id in site_ids {
+                ids = if ids == "" { "#${id}" } else { "${ids}, #${id}" }
+            }
+            "several sites have a latitude and longitude (${ids}); pick one with --site-id"
+        }
+        atrium.GeoJsonExportError.SiteNotFound { site_id } => {
+            "#${site_id} is not a site with a latitude and longitude"
+        }
+        other => std.text.show(other),
+    }
+}
+
+/// CLI entry point for `ifc-to-geojson`. Exits with 1 when it stops, with the reason on stderr.
+pub fn main() -> u8 {
     provide { std.sys.Host } {
         let argv = std.os.args()
-        cli_run(argv.view_of())?
+        match try cli_run(argv.view_of()) {
+            .Ok(_) => 0u8,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("ifc-to-geojson: ${cli_error_text(e)}")
+                1u8
+            }
+        }
     }
 }
