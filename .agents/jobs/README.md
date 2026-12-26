@@ -60,7 +60,7 @@ If you are Codex, and Daniel named a job:
    - `~/atrium-checks/bin/python` has Shapely, pyproj, IfcOpenShell and pyogrio (GDAL), to check results with. Nothing in the repository may need them.
    - `~/atrium-models` has five real buildings, with licences that allow this: `DigitalHub.ifc` and `LargeBuilding.ifc` (Revit), `Institute.ifc` and `SmileyWest.ifc` (ArchiCAD), and `Duplex.ifc` (Revit, IFC2X3). Their sources are in [`REAL-FILES.md`](../../tools/ifc-to-geojson/REAL-FILES.md).
    - Neither they nor files made from them go into the repository. Any other files in the home folder are Daniel's own and no part of a job: don't use them, and don't name them in a commit or pull request.
-5. **Do the whole job**, inside its scope, and run its checks. Fix what fails. Run the checks one after the other, because a few tests measure time and can fail on a busy machine. If one of those fails, run it again alone.
+5. **Do the whole job**, inside its scope, and run its checks. Leave the main `README.md` alone, because several jobs run at once. Put the sentence that it needs into the pull request, and the reviewer adds it. Fix what fails. Run the checks one after the other, because a few tests measure time and can fail on a busy machine. If one of those fails, run it again alone.
 6. **Finish** with `status: done` in the job file and `agent: Codex` with the UTC time. Commit everything, and open one pull request as in step 6 above. If you can't open it, end with its title and text, and Daniel opens it from your result.
 
 Another agent reviews it. If Daniel passes findings on to you, fix them in the same task and on the same branch.
