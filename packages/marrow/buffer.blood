@@ -1,0 +1,797 @@
+namespace marrow
+
+// Grows and shrinks shapes by drawing one outline and keeping what it winds around.
+//
+// Every side gets a strip of the given width, and every corner that points away from it a piece
+// that fills the gap between two strips. Added to the shape, or taken from it, all those pieces
+// have one closed outline for each ring. It is easy to draw, though it crosses itself a lot.
+// Around any point it winds once for the shape and once for each piece there, so the grown shape is
+// where the sum is above zero. For a shrunk shape the pieces count against it. That holds for any
+// input, so nothing depends on which crossings matter.
+
+/// The most corners that `buffer_areas` and `buffer_lines` draw before they join them to the result.
+/// A side takes one to about twelve, and a rounded corner one more for each chord of its arc.
+pub const MAX_BUFFER_CORNERS: u64 = 10000000u64
+
+// The outline is worked out on a grid this many times as fine as the caller's, where that fits.
+const BUFFER_FINER: f64 = 16.0
+
+// Sides that follow each other within the distance are joined on their own if this many of their inward
+// corners are too short for `BufferRing.cut_back`.
+const BUFFER_RUN_CROSSED: u64 = 4u64
+
+// How many sides or parts of a run are joined at once.
+const BUFFER_FEW_SIDES: u64 = 16u64
+
+// How far outlines that are drawn apart reach into each other, in cells of the finer grid. A side moves by
+// less than one cell when it snaps.
+const BUFFER_OVERLAP: f64 = 2.0
+
+/// What is wrong with the input to `buffer_areas` or `buffer_lines`.
+@derive(Copy, Eq, Show)
+pub enum BufferError {
+    /// `grid_size` is NaN, infinite, or not above zero.
+    InvalidGridSize
+    /// The ends don't fit the points, a ring has fewer than 3 corners, or a line has none.
+    InvalidRings
+    /// A coordinate is NaN, infinite, or snaps beyond `±UNION_MAX_GRID` grid cells from zero.
+    InvalidCoordinate
+    /// The distance is NaN or infinite, or takes a corner beyond `±UNION_MAX_GRID` grid cells.
+    InvalidDistance
+    /// `max_arc_sagitta` isn't a finite number above zero, or `limit` isn't a finite number from 1.
+    InvalidStyle
+    /// The outline would have more than `MAX_BUFFER_CORNERS` corners.
+    TooManyCorners
+}
+
+/// How the outline goes round a corner that points away from it.
+@derive(Copy, Eq, Show)
+pub enum CornerStyle {
+    /// An arc around the corner. `max_arc_sagitta` is the largest distance between the arc and its
+    /// chords, in the unit of the points. The chords lie inside the arc, and no chord spans more than a
+    /// right angle. Corners that point the other way may be left out if that moves the outline by no more
+    /// than `max_arc_sagitta`. Less than a sixteenth of a grid cell counts as that much.
+    Round { max_arc_sagitta: f64 }
+    /// The two sides go on until they meet. A tip farther from the corner than `limit` times the
+    /// distance is cut off square there. A line that turns straight back is cut at the corner.
+    Mitre { limit: f64 }
+    /// A straight cut from the end of one side to the start of the next.
+    Bevel
+}
+
+/// How the outline goes round the two ends of a line.
+@derive(Copy, Eq, Show)
+pub enum EndStyle {
+    /// A half circle around the end, with `max_arc_sagitta` as for `CornerStyle.Round`.
+    Round { max_arc_sagitta: f64 }
+    /// A straight cut through the end.
+    Flat
+    /// A straight cut that lies the distance beyond the end.
+    Square
+}
+
+/// Grows areas by a distance above zero, or shrinks them by one below zero.
+///
+/// - `points`, `ring_ends`, `area_ends`: areas in the layout of `union_areas`, in flat (x, y)
+///   coordinates of any unit. Degrees give nonsense, because a degree of longitude and one of
+///   latitude differ in length: project them first.
+/// - `distance`: in the unit of the points. It is the same all round.
+/// - `corners`: applies to outward corners when growing, and to inward ones when shrinking. The
+///   others keep their shape.
+/// - `grid_size`: in the unit of the points, as for `union_areas`.
+///
+/// The areas are joined first, as `union_areas` does it, so neighbours that share a side grow or
+/// shrink as one. A distance of zero does only that. Parts and holes that vanish are left out, and an
+/// empty result is no error.
+///
+/// With round corners, the outline lies the distance from the joined areas, to within
+/// `max_arc_sagitta` and one grid cell. That needs an outline within a sixteenth of
+/// `UNION_MAX_GRID` cells from zero. Farther out it is up to one and a half cells.
+///
+/// Mitred and bevelled corners depend on the direction of each side, however short it is. A side of only a
+/// few grid cells turns when it snaps, and moves such a corner by up to the distance times that angle. For
+/// a distance much longer than the sides, choose a grid much finer than the sides, or round corners.
+pub fn buffer_areas(
+    points: [Point2],
+    ring_ends: [u64],
+    area_ends: [u64],
+    distance: f64,
+    corners: CornerStyle,
+    grid_size: f64,
+) -> JoinedAreas fails { BufferError } {
+    let pen = BufferPen.new(distance, corners, .Flat, grid_size)?
+    let joined = buffer_joined_cells(points, ring_ends, area_ends, grid_size)?
+    if distance == 0.0 {
+        return buffer_scaled(move joined, grid_size)
+    }
+    pen.refine(joined.points)
+    let start = 0u64
+    for end in joined.ring_ends {
+        let ring = buffer_snapped(joined.points[start..end], pen.finer)
+        pen.draw_ring(move ring, .None)?
+        start = end
+    }
+    buffer_scaled(pen.finish(), grid_size)
+}
+
+/// Gives the area within a distance of lines.
+///
+/// - `points`, `line_ends`: `line_ends` holds, for each line, the position in `points` just after its
+///   last point. The coordinates are flat, as for `buffer_areas`, and snap to the grid.
+/// - `distance`: half the width of the result. Zero or less gives an empty result.
+/// - `corners`, `ends`: a line with at least three sides that ends where it starts has no ends, only
+///   corners. A line of one point becomes a circle with round ends, a square along the axes with square
+///   ones, and nothing with flat ones.
+///
+/// Where lines cross or meet, the result is one area. What `buffer_areas` says about distances holds here
+/// for the lines as they lie on the grid.
+pub fn buffer_lines(
+    points: [Point2],
+    line_ends: [u64],
+    distance: f64,
+    corners: CornerStyle,
+    ends: EndStyle,
+    grid_size: f64,
+) -> JoinedAreas fails { BufferError } {
+    let pen = BufferPen.new(distance, corners, ends, grid_size)?
+    if !union_ends_fit(line_ends, 1u64, points.len()) {
+        fail .InvalidRings
+    }
+    let cells = buffer_cells(points, grid_size)?
+    if distance <= 0.0 {
+        return JoinedAreas { points: [], ring_ends: [], area_ends: [] }
+    }
+    pen.refine(cells)
+    let start = 0u64
+    for end in line_ends {
+        let line = buffer_snapped(cells[start..end], pen.finer)
+        pen.draw_line(move line)?
+        start = end
+    }
+    buffer_scaled(pen.finish(), grid_size)
+}
+
+/// Draws outlines on a grid that may be finer than the caller's. All its lengths are in its own cells.
+priv struct BufferPen {
+    // Above zero to the right of the way that a ring runs, which is the outside of an area.
+    distance: f64
+    corners: CornerStyle
+    ends: EndStyle
+    // The largest angle between two corners of an arc. Zero if the style has no arcs.
+    corner_step: f64
+    // How deep a dent in a ring the corners may leave out.
+    dent: f64
+    end_step: f64
+    // How many of its cells make one of the caller's, along one axis.
+    finer: f64
+    // The outline being drawn, and all those before it.
+    outline: Vec<UnionPt>
+    outlines: BufferOutlines
+    drawn: u64
+}
+
+/// Closed outlines whose windings add up, given as rings of corners or as loose sides.
+priv struct BufferOutlines {
+    points: Vec<UnionPt> = []
+    ring_ends: Vec<u64> = []
+    sides: Vec<UnionSeg> = []
+}
+
+/// The way from one corner to the next: a unit vector and a length.
+@derive(Copy)
+priv struct BufferSide {
+    x: f64
+    y: f64
+    length: f64
+}
+
+/// A corner that stays for now, and how far from the given ring the side before it may lie.
+@derive(Copy)
+priv struct BufferKept {
+    point: UnionPt
+    stray: f64
+    stays: bool
+}
+
+/// A ring of corners, no two neighbours alike, with the side that starts at each. If `turn` is given, it is
+/// a line there and back, whose ends are the first corner and that one.
+priv struct BufferRing {
+    points: Vec<UnionPt>
+    sides: Vec<BufferSide>
+    turn: Option<u64>
+}
+
+priv fn BufferPen.new(
+    distance: f64,
+    corners: CornerStyle,
+    ends: EndStyle,
+    grid_size: f64,
+) -> BufferPen fails { BufferError } {
+    if !grid_size.is_finite() || grid_size <= 0.0 {
+        fail .InvalidGridSize
+    }
+    if !(distance / grid_size).is_finite() {
+        fail .InvalidDistance
+    }
+    BufferPen {
+        distance: distance / grid_size,
+        corners,
+        ends,
+        corner_step: match corners {
+            .Round { max_arc_sagitta } => buffer_arc_step(max_arc_sagitta, distance, grid_size)?,
+            .Mitre { limit } => if limit.is_finite() && limit >= 1.0 { 0.0 } else { fail .InvalidStyle },
+            .Bevel => 0.0,
+        },
+        dent: match corners {
+            .Round { max_arc_sagitta } => buffer_sagitta(max_arc_sagitta, grid_size) / grid_size,
+            .Mitre { .. } | .Bevel => 0.0,
+        },
+        end_step: match ends {
+            .Round { max_arc_sagitta } => buffer_arc_step(max_arc_sagitta, distance, grid_size)?,
+            .Flat | .Square => 0.0,
+        },
+        finer: 1.0,
+        outline: [],
+        outlines: BufferOutlines {},
+        drawn: 0u64,
+    }
+}
+
+/// Corners closer together than a sixteenth of a grid cell asks for would change nothing on that grid.
+priv fn buffer_sagitta(max_arc_sagitta: f64, grid_size: f64) -> f64 {
+    max_arc_sagitta.max(grid_size / 16.0)
+}
+
+/// The largest angle whose chord stays within the sagitta of an arc, but at most a quarter turn.
+priv fn buffer_arc_step(max_arc_sagitta: f64, distance: f64, grid_size: f64) -> f64 fails { BufferError } {
+    if !max_arc_sagitta.is_finite() || max_arc_sagitta <= 0.0 {
+        fail .InvalidStyle
+    }
+    let share = buffer_sagitta(max_arc_sagitta, grid_size) / distance.abs()
+    // sagitta = distance * (1 - cos(angle / 2)) = 2 * distance * sin(angle / 4)^2
+    if share < 0.25 { 4.0 * (share / 2.0).sqrt().asin() } else { std.f64.HALF_PI }
+}
+
+/// Moves to a finer grid if the outline of `points`, given in the caller's cells, fits on it.
+priv fn BufferPen.refine(mut pen: BufferPen, points: [Point2]) {
+    let farthest = 0.0f64
+    for p in points {
+        farthest = farthest.max(p.x.abs()).max(p.y.abs())
+    }
+    // Two covers the tip of a square end.
+    let reach = if pen.corners is .Mitre { limit } { limit.max(2.0) } else { 2.0 }
+    if (farthest + pen.distance.abs() * reach) * BUFFER_FINER < UNION_MAX_GRID.to_f64() {
+        pen.finer = BUFFER_FINER
+        pen.distance *= BUFFER_FINER
+        pen.dent *= BUFFER_FINER
+    }
+}
+
+priv fn BufferPen.draw_line(mut pen: BufferPen, move line: Vec<UnionPt>) fails { BufferError } {
+    let n = line.len()
+    if n == 1u64 {
+        // A side of no length: nothing but its two ends.
+        let east = BufferSide { x: 1.0, y: 0.0, length: 0.0 }
+        let west = BufferSide { x: -1.0, y: 0.0, length: 0.0 }
+        pen.draw_end(line[0u64], east)?
+        pen.draw_end(line[0u64], west)?
+        pen.close_outline()
+    } else if n > 3u64 && line[0u64] == line[n - 1u64] {
+        line.truncate(n - 1u64)
+        let back = line.clone()
+        back.reverse()
+        pen.draw_ring(move line, .None)?
+        pen.draw_ring(move back, .None)?
+    } else {
+        // There and back, so that each side of the line is on the right once.
+        for i in 1u64..(n - 1u64) {
+            line.push(line[n - 1u64 - i])
+        }
+        pen.draw_ring(move line, .Some(n - 1u64))?
+    }
+}
+
+/// Leaves out inward corners that round corners make no use of. That fills shallow dents, and moves the
+/// ring outward by at most what an arc may lie inside the true one, so the result stays as near to the truth.
+/// What fills a dent counts as one more piece of the shape, so it does no harm wherever it lies.
+///
+/// The first and last sides of a line stay, because its ends take their direction from them. This isn't for
+/// lines with flat or square ends: a strip near the end may then reach where no other piece does.
+priv fn BufferPen.without_dents(pen: BufferPen, points: [UnionPt], mut turn: Option<u64>) -> Vec<UnionPt> {
+    let n = points.len()
+    let far_end = turn
+    let kept: Vec<BufferKept> = []
+    for i in 0u64..=n {
+        let next = points[i % n]
+        let stray = 0.0f64
+        while kept.len() > 1u64 && !kept[kept.len() - 1u64].stays {
+            let last = kept[kept.len() - 1u64]
+            let before = kept[kept.len() - 2u64]
+            let bend = union_orient(before.point, last.point, next)
+            if before.point == next || bend == 0i64 || (bend > 0i64) == (pen.distance > 0.0) {
+                break
+            }
+            let far = stray.max(last.stray) + buffer_height(before.point, next, last.point)
+            if far > pen.dent {
+                break
+            }
+            kept.truncate(kept.len() - 1u64)
+            stray = far
+        }
+        if i < n {
+            let stays = match far_end {
+                .Some(end) => i <= 1u64 || i == n - 1u64 || (i + 1u64 >= end && i <= end + 1u64),
+                .None => false,
+            }
+            kept.push(BufferKept { point: next, stray, stays })
+            if far_end == .Some(i) {
+                turn = .Some(kept.len() - 1u64)
+            }
+        }
+    }
+    kept.map({ corner => corner.point })
+}
+
+/// Draws the outline on the right of a ring of different neighbours. If `turn` is given, the ring is a
+/// line there and back, whose ends are the first corner and that one.
+priv fn BufferPen.draw_ring(
+    mut pen: BufferPen,
+    move points: Vec<UnionPt>,
+    move turn: Option<u64>,
+) fails { BufferError } {
+    if pen.dent > 0.0 && (turn is .None || pen.ends is .Round { .. }) {
+        points = pen.without_dents(points, mut turn)
+    }
+    let n = points.len()
+    let sides = Vec.with_capacity<BufferSide>(n)
+    for i in 0u64..n {
+        sides.push(buffer_side(points[i], points[(i + 1u64) % n]))
+    }
+    let ring = BufferRing { points: move points, sides: move sides, turn }
+
+    // Sides much shorter than the distance have strips that nearly all lie on each other, and each crosses
+    // all the others. Such a run is joined on its own, and the outline follows the ring itself there.
+    let in_run = Vec.filled<bool>(n, false)
+    let first = 0u64
+    while first < n {
+        let end = first
+        let length = 0.0f64
+        let crossed = 0u64
+        while end < n && length + ring.sides[end].length <= pen.distance.abs() {
+            if !ring.points_away(end, pen.distance) && ring.cut_back(end, pen.distance) is .None {
+                crossed += 1u64
+            }
+            length += ring.sides[end].length
+            end += 1u64
+        }
+        if crossed >= BUFFER_RUN_CROSSED {
+            for edge in pen.joined_run(ring, first, end)? {
+                pen.outlines.sides.push(if pen.distance > 0.0 { edge } else { buffer_reversed(edge) })
+            }
+            for i in first..end {
+                in_run[i] = true
+            }
+        }
+        first = std.num.max(end, first + 1u64)
+    }
+
+    for i in 0u64..n {
+        match (in_run[(i + n - 1u64) % n], in_run[i]) {
+            (false, false) => pen.draw_corner(ring, i)?,
+            (false, true) => pen.draw_last_corner(ring, i)?,
+            (true, false) => pen.draw_first_corner(ring, i)?,
+            (true, true) => pen.mark_offset(ring.points[i], ring.sides[i], 0.0, 0.0)?,
+        }
+    }
+    pen.close_outline()
+}
+
+priv fn BufferPen.close_outline(mut pen: BufferPen) {
+    if pen.outline.len() > 1u64 && pen.outline[0u64] == pen.outline[pen.outline.len() - 1u64] {
+        pen.outline.truncate(pen.outline.len() - 1u64)
+    }
+    pen.outlines.points.append_copy(pen.outline)
+    pen.outlines.ring_ends.push(pen.outlines.points.len())
+    pen.outline.clear()
+}
+
+/// Gives the outline of the pieces along the sides from `first` to just before `end`, together with
+/// those at the corners where these sides end. It runs with the inside on its left.
+priv fn BufferPen.joined_run(
+    mut pen: BufferPen,
+    ring: BufferRing,
+    first: u64,
+    end: u64,
+) -> Vec<UnionSeg> fails { BufferError } {
+    let edges: Vec<UnionSeg> = []
+    if end - first > BUFFER_FEW_SIDES {
+        let part = div_up(end - first, BUFFER_FEW_SIDES)
+        let start = first
+        while start < end {
+            let stop = smaller(start + part, end)
+            edges.append_move(pen.joined_run(ring, start, stop)?)
+            start = stop
+        }
+    } else {
+        pen.draw_first_corner(ring, first)?
+        for i in (first + 1u64)..end {
+            pen.draw_corner(ring, i)?
+        }
+        pen.draw_last_corner(ring, end)?
+        // Back a little beyond the ring, so that no gap can open between it and the pieces.
+        let beyond = -BUFFER_OVERLAP.copysign(pen.distance)
+        for back in 1u64..=(end - first) {
+            let i = end - back
+            let side = ring.sides[i]
+            pen.mark_offset(ring.points[i], side, side.length, beyond)?
+            pen.mark_offset(ring.points[i], side, 0.0, beyond)?
+            pen.mark_offset(ring.points[i], side, 0.0, 0.0)?
+        }
+        union_collect_ring_raw_segs(pen.outline, mut edges)
+        pen.outline.clear()
+        if pen.distance < 0.0 {
+            for edge in mut edges {
+                edge = buffer_reversed(edge)
+            }
+        }
+    }
+    let joined = Vec.with_capacity<UnionSeg>(edges.len())
+    for edge in union_resolve_winding(move edges, .Join) {
+        joined.push(union_make_seg(edge.from, edge.to, 1i64))
+    }
+    joined
+}
+
+/// Starts an outline at a corner where only the side after it counts.
+priv fn BufferPen.draw_first_corner(mut pen: BufferPen, ring: BufferRing, i: u64) fails { BufferError } {
+    pen.mark_offset(ring.points[i], ring.sides[i], 0.0, 0.0)?
+    pen.mark_offset(ring.points[i], ring.sides[i], 0.0, pen.distance)?
+}
+
+/// Ends an outline at a corner where only the side before it and the corner itself count.
+priv fn BufferPen.draw_last_corner(mut pen: BufferPen, ring: BufferRing, i: u64) fails { BufferError } {
+    let at = i % ring.points.len()
+    let p = ring.points[at]
+    let next = ring.sides[at]
+    if ring.points_away(at, pen.distance) {
+        pen.draw_corner(ring, at)?
+    } else {
+        pen.mark_offset(p, ring.before(at), 0.0, pen.distance)?
+        pen.mark_offset(p, next, 0.0, 0.0)?
+        pen.mark_offset(p, next, 0.0, pen.distance)?
+    }
+    // A little of the next strip as well, so that no gap can open between the two outlines.
+    let along = next.length.min(BUFFER_OVERLAP)
+    pen.mark_offset(p, next, along, pen.distance)?
+    pen.mark_offset(p, next, along, 0.0)?
+    pen.mark_offset(p, next, 0.0, 0.0)?
+}
+
+priv fn BufferRing.before(ring: BufferRing, i: u64) -> BufferSide {
+    let n = ring.sides.len()
+    ring.sides[(i + n - 1u64) % n]
+}
+
+priv fn BufferRing.is_end(ring: BufferRing, i: u64) -> bool {
+    if ring.turn is .Some(last) { i == 0u64 || i == last } else { false }
+}
+
+/// Above zero if the ring turns left at a corner, below if right, and zero if it goes straight on or back.
+priv fn BufferRing.turn_at(ring: BufferRing, i: u64) -> i64 {
+    let n = ring.points.len()
+    union_orient(ring.points[(i + n - 1u64) % n], ring.points[i], ring.points[(i + 1u64) % n])
+}
+
+/// Whether the strips on both sides of a corner leave a gap, or just meet.
+priv fn BufferRing.points_away(ring: BufferRing, i: u64, distance: f64) -> bool {
+    let turn = ring.turn_at(i)
+    turn == 0i64 || (turn > 0i64) == (distance > 0.0)
+}
+
+/// How far before an inward corner the edges of the two strips cross, if that is within the nearer half of
+/// both sides, and the turn is no sharper than a right angle. Then what lies behind the crossing is covered by
+/// the other strip, and the outline may turn there. Otherwise it goes by way of the corner itself, which is
+/// right for any sides but crosses more.
+priv fn BufferRing.cut_back(ring: BufferRing, i: u64, distance: f64) -> Option<f64> {
+    let a = ring.before(i)
+    let b = ring.sides[i]
+    let cos = a.x * b.x + a.y * b.y
+    let back = distance.abs() * (a.x * b.y - a.y * b.x).abs() / (1.0 + cos)
+    if cos >= 0.0 && back <= a.length.min(b.length) / 2.0 { .Some(back) } else { .None }
+}
+
+/// Draws the outline round a corner, from the end of the strip before it to the start of the one after.
+priv fn BufferPen.draw_corner(mut pen: BufferPen, ring: BufferRing, i: u64) fails { BufferError } {
+    let p = ring.points[i]
+    let a = ring.before(i)
+    let b = ring.sides[i]
+    let d = pen.distance
+    if ring.is_end(i) {
+        return pen.draw_end(p, a)?
+    }
+    let cos = a.x * b.x + a.y * b.y
+    let sin = (a.x * b.y - a.y * b.x).abs()
+    if !ring.points_away(i, d) {
+        if ring.cut_back(i, d) is .Some(back) {
+            pen.mark_offset(p, a, -back, d)?
+        } else {
+            pen.mark_offset(p, a, 0.0, d)?
+            pen.mark_offset(p, a, 0.0, 0.0)?
+            pen.mark_offset(p, b, 0.0, d)?
+        }
+        return
+    }
+    match pen.corners {
+        .Round { .. } => {
+            let angle = sin.atan2(cos)
+            pen.draw_arc(p, a, if d > 0.0 { angle } else { -angle }, (angle / pen.corner_step).ceil())?
+            pen.mark_offset(p, b, 0.0, d)?
+        }
+        .Mitre { limit } => {
+            let half_cos = ((1.0 + cos) / 2.0).max(0.0).sqrt()
+            if half_cos * limit >= 1.0 {
+                pen.mark_offset(p, a, d.abs() * sin / (1.0 + cos), d)?
+            } else {
+                let straight_back = ring.turn_at(i) == 0i64
+                let on = if straight_back { 0.0 } else { d.abs() * (limit - half_cos) / ((1.0 - cos) / 2.0).sqrt() }
+                pen.mark_offset(p, a, on, d)?
+                pen.mark_offset(p, b, -on, d)?
+            }
+        }
+        .Bevel => {
+            pen.mark_offset(p, a, 0.0, d)?
+            pen.mark_offset(p, b, 0.0, d)?
+        }
+    }
+}
+
+/// Draws the outline round the end of a line, from the right of its last side to the left.
+priv fn BufferPen.draw_end(mut pen: BufferPen, p: UnionPt, side: BufferSide) fails { BufferError } {
+    let d = pen.distance
+    let beyond = if pen.ends is .Square { d } else { 0.0 }
+    if pen.ends is .Round { .. } {
+        pen.draw_arc(p, side, std.f64.PI, 2.0 * (std.f64.HALF_PI / pen.end_step).ceil())?
+    } else {
+        pen.mark_offset(p, side, beyond, d)?
+    }
+    pen.mark_offset(p, side, beyond, -d)?
+}
+
+/// Marks the points of an arc around `p`, from the right of `side` on. A positive angle goes to the left.
+/// The last point is left to the caller, who knows it exactly.
+priv fn BufferPen.draw_arc(
+    mut pen: BufferPen,
+    p: UnionPt,
+    side: BufferSide,
+    angle: f64,
+    steps: f64,
+) fails { BufferError } {
+    for i in 0u64..steps.to_u64() {
+        let (sin, cos) = (angle * i.to_f64() / steps).sin_cos()
+        pen.mark_offset(p, side, pen.distance * sin, pen.distance * cos)?
+    }
+}
+
+/// Adds the point that lies `along` in the direction of `side` from `p`, and `right` to the right of it.
+priv fn BufferPen.mark_offset(
+    mut pen: BufferPen,
+    p: UnionPt,
+    side: BufferSide,
+    along: f64,
+    right: f64,
+) fails { BufferError } {
+    let x = (p.x.to_f64() + along * side.x + right * side.y + 0.5).floor()
+    let y = (p.y.to_f64() + along * side.y - right * side.x + 0.5).floor()
+    // Written so that NaN fails as well.
+    if !(x.abs() <= UNION_MAX_GRID.to_f64() && y.abs() <= UNION_MAX_GRID.to_f64()) {
+        fail .InvalidDistance
+    }
+    if pen.drawn == MAX_BUFFER_CORNERS {
+        fail .TooManyCorners
+    }
+    pen.drawn += 1u64
+    let corner = UnionPt { x: x.to_i64(), y: y.to_i64() }
+    if pen.outline.len() == 0u64 || pen.outline[pen.outline.len() - 1u64] != corner {
+        pen.outline.push(corner)
+    }
+}
+
+/// Joins all that was drawn. The result is in the caller's cells.
+priv fn BufferPen.finish(move pen: BufferPen) -> JoinedAreas {
+    let BufferPen { outlines, finer, .. } = move pen
+    let areas = buffer_wound(move outlines, 1.0 / finer)
+    if finer == 1.0 {
+        return areas
+    }
+    // Its rings are the outline of the result, so snapping them to the caller's grid is all that is left.
+    let snapped = BufferOutlines {}
+    let start = 0u64
+    for end in areas.ring_ends {
+        snapped.points.append_copy(buffer_snapped(areas.points[start..end], 1.0))
+        snapped.ring_ends.push(snapped.points.len())
+        start = end
+    }
+    buffer_wound(move snapped, 1.0)
+}
+
+/// Gives what the outlines wind around more often to the left than to the right.
+priv fn buffer_wound(move outlines: BufferOutlines, cell: f64) -> JoinedAreas {
+    if outlines.ring_ends.len() == 1u64 && outlines.sides.len() == 0u64 && buffer_is_simple(outlines.points) {
+        return buffer_one_area(outlines.points, cell)
+    }
+    let BufferOutlines { points, ring_ends, sides } = move outlines
+    let start = 0u64
+    for end in ring_ends {
+        union_collect_ring_raw_segs(points[start..end], mut sides)
+        start = end
+    }
+    union_finish(move sides, cell, .Join)
+}
+
+/// The same as `union_areas`, but in grid cells.
+priv fn buffer_joined_cells(
+    points: [Point2],
+    ring_ends: [u64],
+    area_ends: [u64],
+    grid_size: f64,
+) -> JoinedAreas fails { BufferError } {
+    if area_ends == [1u64] && ring_ends == [points.len()] {
+        let ring = buffer_snapped(buffer_cells(points, grid_size)?, 1.0)
+        if buffer_is_simple(ring) {
+            if union_i128_is_neg(union_ring_twice_area(ring)) {
+                ring.reverse()
+            }
+            return buffer_one_area(ring, 1.0)
+        }
+    }
+    let edges = Vec.with_capacity<UnionSeg>(points.len())
+    try {
+        union_append_areas(points, ring_ends, area_ends, grid_size, mut edges)?
+    } catch {
+        UnionError.InvalidGridSize => fail BufferError.InvalidGridSize,
+        UnionError.InvalidRings => fail BufferError.InvalidRings,
+        UnionError.InvalidCoordinate => fail BufferError.InvalidCoordinate,
+    }
+    union_finish(move edges, 1.0, .Join)
+}
+
+/// The area inside a simple ring that runs to the left around it, and nothing for one that runs to the right.
+priv fn buffer_one_area(ring: [UnionPt], cell: f64) -> JoinedAreas {
+    let corners = union_clean_and_canonicalize_ring(ring)
+    if corners.len() < 3u64 || union_i128_is_neg(union_ring_twice_area(corners)) {
+        return JoinedAreas { points: [], ring_ends: [], area_ends: [] }
+    }
+    JoinedAreas {
+        points: corners.map({ p => Point2 { x: p.x.to_f64() * cell, y: p.y.to_f64() * cell } }),
+        ring_ends: [corners.len()],
+        area_ends: [1u64],
+    }
+}
+
+/// Whether a ring neither crosses nor touches itself, nor runs through a cell that holds another of its
+/// corners. Such a ring is its own outline, with no need to join anything.
+///
+/// Only rings with few changes of direction are looked at. For the others it says no.
+priv fn buffer_is_simple(ring: [UnionPt]) -> bool {
+    let n = ring.len()
+    if n < 3u64 {
+        return false
+    }
+    // Chains that go one way along both axes can't cross themselves.
+    let chains: Vec<u64> = []
+    let way = (false, false)
+    for i in 0u64..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        if a == b {
+            return false
+        }
+        let this = (b.x >= a.x, b.y >= a.y)
+        if i == 0u64 || this.0 != way.0 || this.1 != way.1 {
+            chains.push(i)
+        }
+        way = this
+    }
+    if chains.len() * chains.len() > 16u64 * n {
+        return false
+    }
+    chains.push(n)
+    for i in 0u64..(chains.len() - 1u64) {
+        for j in (i + 1u64)..(chains.len() - 1u64) {
+            if !buffer_are_apart(ring, chains[i], chains[i + 1u64], chains[j], chains[j + 1u64]) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Whether two chains of sides, `a` to just before `a_end` and `b` to just before `b_end`, meet nowhere but
+/// at a corner that they share. Each call halves a chain, so it goes no deeper than the bits of its length.
+priv fn buffer_are_apart(ring: [UnionPt], a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
+    let n = ring.len()
+    let p = ring[a]
+    let q = ring[a_end % n]
+    let r = ring[b]
+    let s = ring[b_end % n]
+    if buffer_ranges_miss(p.x, q.x, r.x, s.x) || buffer_ranges_miss(p.y, q.y, r.y, s.y) {
+        return true
+    }
+    if a_end - a > 1u64 && a_end - a >= b_end - b {
+        let middle = a + (a_end - a) / 2u64
+        return buffer_are_apart(ring, a, middle, b, b_end) && buffer_are_apart(ring, middle, a_end, b, b_end)
+    }
+    if b_end - b > 1u64 {
+        let middle = b + (b_end - b) / 2u64
+        return buffer_are_apart(ring, a, a_end, b, middle) && buffer_are_apart(ring, a, a_end, middle, b_end)
+    }
+    if a_end == b {
+        return !union_seg_hits_pixel(p, q, s) && !union_seg_hits_pixel(r, s, p)
+    }
+    if b_end % n == a {
+        return !union_seg_hits_pixel(r, s, q) && !union_seg_hits_pixel(p, q, r)
+    }
+    !union_segs_intersect_or_touch(p, q, r, s)
+        && !union_seg_hits_pixel(p, q, r)
+        && !union_seg_hits_pixel(p, q, s)
+        && !union_seg_hits_pixel(r, s, p)
+        && !union_seg_hits_pixel(r, s, q)
+}
+
+priv fn buffer_ranges_miss(a: i64, b: i64, c: i64, d: i64) -> bool {
+    std.num.max(a, b) < std.num.min(c, d) || std.num.max(c, d) < std.num.min(a, b)
+}
+
+/// Snaps points to the grid. The result is in grid cells.
+priv fn buffer_cells(points: [Point2], grid_size: f64) -> Vec<Point2> fails { BufferError } {
+    let cells = Vec.with_capacity<Point2>(points.len())
+    for p in points {
+        let cell = Point2 { x: (p.x / grid_size + 0.5).floor(), y: (p.y / grid_size + 0.5).floor() }
+        // Written so that NaN fails as well.
+        if !(cell.x.abs() <= UNION_MAX_GRID.to_f64() && cell.y.abs() <= UNION_MAX_GRID.to_f64()) {
+            fail .InvalidCoordinate
+        }
+        cells.push(cell)
+    }
+    cells
+}
+
+/// The cells of points on a grid `finer` times as fine as their unit. Neighbours in one cell become one.
+priv fn buffer_snapped(points: [Point2], finer: f64) -> Vec<UnionPt> {
+    let cells = Vec.with_capacity<UnionPt>(points.len())
+    for p in points {
+        let cell = UnionPt {
+            x: (p.x * finer + 0.5).floor().to_i64(),
+            y: (p.y * finer + 0.5).floor().to_i64(),
+        }
+        if cells.len() == 0u64 || cells[cells.len() - 1u64] != cell {
+            cells.push(cell)
+        }
+    }
+    cells
+}
+
+priv fn buffer_side(a: UnionPt, b: UnionPt) -> BufferSide {
+    let x = (b.x - a.x).to_f64()
+    let y = (b.y - a.y).to_f64()
+    let length = x.hypot(y)
+    BufferSide { x: x / length, y: y / length, length }
+}
+
+/// How far `p` lies from the line through `a` and `b`.
+priv fn buffer_height(a: UnionPt, b: UnionPt, p: UnionPt) -> f64 {
+    let side = buffer_side(a, b)
+    ((p.x - a.x).to_f64() * side.y - (p.y - a.y).to_f64() * side.x).abs()
+}
+
+priv fn buffer_reversed(edge: UnionSeg) -> UnionSeg {
+    UnionSeg { delta: UnionWinding { a: -edge.delta.a, b: 0i64 }, ..edge }
+}
+
+priv fn buffer_scaled(move areas: JoinedAreas, grid_size: f64) -> JoinedAreas {
+    for p in mut areas.points {
+        p.x *= grid_size
+        p.y *= grid_size
+    }
+    areas
+}
