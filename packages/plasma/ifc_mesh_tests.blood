@@ -1,0 +1,325 @@
+namespace plasma
+
+// Tests for `ifc_mesh.blood`:
+// - All 6 mesh forms (IFCFACETEDBREP, IFCFACETEDBREPWITHVOIDS, IFCTRIANGULATEDFACESET,
+//   IFCPOLYGONALFACESET, IFCSHELLBASEDSURFACEMODEL, IFCFACEBASEDSURFACEMODEL) plus IFCMAPPEDITEM
+// - IFC2X3 (mm) and IFC4 (ft), PnIndex lookup, unused points ignored for min_z
+// - Stepped floor, sloped attic roof, room with column hole (brep + polygonal face with voids),
+//   inward-facing box, and slightly bent self-crossing bowtie face
+// - Every error path (0/out-of-range indices, too few points, missing refs, mixed mesh+extruded,
+//   unsupported curved/TIN/boolean entities, mapped-item cycle, all-upright degenerate mesh)
+// - 1,000 randomized synthetic 3D meshes checking face projection invariants and exact min_z
+
+priv fn ifc_mesh_test_close(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn ifc_mesh_test_ring_area(pts: [IfcPoint2D]) -> f64 {
+    let n = pts.len()
+    if n < 4u64 {
+        return 0.0
+    }
+    let ox = pts[0u64].x
+    let oy = pts[0u64].y
+    let sum = 0.0
+    for i in 0u64..(n - 1u64) {
+        let a = pts[i]
+        let b = pts[i + 1u64]
+        sum += (a.x - ox) * (b.y - oy) - (b.x - ox) * (a.y - oy)
+    }
+    sum * 0.5
+}
+
+priv fn ifc_mesh_test_poly_area(p: IfcPolygon2D) -> f64 {
+    let a = ifc_mesh_test_ring_area(p.outer.view_of())
+    for h in p.holes {
+        a += ifc_mesh_test_ring_area(h.view_of())
+    }
+    a
+}
+
+priv fn ifc_mesh_test_bbox(polys: [IfcPolygon2D]) -> (f64, f64, f64, f64) {
+    let min_x = polys[0u64].outer[0u64].x
+    let max_x = min_x
+    let min_y = polys[0u64].outer[0u64].y
+    let max_y = min_y
+    for p in polys {
+        for pt in p.outer {
+            if pt.x < min_x { min_x = pt.x }
+            if pt.x > max_x { max_x = pt.x }
+            if pt.y < min_y { min_y = pt.y }
+            if pt.y > max_y { max_y = pt.y }
+        }
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+test "ifc mesh box in all six mesh forms plus mapped item mm and feet" {
+    // 1. IFC2X3 IFCFACETEDBREP box (4000 x 3000 x 2800 mm) at z in [500, 3300],
+    //    and IFCFACETEDBREPWITHVOIDS with a deeper interior void at z = 100 (void must be ignored!).
+    let ifc_brep = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC2X3'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,500.));\n#2=IFCCARTESIANPOINT((4000.,0.,500.));\n#3=IFCCARTESIANPOINT((4000.,3000.,500.));\n#4=IFCCARTESIANPOINT((0.,3000.,500.));\n#5=IFCCARTESIANPOINT((0.,0.,3300.));\n#6=IFCCARTESIANPOINT((4000.,0.,3300.));\n#7=IFCCARTESIANPOINT((4000.,3000.,3300.));\n#8=IFCCARTESIANPOINT((0.,3000.,3300.));\n#11=IFCPOLYLOOP((#1,#4,#3,#2));\n#12=IFCPOLYLOOP((#5,#6,#7,#8));\n#13=IFCPOLYLOOP((#1,#2,#6,#5));\n#14=IFCPOLYLOOP((#2,#3,#7,#6));\n#15=IFCPOLYLOOP((#3,#4,#8,#7));\n#16=IFCPOLYLOOP((#4,#1,#5,#8));\n#21=IFCFACEOUTERBOUND(#11,.T.);\n#22=IFCFACEOUTERBOUND(#12,.T.);\n#23=IFCFACEOUTERBOUND(#13,.T.);\n#24=IFCFACEOUTERBOUND(#14,.T.);\n#25=IFCFACEOUTERBOUND(#15,.T.);\n#26=IFCFACEOUTERBOUND(#16,.T.);\n#31=IFCFACE((#21));\n#32=IFCFACE((#22));\n#33=IFCFACE((#23));\n#34=IFCFACE((#24));\n#35=IFCFACE((#25));\n#36=IFCFACE((#26));\n#40=IFCCLOSEDSHELL((#31,#32,#33,#34,#35,#36));\n#41=IFCFACETEDBREP(#40);\n#42=IFCSHAPEREPRESENTATION($,'Body','Brep',(#41));\n#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));\n#50=IFCCARTESIANPOINT((1000.,1000.,100.));\n#51=IFCCARTESIANPOINT((2000.,1000.,100.));\n#52=IFCCARTESIANPOINT((2000.,2000.,100.));\n#53=IFCPOLYLOOP((#50,#51,#52));\n#54=IFCFACEOUTERBOUND(#53,.T.);\n#55=IFCFACE((#54));\n#56=IFCCLOSEDSHELL((#55));\n#57=IFCFACETEDBREPWITHVOIDS(#40,(#56));\n#58=IFCSHAPEREPRESENTATION($,'Body','Brep',(#57));\n#59=IFCPRODUCTDEFINITIONSHAPE($,$,(#58));\n#60=IFCOPENSHELL((#31,#32,#33,#34,#35,#36));\n#61=IFCSHELLBASEDSURFACEMODEL((#60));\n#62=IFCSHAPEREPRESENTATION($,'Body','SurfaceModel',(#61));\n#63=IFCPRODUCTDEFINITIONSHAPE($,$,(#62));\n#64=IFCCONNECTEDFACESET((#31,#32,#33,#34,#35,#36));\n#65=IFCFACEBASEDSURFACEMODEL((#64));\n#66=IFCSHAPEREPRESENTATION($,'Body','SurfaceModel',(#65));\n#67=IFCPRODUCTDEFINITIONSHAPE($,$,(#66));\n#70=IFCCARTESIANPOINT((1000.,2000.,0.));\n#71=IFCAXIS2PLACEMENT3D(#70,$,$);\n#72=IFCREPRESENTATIONMAP(#71,#42);\n#73=IFCCARTESIANPOINT((0.,0.,0.));\n#74=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#73,$,$);\n#75=IFCMAPPEDITEM(#72,#74);\n#76=IFCSHAPEREPRESENTATION($,'Body','MappedRepresentation',(#75));\n#77=IFCPRODUCTDEFINITIONSHAPE($,$,(#76));\nENDSEC;\nEND-ISO-10303-21;\n"
+
+    let f_brep = read_step(std.bytes.of_str(ifc_brep).view_of())?
+    let id_t = IfcTransform.identity()
+
+    // FacetedBrep, FacetedBrepWithVoids, ShellBasedSurfaceModel, FaceBasedSurfaceModel all yield
+    // exactly 2 non-upright faces (floor + ceiling, 4000x3000 mm = 12,000,000 mm^2 each) and min_z = 500.
+    let shape_ids: [u64; 4] = [43u64, 59u64, 63u64, 67u64]
+    for sid in shape_ids {
+        let out = read_ifc_mesh_outline(f_brep, sid, id_t)?
+        assert out.polygons.len() == 2u64
+        assert ifc_mesh_test_close(out.min_z, 500.0, 1.0e-9)
+        for p in out.polygons {
+            assert p.holes.len() == 0u64
+            assert p.outer.len() == 5u64
+            assert p.outer[0u64] == p.outer[4u64]
+            assert ifc_mesh_test_close(ifc_mesh_test_poly_area(p), 12000000.0, 1.0e-6)
+        }
+        let (x0, y0, x1, y1) = ifc_mesh_test_bbox(out.polygons.view_of())
+        assert ifc_mesh_test_close(x0, 0.0, 1.0e-9)
+        assert ifc_mesh_test_close(y0, 0.0, 1.0e-9)
+        assert ifc_mesh_test_close(x1, 4000.0, 1.0e-9)
+        assert ifc_mesh_test_close(y1, 3000.0, 1.0e-9)
+    }
+
+    // Mapped item applies MappingOrigin (+1000, +2000, 0), then MappingTarget (0, 0, 0),
+    // then placement (+500, +500, +100) -> total offset (+1500, +2500, +100).
+    let placed = IfcTransform {
+        x_axis: IfcVec3 { x: 1.0, y: 0.0, z: 0.0 },
+        y_axis: IfcVec3 { x: 0.0, y: 1.0, z: 0.0 },
+        z_axis: IfcVec3 { x: 0.0, y: 0.0, z: 1.0 },
+        origin: IfcVec3 { x: 500.0, y: 500.0, z: 100.0 },
+    }
+    let out_map = read_ifc_mesh_outline(f_brep, 77u64, placed)?
+    assert out_map.polygons.len() == 2u64
+    assert ifc_mesh_test_close(out_map.min_z, 600.0, 1.0e-9)
+    let (mx0, my0, mx1, my1) = ifc_mesh_test_bbox(out_map.polygons.view_of())
+    assert ifc_mesh_test_close(mx0, 1500.0, 1.0e-9)
+    assert ifc_mesh_test_close(my0, 2500.0, 1.0e-9)
+    assert ifc_mesh_test_close(mx1, 5500.0, 1.0e-9)
+    assert ifc_mesh_test_close(my1, 5500.0, 1.0e-9)
+
+    // 2. IFC4 IFCTRIANGULATEDFACESET and IFCPOLYGONALFACESET box in feet (30 x 20 x 10 ft),
+    //    using PnIndex and an unused decoy point #1 at z = -9999.0 (must NOT affect min_z!).
+    let ifc_sets = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINTLIST3D(((0.,0.,-9999.),(10.,20.,5.),(40.,20.,5.),(40.,40.,5.),(10.,40.,5.),(10.,20.,15.),(40.,20.,15.),(40.,40.,15.),(10.,40.,15.)));\n#2=IFCTRIANGULATEDFACESET(#1,$,.T.,((1,3,2),(1,4,3),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)),(2,3,4,5,6,7,8,9));\n#3=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#2));\n#4=IFCPRODUCTDEFINITIONSHAPE($,$,(#3));\n#11=IFCINDEXEDPOLYGONALFACE((1,4,3,2));\n#12=IFCINDEXEDPOLYGONALFACE((5,6,7,8));\n#13=IFCINDEXEDPOLYGONALFACE((1,2,6,5));\n#14=IFCINDEXEDPOLYGONALFACE((2,3,7,6));\n#15=IFCINDEXEDPOLYGONALFACE((3,4,8,7));\n#16=IFCINDEXEDPOLYGONALFACE((4,1,5,8));\n#17=IFCPOLYGONALFACESET(#1,.T.,(#11,#12,#13,#14,#15,#16),(2,3,4,5,6,7,8,9));\n#18=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#17));\n#19=IFCPRODUCTDEFINITIONSHAPE($,$,(#18));\nENDSEC;\nEND-ISO-10303-21;\n"
+
+    let f_sets = read_step(std.bytes.of_str(ifc_sets).view_of())?
+    let out_tri = read_ifc_mesh_outline(f_sets, 4u64, id_t)?
+    // 4 non-upright triangles (2 bottom + 2 top, each 30*20/2 = 300 ft^2).
+    assert out_tri.polygons.len() == 4u64
+    assert ifc_mesh_test_close(out_tri.min_z, 5.0, 1.0e-9)
+    let tri_sum = 0.0
+    for p in out_tri.polygons {
+        assert p.outer.len() == 4u64
+        tri_sum += ifc_mesh_test_poly_area(p)
+    }
+    assert ifc_mesh_test_close(tri_sum, 1200.0, 1.0e-6)
+
+    let out_poly = read_ifc_mesh_outline(f_sets, 19u64, id_t)?
+    // 2 non-upright quads (bottom + top, each 30*20 = 600 ft^2).
+    assert out_poly.polygons.len() == 2u64
+    assert ifc_mesh_test_close(out_poly.min_z, 5.0, 1.0e-9)
+    for p in out_poly.polygons {
+        assert ifc_mesh_test_close(ifc_mesh_test_poly_area(p), 600.0, 1.0e-6)
+    }
+    let (px0, py0, px1, py1) = ifc_mesh_test_bbox(out_poly.polygons.view_of())
+    assert ifc_mesh_test_close(px0, 10.0, 1.0e-9)
+    assert ifc_mesh_test_close(py0, 20.0, 1.0e-9)
+    assert ifc_mesh_test_close(px1, 40.0, 1.0e-9)
+    assert ifc_mesh_test_close(py1, 40.0, 1.0e-9)
+}
+
+test "ifc mesh stepped floor attic column hole inward box and bent bowtie face" {
+    let id_t = IfcTransform.identity()
+
+    // 1. Stepped floor room (lower half [0,4]x[0,4] at z=0, upper half [4,8]x[0,4] at z=1.5, flat roof at z=4).
+    let ifc_step = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(4.,0.,0.),(4.,4.,0.),(0.,4.,0.),(4.,0.,1.5),(8.,0.,1.5),(8.,4.,1.5),(4.,4.,1.5),(0.,0.,4.),(8.,0.,4.),(8.,4.,4.),(0.,4.,4.)));\n#10=IFCINDEXEDPOLYGONALFACE((1,4,3,2));\n#11=IFCINDEXEDPOLYGONALFACE((2,3,8,5));\n#12=IFCINDEXEDPOLYGONALFACE((5,8,7,6));\n#13=IFCINDEXEDPOLYGONALFACE((9,10,11,12));\n#14=IFCINDEXEDPOLYGONALFACE((1,2,5,6,10,9));\n#15=IFCINDEXEDPOLYGONALFACE((4,12,11,7,8,3));\n#16=IFCINDEXEDPOLYGONALFACE((1,9,12,4));\n#17=IFCINDEXEDPOLYGONALFACE((6,7,11,10));\n#20=IFCPOLYGONALFACESET(#1,.T.,(#10,#11,#12,#13,#14,#15,#16,#17),$);\n#21=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#20));\n#22=IFCPRODUCTDEFINITIONSHAPE($,$,(#21));\nENDSEC;\nEND-ISO-10303-21;\n"
+    let f_step = read_step(std.bytes.of_str(ifc_step).view_of())?
+    let out_step = read_ifc_mesh_outline(f_step, 22u64, id_t)?
+    // Non-upright faces: lower floor (16 m^2), upper floor (16 m^2), roof (32 m^2); vertical riser #11 and 4 walls skipped!
+    assert out_step.polygons.len() == 3u64
+    assert ifc_mesh_test_close(out_step.min_z, 0.0, 1.0e-9)
+    assert ifc_mesh_test_close(ifc_mesh_test_poly_area(out_step.polygons[0u64]), 16.0, 1.0e-6)
+    assert ifc_mesh_test_close(ifc_mesh_test_poly_area(out_step.polygons[1u64]), 16.0, 1.0e-6)
+    assert ifc_mesh_test_close(ifc_mesh_test_poly_area(out_step.polygons[2u64]), 32.0, 1.0e-6)
+
+    // 2. Attic with gable roof (floor [0,6]x[0,10] at z=3, ridge along x=3 at z=6, vertical gable ends skipped).
+    let ifc_attic = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINTLIST3D(((0.,0.,3.),(6.,0.,3.),(6.,10.,3.),(0.,10.,3.),(3.,0.,6.),(3.,10.,6.)));\n#10=IFCINDEXEDPOLYGONALFACE((1,4,3,2));\n#11=IFCINDEXEDPOLYGONALFACE((1,5,6,4));\n#12=IFCINDEXEDPOLYGONALFACE((2,3,6,5));\n#13=IFCINDEXEDPOLYGONALFACE((1,2,5));\n#14=IFCINDEXEDPOLYGONALFACE((3,4,6));\n#20=IFCPOLYGONALFACESET(#1,.T.,(#10,#11,#12,#13,#14),$);\n#21=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#20));\n#22=IFCPRODUCTDEFINITIONSHAPE($,$,(#21));\nENDSEC;\nEND-ISO-10303-21;\n"
+    let f_attic = read_step(std.bytes.of_str(ifc_attic).view_of())?
+    let out_attic = read_ifc_mesh_outline(f_attic, 22u64, id_t)?
+    // Non-upright faces: floor (60 m^2) + left roof slope (30 m^2) + right roof slope (30 m^2); 2 vertical gables skipped.
+    assert out_attic.polygons.len() == 3u64
+    assert ifc_mesh_test_close(out_attic.min_z, 3.0, 1.0e-9)
+    assert ifc_mesh_test_close(ifc_mesh_test_poly_area(out_attic.polygons[0u64]), 60.0, 1.0e-6)
+    assert ifc_mesh_test_close(ifc_mesh_test_poly_area(out_attic.polygons[1u64]), 30.0, 1.0e-6)
+    assert ifc_mesh_test_close(ifc_mesh_test_poly_area(out_attic.polygons[2u64]), 30.0, 1.0e-6)
+
+    // 3. Room with a 2x2 column hole inside a 10x10 floor & ceiling (both IFCINDEXEDPOLYGONALFACEWITHVOIDS and IFCFACETEDBREP).
+    let ifc_hole = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(10.,0.,0.),(10.,10.,0.),(0.,10.,0.),(4.,4.,0.),(6.,4.,0.),(6.,6.,0.),(4.,6.,0.),(0.,0.,3.),(10.,0.,3.),(10.,10.,3.),(0.,10.,3.),(4.,4.,3.),(6.,4.,3.),(6.,6.,3.),(4.,6.,3.)));\n#10=IFCINDEXEDPOLYGONALFACEWITHVOIDS((1,2,3,4),((5,6,7,8)));\n#11=IFCINDEXEDPOLYGONALFACEWITHVOIDS((9,10,11,12),((13,14,15,16)));\n#12=IFCPOLYGONALFACESET(#1,.F.,(#10,#11),$);\n#13=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#12));\n#14=IFCPRODUCTDEFINITIONSHAPE($,$,(#13));\n#20=IFCCARTESIANPOINT((0.,0.,0.));\n#21=IFCCARTESIANPOINT((10.,0.,0.));\n#22=IFCCARTESIANPOINT((10.,10.,0.));\n#23=IFCCARTESIANPOINT((0.,10.,0.));\n#24=IFCCARTESIANPOINT((4.,4.,0.));\n#25=IFCCARTESIANPOINT((6.,4.,0.));\n#26=IFCCARTESIANPOINT((6.,6.,0.));\n#27=IFCCARTESIANPOINT((4.,6.,0.));\n#28=IFCPOLYLOOP((#20,#21,#22,#23));\n#29=IFCPOLYLOOP((#24,#25,#26,#27));\n#30=IFCFACEOUTERBOUND(#28,.F.);\n#31=IFCFACEBOUND(#29,.T.);\n#32=IFCFACE((#30,#31));\n#33=IFCCLOSEDSHELL((#32));\n#34=IFCFACETEDBREP(#33);\n#35=IFCSHAPEREPRESENTATION($,'Body','Brep',(#34));\n#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));\nENDSEC;\nEND-ISO-10303-21;\n"
+    let f_hole = read_step(std.bytes.of_str(ifc_hole).view_of())?
+    let out_h1 = read_ifc_mesh_outline(f_hole, 14u64, id_t)?
+    assert out_h1.polygons.len() == 2u64
+    for p in out_h1.polygons {
+        assert p.holes.len() == 1u64
+        assert ifc_mesh_test_ring_area(p.outer.view_of()) > 0.0
+        assert ifc_mesh_test_ring_area(p.holes[0u64].view_of()) < 0.0
+        assert ifc_mesh_test_close(ifc_mesh_test_poly_area(p), 96.0, 1.0e-6)
+    }
+    let out_h2 = read_ifc_mesh_outline(f_hole, 36u64, id_t)?
+    assert out_h2.polygons.len() == 1u64
+    assert out_h2.polygons[0u64].holes.len() == 1u64
+    assert ifc_mesh_test_close(ifc_mesh_test_poly_area(out_h2.polygons[0u64]), 96.0, 1.0e-6)
+
+    // 4. Box with all faces turned inwards (all Orientation = .F. and reversed loops): identical result!
+    let ifc_inward = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC2X3'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,2.));\n#2=IFCCARTESIANPOINT((5.,0.,2.));\n#3=IFCCARTESIANPOINT((5.,4.,2.));\n#4=IFCCARTESIANPOINT((0.,4.,2.));\n#5=IFCCARTESIANPOINT((0.,0.,5.));\n#6=IFCCARTESIANPOINT((5.,0.,5.));\n#7=IFCCARTESIANPOINT((5.,4.,5.));\n#8=IFCCARTESIANPOINT((0.,4.,5.));\n#11=IFCPOLYLOOP((#1,#2,#3,#4));\n#12=IFCPOLYLOOP((#5,#8,#7,#6));\n#13=IFCPOLYLOOP((#1,#5,#6,#2));\n#14=IFCPOLYLOOP((#2,#6,#7,#3));\n#15=IFCPOLYLOOP((#3,#7,#8,#4));\n#16=IFCPOLYLOOP((#4,#8,#5,#1));\n#21=IFCFACEOUTERBOUND(#11,.F.);\n#22=IFCFACEOUTERBOUND(#12,.F.);\n#23=IFCFACEOUTERBOUND(#13,.F.);\n#24=IFCFACEOUTERBOUND(#14,.F.);\n#25=IFCFACEOUTERBOUND(#15,.F.);\n#26=IFCFACEOUTERBOUND(#16,.F.);\n#31=IFCFACE((#21));\n#32=IFCFACE((#22));\n#33=IFCFACE((#23));\n#34=IFCFACE((#24));\n#35=IFCFACE((#25));\n#36=IFCFACE((#26));\n#40=IFCCLOSEDSHELL((#31,#32,#33,#34,#35,#36));\n#41=IFCFACETEDBREP(#40);\n#42=IFCSHAPEREPRESENTATION($,'Body','Brep',(#41));\n#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));\nENDSEC;\nEND-ISO-10303-21;\n"
+    let f_in = read_step(std.bytes.of_str(ifc_inward).view_of())?
+    let out_in = read_ifc_mesh_outline(f_in, 43u64, id_t)?
+    assert out_in.polygons.len() == 2u64
+    assert ifc_mesh_test_close(out_in.min_z, 2.0, 1.0e-9)
+    for p in out_in.polygons {
+        assert ifc_mesh_test_close(ifc_mesh_test_poly_area(p), 20.0, 1.0e-6)
+    }
+
+    // 5. Slightly bent self-crossing bowtie face (signed area = 0, but non-collinear in XY): passed through!
+    let ifc_bowtie = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINTLIST3D(((0.,0.,1.),(4.,4.,1.01),(4.,0.,1.02),(0.,4.,1.03)));\n#2=IFCINDEXEDPOLYGONALFACE((1,2,3,4));\n#3=IFCPOLYGONALFACESET(#1,.F.,(#2),$);\n#4=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#3));\n#5=IFCPRODUCTDEFINITIONSHAPE($,$,(#4));\nENDSEC;\nEND-ISO-10303-21;\n"
+    let f_bow = read_step(std.bytes.of_str(ifc_bowtie).view_of())?
+    let out_bow = read_ifc_mesh_outline(f_bow, 5u64, id_t)?
+    assert out_bow.polygons.len() == 1u64
+    assert out_bow.polygons[0u64].outer.len() == 5u64
+    assert ifc_mesh_test_close(out_bow.min_z, 1.0, 1.0e-9)
+}
+
+test "ifc mesh errors on bad indices too few points missing refs mixed and unsupported" {
+    let id_t = IfcTransform.identity()
+
+    // 1. Point index 0 and beyond CoordList / PnIndex -> IndexOutOfRange (never traps).
+    let ifc_idx0 = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));\n#2=IFCTRIANGULATEDFACESET(#1,$,.F.,((0,2,3)),$);\n#3=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#2));\n#4=IFCPRODUCTDEFINITIONSHAPE($,$,(#3));\n#5=IFCTRIANGULATEDFACESET(#1,$,.F.,((1,2,4)),$);\n#6=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#5));\n#7=IFCPRODUCTDEFINITIONSHAPE($,$,(#6));\n#8=IFCTRIANGULATEDFACESET(#1,$,.F.,((1,2,3)),(1,2,99));\n#9=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#8));\n#10=IFCPRODUCTDEFINITIONSHAPE($,$,(#9));\nENDSEC;\nEND-ISO-10303-21;\n"
+    let f_idx = read_step(std.bytes.of_str(ifc_idx0).view_of())?
+    let e0 = (try read_ifc_mesh_outline(f_idx, 4u64, id_t)).err()
+    assert match e0 { .Some(err) => err.kind == .IndexOutOfRange && err.record_id == 2u64, _ => false }
+    let e1 = (try read_ifc_mesh_outline(f_idx, 7u64, id_t)).err()
+    assert match e1 { .Some(err) => err.kind == .IndexOutOfRange && err.record_id == 5u64, _ => false }
+    let e2 = (try read_ifc_mesh_outline(f_idx, 10u64, id_t)).err()
+    assert match e2 { .Some(err) => err.kind == .IndexOutOfRange && err.record_id == 8u64, _ => false }
+
+    // 2. Too few points (poly loop with 2 pts, polygonal face with 2 indices, triangle with 2 indices).
+    let ifc_few = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCCARTESIANPOINT((1.,0.,0.));\n#3=IFCPOLYLOOP((#1,#2));\n#4=IFCFACEOUTERBOUND(#3,.T.);\n#5=IFCFACE((#4));\n#6=IFCCLOSEDSHELL((#5));\n#7=IFCFACETEDBREP(#6);\n#8=IFCSHAPEREPRESENTATION($,'Body','Brep',(#7));\n#9=IFCPRODUCTDEFINITIONSHAPE($,$,(#8));\n#10=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));\n#11=IFCINDEXEDPOLYGONALFACE((1,2));\n#12=IFCPOLYGONALFACESET(#10,.F.,(#11),$);\n#13=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#12));\n#14=IFCPRODUCTDEFINITIONSHAPE($,$,(#13));\n#15=IFCTRIANGULATEDFACESET(#10,$,.F.,((1,2)),$);\n#16=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#15));\n#17=IFCPRODUCTDEFINITIONSHAPE($,$,(#16));\nENDSEC;\nEND-ISO-10303-21;\n"
+    let f_few = read_step(std.bytes.of_str(ifc_few).view_of())?
+    let ef1 = (try read_ifc_mesh_outline(f_few, 9u64, id_t)).err()
+    assert match ef1 { .Some(err) => err.kind == .TooFewPoints && err.record_id == 3u64, _ => false }
+    let ef2 = (try read_ifc_mesh_outline(f_few, 14u64, id_t)).err()
+    assert match ef2 { .Some(err) => err.kind == .TooFewPoints && err.record_id == 11u64, _ => false }
+    let ef3 = (try read_ifc_mesh_outline(f_few, 17u64, id_t)).err()
+    assert match ef3 { .Some(err) => err.kind == .TooFewPoints && err.record_id == 15u64, _ => false }
+
+    // 3. Missing ref -> MissingRef.
+    let ifc_miss = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCFACETEDBREP(#999);\n#2=IFCSHAPEREPRESENTATION($,'Body','Brep',(#1));\n#3=IFCPRODUCTDEFINITIONSHAPE($,$,(#2));\nENDSEC;\nEND-ISO-10303-21;\n"
+    let f_miss = read_step(std.bytes.of_str(ifc_miss).view_of())?
+    let em = (try read_ifc_mesh_outline(f_miss, 3u64, id_t)).err()
+    assert match em { .Some(err) => err.kind == .MissingRef && err.target_id == .Some(999u64), _ => false }
+
+    // 4. Mixed mesh + extruded solid in Body -> MixedShapeItem naming the extruded record.
+    let ifc_mix = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));\n#2=IFCTRIANGULATEDFACESET(#1,$,.F.,((1,2,3)),$);\n#3=IFCEXTRUDEDAREASOLID($,$,$,3.);\n#4=IFCSHAPEREPRESENTATION($,'Body','Mixed',(#2,#3));\n#5=IFCPRODUCTDEFINITIONSHAPE($,$,(#4));\nENDSEC;\nEND-ISO-10303-21;\n"
+    let f_mix = read_step(std.bytes.of_str(ifc_mix).view_of())?
+    let emix = (try read_ifc_mesh_outline(f_mix, 5u64, id_t)).err()
+    assert match emix {
+        .Some(err) => err.kind == .MixedShapeItem && err.target_id == .Some(3u64) && err.detail == "IFCEXTRUDEDAREASOLID",
+        _ => false,
+    }
+
+    // 5. Unsupported curved / TIN / boolean cut -> UnsupportedEntity naming the record.
+    let ifc_unsup = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCADVANCEDBREP($);\n#2=IFCSHAPEREPRESENTATION($,'Body','AdvancedBrep',(#1));\n#3=IFCPRODUCTDEFINITIONSHAPE($,$,(#2));\n#4=IFCTRIANGULATEDIRREGULARNETWORK($,$,$,$,$);\n#5=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#4));\n#6=IFCPRODUCTDEFINITIONSHAPE($,$,(#5));\n#7=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,$,$);\n#8=IFCSHAPEREPRESENTATION($,'Body','Clipping',(#7));\n#9=IFCPRODUCTDEFINITIONSHAPE($,$,(#8));\n#10=IFCADVANCEDFACE((),$,.T.);\n#11=IFCCLOSEDSHELL((#10));\n#12=IFCFACETEDBREP(#11);\n#13=IFCSHAPEREPRESENTATION($,'Body','Brep',(#12));\n#14=IFCPRODUCTDEFINITIONSHAPE($,$,(#13));\nENDSEC;\nEND-ISO-10303-21;\n"
+    let f_unsup = read_step(std.bytes.of_str(ifc_unsup).view_of())?
+    let eu1 = (try read_ifc_mesh_outline(f_unsup, 3u64, id_t)).err()
+    assert match eu1 { .Some(err) => err.kind == .UnsupportedEntity && err.target_id == .Some(1u64) && err.detail == "IFCADVANCEDBREP", _ => false }
+    let eu2 = (try read_ifc_mesh_outline(f_unsup, 6u64, id_t)).err()
+    assert match eu2 { .Some(err) => err.kind == .UnsupportedEntity && err.target_id == .Some(4u64) && err.detail == "IFCTRIANGULATEDIRREGULARNETWORK", _ => false }
+    let eu3 = (try read_ifc_mesh_outline(f_unsup, 9u64, id_t)).err()
+    assert match eu3 { .Some(err) => err.kind == .UnsupportedEntity && err.target_id == .Some(7u64) && err.detail == "IFCBOOLEANCLIPPINGRESULT", _ => false }
+    let eu4 = (try read_ifc_mesh_outline(f_unsup, 14u64, id_t)).err()
+    assert match eu4 { .Some(err) => err.kind == .UnsupportedEntity && err.target_id == .Some(10u64) && err.detail == "IFCADVANCEDFACE", _ => false }
+
+    // 6. All-upright mesh -> DegenerateMesh; missing Body -> NoBodyRepresentation.
+    let ifc_vert = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(4.,0.,0.),(4.,0.,3.),(0.,0.,3.)));\n#2=IFCTRIANGULATEDFACESET(#1,$,.F.,((1,2,3),(1,3,4)),$);\n#3=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#2));\n#4=IFCPRODUCTDEFINITIONSHAPE($,$,(#3));\n#5=IFCSHAPEREPRESENTATION($,'FootPrint','Curve2D',());\n#6=IFCPRODUCTDEFINITIONSHAPE($,$,(#5));\nENDSEC;\nEND-ISO-10303-21;\n"
+    let f_vert = read_step(std.bytes.of_str(ifc_vert).view_of())?
+    let ev = (try read_ifc_mesh_outline(f_vert, 4u64, id_t)).err()
+    assert match ev { .Some(err) => err.kind == .DegenerateMesh, _ => false }
+    let enb = (try read_ifc_mesh_outline(f_vert, 6u64, id_t)).err()
+    assert match enb { .Some(err) => err.kind == .NoBodyRepresentation, _ => false }
+
+    // 7. IFCMAPPEDITEM cycle -> Cycle (never loops or traps).
+    let ifc_cyc = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCAXIS2PLACEMENT3D(#1,$,$);\n#3=IFCREPRESENTATIONMAP(#2,#6);\n#4=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,$,$);\n#5=IFCMAPPEDITEM(#3,#4);\n#6=IFCSHAPEREPRESENTATION($,'Body','MappedRepresentation',(#5));\n#7=IFCPRODUCTDEFINITIONSHAPE($,$,(#6));\nENDSEC;\nEND-ISO-10303-21;\n"
+    let f_cyc = read_step(std.bytes.of_str(ifc_cyc).view_of())?
+    let ecyc = (try read_ifc_mesh_outline(f_cyc, 7u64, id_t)).err()
+    assert match ecyc { .Some(err) => err.kind == .Cycle, _ => false }
+}
+
+test "ifc mesh 1000 made-up meshes match exact projected footprint and min_z" {
+    let rng = std.rand.seeded(0xA21_2026_1226u64)
+    for k in 0u64..1000u64 {
+        let w = (2u64 + rng.below(20u64)).to_f64()
+        let d = (2u64 + rng.below(20u64)).to_f64()
+        let h = (2u64 + rng.below(6u64)).to_f64()
+        let z0 = (rng.below(20u64).to_i64() - 5i64).to_f64()
+        let ridge_z = z0 + h + (1u64 + rng.below(4u64)).to_f64()
+        let angle = (rng.below(360u64).to_f64()) * std.f64.PI / 180.0
+        let (sa, ca) = angle.sin_cos()
+        let tx = (rng.below(100u64).to_i64() - 50i64).to_f64()
+        let ty = (rng.below(100u64).to_i64() - 50i64).to_f64()
+        let tz = (rng.below(40u64).to_i64() - 10i64).to_f64()
+        let transform = IfcTransform {
+            x_axis: IfcVec3 { x: ca, y: sa, z: 0.0 },
+            y_axis: IfcVec3 { x: -sa, y: ca, z: 0.0 },
+            z_axis: IfcVec3 { x: 0.0, y: 0.0, z: 1.0 },
+            origin: IfcVec3 { x: tx, y: ty, z: tz },
+        }
+
+        let mode = k % 3u64
+        let expected_area = w * d
+        if mode == 0u64 {
+            // Sloped-roof attic as IFCTRIANGULATEDFACESET (2 bottom tris + 4 sloped roof tris + 4 vertical walls).
+            let half_w = w * 0.5
+            let z1 = z0 + h
+            let ifc = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINTLIST3D(((0.,0.,${z0}),(${w},0.,${z0}),(${w},${d},${z0}),(0.,${d},${z0}),(0.,0.,${z1}),(${w},0.,${z1}),(${w},${d},${z1}),(0.,${d},${z1}),(${half_w},0.,${ridge_z}),(${half_w},${d},${ridge_z})));\n#2=IFCTRIANGULATEDFACESET(#1,$,.T.,((1,3,2),(1,4,3),(5,9,10),(5,10,8),(6,7,10),(6,10,9),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8),(5,6,9),(7,8,10)),$);\n#3=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#2));\n#4=IFCPRODUCTDEFINITIONSHAPE($,$,(#3));\nENDSEC;\nEND-ISO-10303-21;\n"
+            let step = read_step(std.bytes.of_str(ifc).view_of())?
+            let out = read_ifc_mesh_outline(step, 4u64, transform)?
+            // 6 non-upright triangles (2 floor + 4 roof); 10 vertical wall/gable triangles skipped.
+            assert out.polygons.len() == 6u64
+            assert ifc_mesh_test_close(out.min_z, z0 + tz, 1.0e-9)
+            let floor_area = ifc_mesh_test_poly_area(out.polygons[0u64]) + ifc_mesh_test_poly_area(out.polygons[1u64])
+            let roof_area = ifc_mesh_test_poly_area(out.polygons[2u64])
+                + ifc_mesh_test_poly_area(out.polygons[3u64])
+                + ifc_mesh_test_poly_area(out.polygons[4u64])
+                + ifc_mesh_test_poly_area(out.polygons[5u64])
+            assert ifc_mesh_test_close(floor_area, expected_area, expected_area * 1.0e-9)
+            assert ifc_mesh_test_close(roof_area, expected_area, expected_area * 1.0e-9)
+        } else if mode == 1u64 {
+            // Room with column hole as IFCPOLYGONALFACESET (IFCINDEXEDPOLYGONALFACEWITHVOIDS).
+            let hx0 = w * 0.25
+            let hx1 = w * 0.75
+            let hy0 = d * 0.25
+            let hy1 = d * 0.75
+            let z1 = z0 + h
+            let hole_area = (hx1 - hx0) * (hy1 - hy0)
+            let ifc = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINTLIST3D(((0.,0.,${z0}),(${w},0.,${z0}),(${w},${d},${z0}),(0.,${d},${z0}),(${hx0},${hy0},${z0}),(${hx1},${hy0},${z0}),(${hx1},${hy1},${z0}),(${hx0},${hy1},${z0}),(0.,0.,${z1}),(${w},0.,${z1}),(${w},${d},${z1}),(0.,${d},${z1}),(${hx0},${hy0},${z1}),(${hx1},${hy0},${z1}),(${hx1},${hy1},${z1}),(${hx0},${hy1},${z1})));\n#2=IFCINDEXEDPOLYGONALFACEWITHVOIDS((1,4,3,2),((5,6,7,8)));\n#3=IFCINDEXEDPOLYGONALFACEWITHVOIDS((9,10,11,12),((13,16,15,14)));\n#4=IFCINDEXEDPOLYGONALFACE((1,2,10,9));\n#5=IFCPOLYGONALFACESET(#1,.F.,(#2,#3,#4),$);\n#6=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#5));\n#7=IFCPRODUCTDEFINITIONSHAPE($,$,(#6));\nENDSEC;\nEND-ISO-10303-21;\n"
+            let step = read_step(std.bytes.of_str(ifc).view_of())?
+            let out = read_ifc_mesh_outline(step, 7u64, transform)?
+            assert out.polygons.len() == 2u64
+            assert ifc_mesh_test_close(out.min_z, z0 + tz, 1.0e-9)
+            let net = expected_area - hole_area
+            assert ifc_mesh_test_close(ifc_mesh_test_poly_area(out.polygons[0u64]), net, expected_area * 1.0e-9)
+            assert ifc_mesh_test_close(ifc_mesh_test_poly_area(out.polygons[1u64]), net, expected_area * 1.0e-9)
+        } else {
+            // Sloped-floor IFCFACETEDBREP box with arbitrary face orientation.
+            let z_hi = z0 + 0.5
+            let z1 = z0 + h
+            let ifc = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC2X3'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,${z0}));\n#2=IFCCARTESIANPOINT((${w},0.,${z_hi}));\n#3=IFCCARTESIANPOINT((${w},${d},${z_hi}));\n#4=IFCCARTESIANPOINT((0.,${d},${z0}));\n#5=IFCCARTESIANPOINT((0.,0.,${z1}));\n#6=IFCCARTESIANPOINT((${w},0.,${z1}));\n#7=IFCCARTESIANPOINT((${w},${d},${z1}));\n#8=IFCCARTESIANPOINT((0.,${d},${z1}));\n#11=IFCPOLYLOOP((#1,#2,#3,#4));\n#12=IFCPOLYLOOP((#5,#8,#7,#6));\n#13=IFCPOLYLOOP((#1,#2,#6,#5));\n#14=IFCPOLYLOOP((#2,#3,#7,#6));\n#15=IFCPOLYLOOP((#3,#4,#8,#7));\n#16=IFCPOLYLOOP((#4,#1,#5,#8));\n#21=IFCFACEOUTERBOUND(#11,.F.);\n#22=IFCFACEOUTERBOUND(#12,.F.);\n#23=IFCFACEOUTERBOUND(#13,.T.);\n#24=IFCFACEOUTERBOUND(#14,.T.);\n#25=IFCFACEOUTERBOUND(#15,.T.);\n#26=IFCFACEOUTERBOUND(#16,.T.);\n#31=IFCFACE((#21));\n#32=IFCFACE((#22));\n#33=IFCFACE((#23));\n#34=IFCFACE((#24));\n#35=IFCFACE((#25));\n#36=IFCFACE((#26));\n#40=IFCCLOSEDSHELL((#31,#32,#33,#34,#35,#36));\n#41=IFCFACETEDBREP(#40);\n#42=IFCSHAPEREPRESENTATION($,'Body','Brep',(#41));\n#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));\nENDSEC;\nEND-ISO-10303-21;\n"
+            let step = read_step(std.bytes.of_str(ifc).view_of())?
+            let out = read_ifc_mesh_outline(step, 43u64, transform)?
+            assert out.polygons.len() == 2u64
+            assert ifc_mesh_test_close(out.min_z, z0 + tz, 1.0e-9)
+            assert ifc_mesh_test_close(ifc_mesh_test_poly_area(out.polygons[0u64]), expected_area, expected_area * 1.0e-9)
+            assert ifc_mesh_test_close(ifc_mesh_test_poly_area(out.polygons[1u64]), expected_area, expected_area * 1.0e-9)
+        }
+    }
+}
