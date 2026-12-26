@@ -6,6 +6,8 @@ namespace plasma
 // - IFC2X3 (mm) and IFC4 (ft), PnIndex lookup, unused points ignored for min_z
 // - Stepped floor, sloped attic roof, room with column hole (brep + polygonal face with voids),
 //   inward-facing box, and slightly bent self-crossing bowtie face
+// - IFCADVANCEDBREP and IFCADVANCEDBREPWITHVOIDS with flat faces (IFC4 mm and IFC4X3 ft): box,
+//   stairwell with a sloped underside, column hole, upright cylinder, arched opening, curved floors
 // - Every error path (0/out-of-range indices, too few points, missing refs, mixed mesh+extruded,
 //   unsupported curved/TIN/boolean entities, mapped-item cycle, all-upright degenerate mesh)
 // - 1,000 randomized synthetic 3D meshes checking face projection invariants and exact min_z
@@ -227,17 +229,17 @@ test "ifc mesh errors on bad indices too few points missing refs mixed and unsup
         _ => false,
     }
 
-    // 5. Unsupported curved / TIN / boolean cut -> UnsupportedEntity naming the record.
-    let ifc_unsup = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCADVANCEDBREP($);\n#2=IFCSHAPEREPRESENTATION($,'Body','AdvancedBrep',(#1));\n#3=IFCPRODUCTDEFINITIONSHAPE($,$,(#2));\n#4=IFCTRIANGULATEDIRREGULARNETWORK($,$,$,$,$);\n#5=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#4));\n#6=IFCPRODUCTDEFINITIONSHAPE($,$,(#5));\n#7=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,$,$);\n#8=IFCSHAPEREPRESENTATION($,'Body','Clipping',(#7));\n#9=IFCPRODUCTDEFINITIONSHAPE($,$,(#8));\n#10=IFCADVANCEDFACE((),$,.T.);\n#11=IFCCLOSEDSHELL((#10));\n#12=IFCFACETEDBREP(#11);\n#13=IFCSHAPEREPRESENTATION($,'Body','Brep',(#12));\n#14=IFCPRODUCTDEFINITIONSHAPE($,$,(#13));\nENDSEC;\nEND-ISO-10303-21;\n"
+    // 5. Unsupported TIN / boolean cut / curved face -> UnsupportedEntity naming the record.
+    let ifc_unsup = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCSWEPTDISKSOLID($,$,$,$,$);\n#2=IFCSHAPEREPRESENTATION($,'Body','AdvancedSweptSolid',(#1));\n#3=IFCPRODUCTDEFINITIONSHAPE($,$,(#2));\n#4=IFCTRIANGULATEDIRREGULARNETWORK($,$,$,$,$);\n#5=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#4));\n#6=IFCPRODUCTDEFINITIONSHAPE($,$,(#5));\n#7=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,$,$);\n#8=IFCSHAPEREPRESENTATION($,'Body','Clipping',(#7));\n#9=IFCPRODUCTDEFINITIONSHAPE($,$,(#8));\n#10=IFCADVANCEDFACE((),#15,.T.);\n#11=IFCCLOSEDSHELL((#10));\n#12=IFCFACETEDBREP(#11);\n#13=IFCSHAPEREPRESENTATION($,'Body','Brep',(#12));\n#14=IFCPRODUCTDEFINITIONSHAPE($,$,(#13));\n#15=IFCSPHERICALSURFACE($,1.);\nENDSEC;\nEND-ISO-10303-21;\n"
     let f_unsup = read_step(std.bytes.of_str(ifc_unsup).view_of())?
     let eu1 = (try read_ifc_mesh_outline(f_unsup, 3u64, id_t)).err()
-    assert match eu1 { .Some(err) => err.kind == .UnsupportedEntity && err.target_id == .Some(1u64) && err.detail == "IFCADVANCEDBREP", _ => false }
+    assert match eu1 { .Some(err) => err.kind == .UnsupportedEntity && err.target_id == .Some(1u64) && err.detail == "IFCSWEPTDISKSOLID", _ => false }
     let eu2 = (try read_ifc_mesh_outline(f_unsup, 6u64, id_t)).err()
     assert match eu2 { .Some(err) => err.kind == .UnsupportedEntity && err.target_id == .Some(4u64) && err.detail == "IFCTRIANGULATEDIRREGULARNETWORK", _ => false }
     let eu3 = (try read_ifc_mesh_outline(f_unsup, 9u64, id_t)).err()
     assert match eu3 { .Some(err) => err.kind == .UnsupportedEntity && err.target_id == .Some(7u64) && err.detail == "IFCBOOLEANCLIPPINGRESULT", _ => false }
     let eu4 = (try read_ifc_mesh_outline(f_unsup, 14u64, id_t)).err()
-    assert match eu4 { .Some(err) => err.kind == .UnsupportedEntity && err.target_id == .Some(10u64) && err.detail == "IFCADVANCEDFACE", _ => false }
+    assert match eu4 { .Some(err) => err.kind == .UnsupportedEntity && err.target_id == .Some(15u64) && err.detail == "IFCSPHERICALSURFACE", _ => false }
 
     // 6. All-upright mesh -> DegenerateMesh; missing Body -> NoBodyRepresentation.
     let ifc_vert = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(4.,0.,0.),(4.,0.,3.),(0.,0.,3.)));\n#2=IFCTRIANGULATEDFACESET(#1,$,.F.,((1,2,3),(1,3,4)),$);\n#3=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#2));\n#4=IFCPRODUCTDEFINITIONSHAPE($,$,(#3));\n#5=IFCSHAPEREPRESENTATION($,'FootPrint','Curve2D',());\n#6=IFCPRODUCTDEFINITIONSHAPE($,$,(#5));\nENDSEC;\nEND-ISO-10303-21;\n"
@@ -322,4 +324,331 @@ test "ifc mesh 1000 made-up meshes match exact projected footprint and min_z" {
             assert ifc_mesh_test_close(ifc_mesh_test_poly_area(out.polygons[1u64]), expected_area, expected_area * 1.0e-9)
         }
     }
+}
+
+/// One `IFCADVANCEDFACE` of a made-up solid: its surface record, and its loops as corner numbers.
+priv struct IfcMeshTestFace {
+    surface: u64
+    loops: Vec<Vec<u64>>
+}
+
+priv const IFC_MESH_TEST_PLANE: u64 = 10u64
+priv const IFC_MESH_TEST_CYLINDER: u64 = 11u64
+
+/// Writes a solid as an `IFCADVANCEDBREP` (shape `#4`) and as an `IFCADVANCEDBREPWITHVOIDS` with a
+/// deeper void that must not count (shape `#7`).
+///
+/// Corner `i` is point `#100+i` and vertex `#200+i`. Edges are `#300`, `#301`, ... in the order in
+/// which the loops first need them, each shared by the faces on both sides, with curve `#400+k`.
+/// Every second one is stored the other way round, and straight ones take turns as a line, a
+/// trimmed line and a polyline. An edge between a pair of corners in `arcs` is part of a circle.
+/// Loops are `#600`, ..., bounds `#700`, ... and faces `#800`, ....
+priv fn ifc_mesh_test_advanced(
+    schema: str,
+    corners: [(f64, f64, f64)],
+    faces: [IfcMeshTestFace],
+    arcs: Vec<(u64, u64)>,
+) -> str {
+    let out = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('$schema'));\nENDSEC;\nDATA;\n"
+    for i in 0u64..corners.len() {
+        let (x, y, z) = corners[i]
+        out.push("#${100u64 + i}=IFCCARTESIANPOINT(($x,$y,$z));\n#${200u64 + i}=IFCVERTEXPOINT(#${100u64 + i});\n")
+    }
+    let edges: Vec<(u64, u64)> = []
+    let oriented = 500u64
+    let bound = 0u64
+    let face_ids: Vec<str> = []
+    for f in 0u64..faces.len() {
+        let bound_ids: Vec<str> = []
+        for corner_loop in faces[f].loops {
+            let edge_ids: Vec<str> = []
+            for i in 0u64..corner_loop.len() {
+                let a = corner_loop[i]
+                let b = corner_loop[(i + 1u64) % corner_loop.len()]
+                let k = 0u64
+                while k < edges.len() && edges[k] != (a, b) && edges[k] != (b, a) {
+                    k += 1u64
+                }
+                if k == edges.len() {
+                    edges.push(if k % 2u64 == 0u64 { (a, b) } else { (b, a) })
+                }
+                let way = if edges[k] == (a, b) { "T" } else { "F" }
+                out.push("#$oriented=IFCORIENTEDEDGE(*,*,#${300u64 + k},.$way.);\n")
+                edge_ids.push("#$oriented")
+                oriented += 1u64
+            }
+            let bound_name = if bound_ids.len() == 0u64 { "IFCFACEOUTERBOUND" } else { "IFCFACEBOUND" }
+            out.push("#${600u64 + bound}=IFCEDGELOOP((${std.text.join(edge_ids, ",")}));\n")
+            out.push("#${700u64 + bound}=$bound_name(#${600u64 + bound},.T.);\n")
+            bound_ids.push("#${700u64 + bound}")
+            bound += 1u64
+        }
+        out.push("#${800u64 + f}=IFCADVANCEDFACE((${std.text.join(bound_ids, ",")}),#${faces[f].surface},.T.);\n")
+        face_ids.push("#${800u64 + f}")
+    }
+    for k in 0u64..edges.len() {
+        let (a, b) = edges[k]
+        let curve = if arcs.contains((a, b)) || arcs.contains((b, a)) {
+            "IFCTRIMMEDCURVE(#14,(#${100u64 + a}),(#${100u64 + b}),.T.,.CARTESIAN.)"
+        } else if k % 3u64 == 0u64 {
+            "IFCLINE(#${100u64 + a},#17)"
+        } else if k % 3u64 == 1u64 {
+            "IFCTRIMMEDCURVE(#15,(#${100u64 + a}),(#${100u64 + b}),.T.,.CARTESIAN.)"
+        } else {
+            "IFCPOLYLINE((#${100u64 + a},#${100u64 + b}))"
+        }
+        let same = if k % 5u64 == 0u64 { "F" } else { "T" }
+        out.push("#${300u64 + k}=IFCEDGECURVE(#${200u64 + a},#${200u64 + b},#${400u64 + k},.$same.);\n#${400u64 + k}=$curve;\n")
+    }
+    let all_faces = std.text.join(face_ids, ",")
+    // The plane's axis is wrong for most faces on purpose: only the corners count.
+    out.push("#10=IFCPLANE(#12);\n#11=IFCCYLINDRICALSURFACE(#12,1.);\n#12=IFCAXIS2PLACEMENT3D(#100,#13,#18);\n#13=IFCDIRECTION((0.,0.,1.));\n#14=IFCCIRCLE(#12,1.);\n#15=IFCLINE(#100,#17);\n#17=IFCVECTOR(#18,1.);\n#18=IFCDIRECTION((1.,0.,0.));\n")
+    out.push("#1=IFCCLOSEDSHELL(($all_faces));\n#2=IFCADVANCEDBREP(#1);\n#3=IFCSHAPEREPRESENTATION($$,'Body','AdvancedBrep',(#2));\n#4=IFCPRODUCTDEFINITIONSHAPE($$,$$,(#3));\n")
+    out.push("#5=IFCADVANCEDBREPWITHVOIDS(#1,(#20));\n#6=IFCSHAPEREPRESENTATION($$,'Body','AdvancedBrep',(#5));\n#7=IFCPRODUCTDEFINITIONSHAPE($$,$$,(#6));\n")
+    out.push("#20=IFCCLOSEDSHELL((#21));\n#21=IFCFACE((#22));\n#22=IFCFACEOUTERBOUND(#23,.T.);\n#23=IFCPOLYLOOP((#24,#25,#26));\n#24=IFCCARTESIANPOINT((0.,0.,-9999.));\n#25=IFCCARTESIANPOINT((9999.,0.,-9999.));\n#26=IFCCARTESIANPOINT((0.,9999.,-9999.));\n")
+    out.push("ENDSEC;\nEND-ISO-10303-21;\n")
+    out
+}
+
+priv fn ifc_mesh_test_faces(loops: [Vec<u64>]) -> Vec<IfcMeshTestFace> {
+    let faces: Vec<IfcMeshTestFace> = []
+    for corner_loop in loops {
+        faces.push(IfcMeshTestFace { surface: IFC_MESH_TEST_PLANE, loops: [corner_loop.clone()] })
+    }
+    faces
+}
+
+/// Corners 0 to 3 are the floor of a box and 4 to 7 its ceiling. The faces are floor, ceiling and
+/// the walls at y = 0, x = w, y = d and x = 0.
+priv fn ifc_mesh_test_box(w: f64, d: f64, z0: f64, z1: f64) -> Vec<(f64, f64, f64)> {
+    [(0.0, 0.0, z0), (w, 0.0, z0), (w, d, z0), (0.0, d, z0), (0.0, 0.0, z1), (w, 0.0, z1), (w, d, z1), (0.0, d, z1)]
+}
+
+priv fn ifc_mesh_test_box_faces() -> Vec<IfcMeshTestFace> {
+    let loops: [Vec<u64>; 6] = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]]
+    ifc_mesh_test_faces(loops)
+}
+
+priv fn ifc_mesh_test_rings(p: IfcPolygon2D) -> Vec<Vec<(f64, f64)>> {
+    let rings: Vec<Vec<(f64, f64)>> = [[]]
+    for q in p.outer {
+        rings[0u64].push((q.x, q.y))
+    }
+    for hole in p.holes {
+        let ring: Vec<(f64, f64)> = []
+        for q in hole {
+            ring.push((q.x, q.y))
+        }
+        rings.push(ring)
+    }
+    rings
+}
+
+priv fn ifc_mesh_test_read(ifc: str, shape_id: u64) -> Result<IfcMeshOutline, IfcMeshError> {
+    let step = match try read_step(std.bytes.of_str(ifc).view_of()) {
+        .Ok(file) => file,
+        .Err(_) => return .Err(ifc_mesh_err(.UnexpectedValue, 0u64, "the test's own file is wrong")),
+    }
+    try read_ifc_mesh_outline(step, shape_id, IfcTransform.identity())
+}
+
+test "ifc mesh advanced brep with flat faces gives the pieces worked out by hand" {
+    // 1. Box in millimetres, 4000 x 3000 at z from 500 to 3300. Floor and ceiling, no walls.
+    let box_mm = ifc_mesh_test_box(4000.0, 3000.0, 500.0, 3300.0)
+    let floor: Vec<(f64, f64)> = [(4000.0, 0.0), (4000.0, 3000.0), (0.0, 3000.0), (0.0, 0.0), (4000.0, 0.0)]
+    let ceiling: Vec<(f64, f64)> = [(0.0, 0.0), (4000.0, 0.0), (4000.0, 3000.0), (0.0, 3000.0), (0.0, 0.0)]
+    let schemas: [str; 2] = ["IFC4", "IFC4X3_ADD2"]
+    let shape_ids: [u64; 2] = [4u64, 7u64]
+    for schema in schemas {
+        let ifc = ifc_mesh_test_advanced(schema, box_mm, ifc_mesh_test_box_faces(), [])
+        for shape_id in shape_ids {
+            let out = ifc_mesh_test_read(ifc, shape_id)?
+            assert out.polygons.len() == 2u64
+            assert ifc_mesh_test_rings(out.polygons[0u64]) == [floor.clone()]
+            assert ifc_mesh_test_rings(out.polygons[1u64]) == [ceiling.clone()]
+            assert out.min_z == 500.0
+        }
+    }
+
+    // 2. Stairwell in feet, 5 wide: a landing from x = 0 to 4 at z = 0, then an underside that
+    //    climbs to z = 6 at x = 14, and a flat top at z = 12.
+    let stair = ifc_mesh_test_advanced(
+        "IFC4X3_ADD2",
+        [
+            (0.0, 0.0, 0.0), (4.0, 0.0, 0.0), (14.0, 0.0, 6.0), (14.0, 0.0, 12.0), (0.0, 0.0, 12.0),
+            (0.0, 5.0, 0.0), (4.0, 5.0, 0.0), (14.0, 5.0, 6.0), (14.0, 5.0, 12.0), (0.0, 5.0, 12.0),
+        ],
+        ifc_mesh_test_faces([
+            [0, 5, 6, 1], [1, 6, 7, 2], [2, 7, 8, 3], [3, 8, 9, 4], [4, 9, 5, 0], [0, 1, 2, 3, 4], [9, 8, 7, 6, 5],
+        ]),
+        [],
+    )
+    let out_stair = ifc_mesh_test_read(stair, 4u64)?
+    assert out_stair.polygons.len() == 3u64
+    assert ifc_mesh_test_poly_area(out_stair.polygons[0u64]) == 20.0
+    assert ifc_mesh_test_rings(out_stair.polygons[1u64]) == [[(14.0, 0.0), (14.0, 5.0), (4.0, 5.0), (4.0, 0.0), (14.0, 0.0)]]
+    assert ifc_mesh_test_poly_area(out_stair.polygons[2u64]) == 70.0
+    assert out_stair.min_z == 0.0
+
+    // 3. Room of 10 x 10 feet with a column of 2 x 2 as a hole. The second time no bound says
+    //    that it is the outer one.
+    let column_corners = ifc_mesh_test_box(10.0, 10.0, 0.0, 9.0)
+    let ring: [(f64, f64); 4] = [(4.0, 4.0), (6.0, 4.0), (6.0, 6.0), (4.0, 6.0)]
+    let heights: [f64; 2] = [0.0, 9.0]
+    for z in heights {
+        for corner in ring {
+            column_corners.push((corner.0, corner.1, z))
+        }
+    }
+    let column_faces = ifc_mesh_test_box_faces()
+    column_faces[0u64].loops.push([8, 9, 10, 11])
+    column_faces[1u64].loops.push([12, 15, 14, 13])
+    let column_walls: [Vec<u64>; 4] = [[8, 12, 13, 9], [9, 13, 14, 10], [10, 14, 15, 11], [11, 15, 12, 8]]
+    for wall in ifc_mesh_test_faces(column_walls) {
+        column_faces.push(IfcMeshTestFace { surface: wall.surface, loops: wall.loops.clone() })
+    }
+    let column = ifc_mesh_test_advanced("IFC4", column_corners, column_faces, [])
+    let no_outer = column.replace("IFCFACEOUTERBOUND", "IFCFACEBOUND")
+    let texts: [str; 2] = [column, no_outer]
+    for text in texts {
+        let out = ifc_mesh_test_read(text, 4u64)?
+        assert out.polygons.len() == 2u64
+        for p in out.polygons {
+            assert p.holes.len() == 1u64
+            assert ifc_mesh_test_ring_area(p.outer.view_of()) == 100.0
+            assert ifc_mesh_test_ring_area(p.holes[0u64].view_of()) == -4.0
+        }
+    }
+}
+
+test "ifc mesh advanced brep with curved edges and surfaces" {
+    // 1. Room of 5 x 4 with one corner rounded by an upright cylinder. The wall itself covers
+    //    nothing, but floor and ceiling have an arc.
+    let round_corners: Vec<(f64, f64, f64)> = [
+        (0.0, 0.0, 0.0), (5.0, 0.0, 0.0), (5.0, 3.0, 0.0), (4.0, 4.0, 0.0), (0.0, 4.0, 0.0),
+        (0.0, 0.0, 3.0), (5.0, 0.0, 3.0), (5.0, 3.0, 3.0), (4.0, 4.0, 3.0), (0.0, 4.0, 3.0),
+    ]
+    let round_loops: [Vec<u64>; 7] = [
+        [2, 3, 8, 7], [0, 4, 3, 2, 1], [5, 6, 7, 8, 9], [0, 1, 6, 5], [1, 2, 7, 6], [3, 4, 9, 8], [4, 0, 5, 9],
+    ]
+    let round_faces = ifc_mesh_test_faces(round_loops)
+    round_faces[0u64].surface = IFC_MESH_TEST_CYLINDER
+    let round = ifc_mesh_test_advanced("IFC4", round_corners, round_faces, [(2, 3), (7, 8)])
+    let e_round = ifc_mesh_test_read(round, 4u64).err() ?? { assert false; return }
+    assert e_round.kind == .UnsupportedEntity
+    // The cylinder's own edges come first, so the arc of the floor is edge #300.
+    assert e_round.record_id == 300u64 && e_round.target_id == .Some(14u64) && e_round.detail == "IFCCIRCLE"
+
+    // The same with the corner cut off straight: only the cylinder is left, and it is skipped.
+    let cut = ifc_mesh_test_advanced("IFC4", round_corners, round_faces, [])
+    let out_cut = ifc_mesh_test_read(cut, 4u64)?
+    assert out_cut.polygons.len() == 2u64
+    assert ifc_mesh_test_poly_area(out_cut.polygons[0u64]) == 19.5
+    assert ifc_mesh_test_poly_area(out_cut.polygons[1u64]) == 19.5
+
+    // A cylinder that leans, by its own axis or by the room's placement, does cover something.
+    let leaning = cut.replace("#13=IFCDIRECTION((0.,0.,1.));", "#13=IFCDIRECTION((0.,1.,1.));")
+    let e_lean = ifc_mesh_test_read(leaning, 4u64).err() ?? { assert false; return }
+    assert e_lean.kind == .UnsupportedEntity && e_lean.record_id == 800u64
+    assert e_lean.target_id == .Some(11u64) && e_lean.detail == "IFCCYLINDRICALSURFACE"
+    let lying = IfcTransform {
+        x_axis: IfcVec3 { x: 1.0, y: 0.0, z: 0.0 },
+        y_axis: IfcVec3 { x: 0.0, y: 0.0, z: 1.0 },
+        z_axis: IfcVec3 { x: 0.0, y: -1.0, z: 0.0 },
+        origin: IfcVec3 { x: 0.0, y: 0.0, z: 0.0 },
+    }
+    let e_lying = (try read_ifc_mesh_outline(read_step(std.bytes.of_str(cut).view_of())?, 4u64, lying)).err()
+    assert match e_lying { .Some(err) => err.kind == .UnsupportedEntity && err.target_id == .Some(11u64), _ => false }
+
+    // 2. Box with an arched opening in the wall at y = 0. The arc is in an upright face.
+    let arch_corners = ifc_mesh_test_box(6.0, 4.0, 0.0, 3.0)
+    let opening: [(f64, f64, f64); 4] = [(1.0, 0.0, 0.5), (2.0, 0.0, 0.5), (2.0, 0.0, 2.0), (1.0, 0.0, 2.0)]
+    for corner in opening {
+        arch_corners.push(corner)
+    }
+    let arch_faces = ifc_mesh_test_box_faces()
+    arch_faces[2u64].loops.push([8, 11, 10, 9])
+    let out_arch = ifc_mesh_test_read(ifc_mesh_test_advanced("IFC4", arch_corners, arch_faces, [(10, 11)]), 4u64)?
+    assert out_arch.polygons.len() == 2u64
+    assert ifc_mesh_test_poly_area(out_arch.polygons[0u64]) == 24.0
+
+    // 3. The corners of a round floor lie on one line, as those of a wall would. It is still an
+    //    error, and never a face that goes missing: a disc of one edge, a half disc, and a half
+    //    disc with a corner in the middle of its straight side.
+    let across: Vec<(f64, f64, f64)> = [(0.0, 0.0, 1.0), (4.0, 0.0, 1.0), (2.0, 0.0, 1.0)]
+    let disc = ifc_mesh_test_advanced("IFC4", across, ifc_mesh_test_faces([[0]]), [(0, 0)])
+    // Both edges of a half disc join the same two corners, so the second one is added by hand.
+    let half_disc = ifc_mesh_test_advanced("IFC4", across, ifc_mesh_test_faces([[0, 1]]), [(0, 1)]).replace(
+        "#501=IFCORIENTEDEDGE(*,*,#300,.F.);",
+        "#501=IFCORIENTEDEDGE(*,*,#301,.T.);\n#301=IFCEDGECURVE(#201,#200,#401,.T.);\n#401=IFCLINE(#100,#17);",
+    )
+    let split_side = ifc_mesh_test_advanced("IFC4", across, ifc_mesh_test_faces([[0, 2, 1]]), [(0, 1)])
+    assert half_disc.contains("#301=")
+    let round_floors: [str; 3] = [disc, half_disc, split_side]
+    for ifc in round_floors {
+        let err = ifc_mesh_test_read(ifc, 4u64).err() ?? { assert false; return }
+        assert err.kind == .UnsupportedEntity && err.detail == "IFCCIRCLE"
+    }
+}
+
+test "ifc mesh advanced brep errors name the record" {
+    let good = ifc_mesh_test_advanced("IFC4", ifc_mesh_test_box(4.0, 3.0, 0.0, 2.0), ifc_mesh_test_box_faces(), [])
+    // What to change in the box, and the kind, record, target and detail of the error. The floor is
+    // face #800 with loop #600 over edges #300 (corner 0 to 3), #301 (2 to 3 in the file, taken
+    // backwards), #302 (2 to 1) and #303 (0 to 1, taken backwards).
+    let cases: Vec<(str, str, IfcMeshErrorKind, u64, Option<u64>, str)> = [
+        // Missing records, one for each step from the solid to a corner.
+        ("IFCADVANCEDBREP(#1)", "IFCADVANCEDBREP(#999)", .MissingRef, 2, .Some(999), "shell"),
+        ("IFCCLOSEDSHELL((#800,", "IFCCLOSEDSHELL((#999,", .MissingRef, 1, .Some(999), "CfsFaces"),
+        ("IFCADVANCEDFACE((#700),#10", "IFCADVANCEDFACE((#700),#999", .MissingRef, 800, .Some(999), "FaceSurface"),
+        ("IFCADVANCEDFACE((#700)", "IFCADVANCEDFACE((#999)", .MissingRef, 800, .Some(999), "Bounds"),
+        ("BOUND(#600,", "BOUND(#999,", .MissingRef, 700, .Some(999), "Bound"),
+        ("IFCEDGELOOP((#500,", "IFCEDGELOOP((#999,", .MissingRef, 600, .Some(999), "EdgeList"),
+        ("IFCORIENTEDEDGE(*,*,#300,.T.)", "IFCORIENTEDEDGE(*,*,#999,.T.)", .MissingRef, 500, .Some(999), "EdgeElement"),
+        ("#300=IFCEDGECURVE(#200,", "#300=IFCEDGECURVE(#999,", .MissingRef, 300, .Some(999), "IFCVERTEXPOINT"),
+        ("#300=IFCEDGECURVE(#200,#203,#400", "#300=IFCEDGECURVE(#200,#203,#999", .MissingRef, 300, .Some(999), "EdgeGeometry"),
+        ("#200=IFCVERTEXPOINT(#100)", "#200=IFCVERTEXPOINT(#999)", .MissingRef, 200, .Some(999), "IFCCARTESIANPOINT"),
+        ("#401=IFCTRIMMEDCURVE(#15", "#401=IFCTRIMMEDCURVE(#999", .MissingRef, 401, .Some(999), "BasisCurve"),
+        // An edge without corners.
+        ("#300=IFCEDGECURVE(#200,", "#300=IFCEDGECURVE($$,", .UnexpectedValue, 300, .None, "expected #id for EdgeStart"),
+        ("#300=IFCEDGECURVE(#200,#203,", "#300=IFCEDGECURVE(#200,$$,", .UnexpectedValue, 300, .None, "expected #id for EdgeEnd"),
+        ("#200=IFCVERTEXPOINT(#100)", "#200=IFCVERTEX()", .WrongEntity, 300, .Some(200), "IFCVERTEX"),
+        ("#200=IFCVERTEXPOINT(#100)", "#200=IFCVERTEXPOINT(#300)", .WrongEntity, 200, .Some(300), "IFCEDGECURVE"),
+        // Loops that don't close: an edge the wrong way round, one left out, and one of another face.
+        ("#500=IFCORIENTEDEDGE(*,*,#300,.T.)", "#500=IFCORIENTEDEDGE(*,*,#300,.F.)", .OpenLoop, 600, .Some(501), "edge doesn't start where the last one ended"),
+        ("IFCEDGELOOP((#500,#501,", "IFCEDGELOOP((#500,", .OpenLoop, 600, .Some(502), "edge doesn't start where the last one ended"),
+        ("IFCEDGELOOP((#500,#501,#502,#503))", "IFCEDGELOOP((#500,#501,#502))", .OpenLoop, 600, .Some(500), "edge doesn't start where the last one ended"),
+        // Too little.
+        ("IFCEDGELOOP((#500,#501,#502,#503))", "IFCEDGELOOP(())", .TooFewPoints, 600, .None, "IFCEDGELOOP has fewer than 3 straight edges"),
+        ("IFCEDGELOOP((#500,#501,#502,#503))", "IFCEDGELOOP((#500,#900))", .TooFewPoints, 600, .None, "IFCEDGELOOP has fewer than 3 straight edges"),
+        ("IFCADVANCEDFACE((#700)", "IFCADVANCEDFACE(()", .TooFewPoints, 800, .None, "IFCADVANCEDFACE has no bounds"),
+        ("IFCADVANCEDFACE((#700),#10,.T.)", "IFCADVANCEDFACE((#700),#10)", .RecordTooShort, 800, .None, "IFCADVANCEDFACE"),
+        ("IFCADVANCEDBREP(#1)", "IFCADVANCEDBREP()", .RecordTooShort, 2, .None, "IFCADVANCEDBREP"),
+        ("IFCORIENTEDEDGE(*,*,#300,.T.)", "IFCORIENTEDEDGE(#300,.T.)", .RecordTooShort, 500, .None, "IFCORIENTEDEDGE"),
+        // Wrong records and values.
+        ("IFCEDGELOOP((#500,", "IFCEDGELOOP((#300,", .WrongEntity, 600, .Some(300), "IFCEDGECURVE"),
+        ("IFCORIENTEDEDGE(*,*,#300,.T.)", "IFCORIENTEDEDGE(*,*,#500,.T.)", .WrongEntity, 500, .Some(500), "IFCORIENTEDEDGE"),
+        ("IFCORIENTEDEDGE(*,*,#300,.T.)", "IFCORIENTEDEDGE(*,*,#300,.U.)", .UnexpectedValue, 500, .None, "expected .T. or .F. for Orientation"),
+        // What isn't flat or straight.
+        ("BOUND(#600,", "BOUND(#23,", .UnsupportedEntity, 700, .Some(23), "IFCPOLYLOOP"),
+        ("#10=IFCPLANE(#12)", "#10=IFCBSPLINESURFACEWITHKNOTS()", .UnsupportedEntity, 800, .Some(10), "IFCBSPLINESURFACEWITHKNOTS"),
+        ("#402=IFCPOLYLINE((#102,#101))", "#402=IFCPOLYLINE((#102,#106,#101))", .UnsupportedEntity, 302, .Some(402), "IFCPOLYLINE"),
+        ("#402=IFCPOLYLINE((#102,#101))", "#402=IFCELLIPSE(#12,2.,1.)", .UnsupportedEntity, 302, .Some(402), "IFCELLIPSE"),
+    ]
+    for case in cases {
+        let (from, to, kind, record_id, target_id, detail) = case
+        let changed = good.replace(from, to).replace("ENDSEC;\nEND-ISO", "#900=IFCORIENTEDEDGE(*,*,#300,.F.);\nENDSEC;\nEND-ISO")
+        assert good.contains(from)
+        let err = ifc_mesh_test_read(changed, 4u64).err() ?? { assert false; return }
+        assert err.kind == kind
+        assert err.record_id == record_id
+        assert err.target_id == target_id
+        assert err.detail == detail
+    }
+
+    // Each edge may write its corners anew, rounded a little differently, but not elsewhere.
+    let own_corner = good.replace("#300=IFCEDGECURVE(#200,", "#901=IFCCARTESIANPOINT((0.000001,0.,0.));\n#902=IFCVERTEXPOINT(#901);\n#300=IFCEDGECURVE(#902,")
+    assert ifc_mesh_test_read(own_corner, 4u64)?.polygons.len() == 2u64
+    let too_far = own_corner.replace("0.000001", "0.001")
+    assert match ifc_mesh_test_read(too_far, 4u64).err() { .Some(err) => err.kind == .OpenLoop, _ => false }
 }

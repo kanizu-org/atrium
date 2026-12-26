@@ -1,8 +1,8 @@
 namespace plasma
 
-// IFC 3D mesh outline reader (seen from above) for faceted breps, triangulated and polygonal
-// face sets, shell-based and face-based surface models, and mapped items (ISO 16739: IFC2X3,
-// IFC4, IFC4X3).
+// IFC 3D mesh outline reader (seen from above) for faceted breps, advanced breps with flat faces,
+// triangulated and polygonal face sets, shell-based and face-based surface models, and mapped
+// items (ISO 16739: IFC2X3, IFC4, IFC4X3).
 //
 // Reads an already-parsed `StepFile` using `IfcTransform` from `ifc_place.blood` and returns
 // `IfcPolygon2D` pieces from `ifc_outline.blood`, without modifying `step.blood`, `lib.blood`,
@@ -36,20 +36,27 @@ pub enum IfcMeshErrorKind {
     /// `IFCEXTRUDEDAREASOLID` or `IFCBOOLEANCLIPPINGRESULT`). `target_id` and `detail` name the
     /// other record and its uppercase STEP entity name.
     MixedShapeItem
-    /// An unsupported curved/boolean/non-mesh entity (`IFCADVANCEDBREP`, `IFCADVANCEDFACE`,
-    /// `IFCTRIANGULATEDIRREGULARNETWORK`, `IFCBOOLEANRESULT`, `IFCBOOLEANCLIPPINGRESULT`,
-    /// non-`IFCPOLYLOOP` face bound, or non-mesh-only `'Body'`). `target_id` and `detail` name
-    /// the record and its entity name.
+    /// An unsupported curved/boolean/non-mesh entity (`IFCTRIANGULATEDIRREGULARNETWORK`,
+    /// `IFCBOOLEANRESULT`, `IFCBOOLEANCLIPPINGRESULT`, a bound of an `IFCFACE` that isn't an
+    /// `IFCPOLYLOOP`, a bound of an `IFCADVANCEDFACE` that isn't an `IFCEDGELOOP`, the surface of
+    /// an `IFCADVANCEDFACE` that is neither flat nor an upright cylinder, the curve of an edge that
+    /// isn't straight, or non-mesh-only `'Body'`). `target_id` and `detail` name the record and its
+    /// entity name.
     UnsupportedEntity
     /// A 1-based point index in `CoordIndex`, `InnerCoordIndices`, or `PnIndex` is `<= 0` or
     /// exceeds the referenced list length.
     IndexOutOfRange
-    /// A face loop (`IFCPOLYLOOP`, `IFCTRIANGULATEDFACESET` triple, `IFCINDEXEDPOLYGONALFACE`
-    /// outer or inner ring) has fewer than 3 points, or an `IFCFACE` has no bounds.
+    /// A face loop (`IFCPOLYLOOP`, `IFCEDGELOOP` of straight edges, `IFCTRIANGULATEDFACESET`
+    /// triple, `IFCINDEXEDPOLYGONALFACE` outer or inner ring) has fewer than 3 points, or an
+    /// `IFCFACE` or `IFCADVANCEDFACE` has no bounds.
     TooFewPoints
+    /// An edge of an `IFCEDGELOOP` doesn't start where the edge before it ended. `record_id` is the
+    /// loop, and `target_id` the `IFCORIENTEDEDGE` that starts elsewhere.
+    OpenLoop
     /// The mesh had no faces, or all faces were upright (zero coverage seen from above).
     DegenerateMesh
-    /// An `IFCMAPPEDITEM` transform failed to resolve.
+    /// The transform of an `IFCMAPPEDITEM` or the position of an `IFCCYLINDRICALSURFACE` failed to
+    /// resolve.
     PlacementError
     /// An `IFCMAPPEDITEM` chain looped back on itself or exceeded `IFC_MESH_MAX_DEPTH`.
     Cycle
@@ -79,7 +86,8 @@ pub struct IfcMeshError {
 /// seen from above, placed by `placement` (`IfcTransform` from `ifc_place.blood`).
 ///
 /// Supports `IFCFACETEDBREP`, `IFCFACETEDBREPWITHVOIDS` (outer shell only; interior voids are
-/// omitted because they cannot be seen from above), `IFCTRIANGULATEDFACESET`,
+/// omitted because they cannot be seen from above), `IFCADVANCEDBREP` and
+/// `IFCADVANCEDBREPWITHVOIDS` as far as their faces are flat, `IFCTRIANGULATEDFACESET`,
 /// `IFCPOLYGONALFACESET` (with `IFCINDEXEDPOLYGONALFACE` and `IFCINDEXEDPOLYGONALFACEWITHVOIDS`),
 /// `IFCSHELLBASEDSURFACEMODEL`, and `IFCFACEBASEDSURFACEMODEL`, unwrapping `IFCMAPPEDITEM` via
 /// `read_ifc_mapped_item`.
@@ -88,10 +96,14 @@ pub struct IfcMeshError {
 /// - Upright (vertical) faces are skipped; all non-upright faces (floor, ceiling, sloped) are
 ///   returned regardless of face orientation so inverted or open meshes produce the same cover.
 /// - Slightly bent faces whose 2D projection crosses itself are passed through intact.
+/// - An `IFCADVANCEDFACE` on an `IFCPLANE` with straight edges is a face like any other. One on an
+///   upright `IFCCYLINDRICALSURFACE` covers nothing from above and is skipped. Every other surface,
+///   and a curved edge of a face that isn't upright, fails with `IfcMeshErrorKind.UnsupportedEntity`.
+///   A face with curved edges only counts as upright when its corners, without the curves, show it.
 /// - `min_z` is computed strictly over 3D points referenced by at least one face.
 /// - Mixing a mesh item with a non-mesh item in `'Body'` fails with `IfcMeshErrorKind.MixedShapeItem`
-///   naming the other record. Curved faces (`IFCADVANCEDBREP`, `IFCADVANCEDFACE`),
-///   `IFCTRIANGULATEDIRREGULARNETWORK`, and boolean cuts fail with `IfcMeshErrorKind.UnsupportedEntity`.
+///   naming the other record. `IFCTRIANGULATEDIRREGULARNETWORK` and boolean cuts fail with
+///   `IfcMeshErrorKind.UnsupportedEntity`.
 pub fn read_ifc_mesh_outline(
     file: StepFile,
     shape_id: u64,
@@ -196,6 +208,14 @@ pub fn read_ifc_mesh_outline(
 /// (collinear in XY, zero area seen from above). Unit-independent (`1e-9 * 2D span`).
 const IFC_MESH_UPRIGHT_REL_TOL: f64 = 1.0e-9
 const IFC_MESH_POINT_EPS: f64 = 1.0e-12
+/// How far apart two edges of an `IFCEDGELOOP` may meet, as a part of the loop's size. Files that
+/// write a corner once per edge round it each time.
+const IFC_MESH_EDGE_GAP_REL_TOL: f64 = 1.0e-6
+/// How far from vertical the axis of a cylinder may lean (horizontal part over vertical part).
+const IFC_MESH_AXIS_REL_TOL: f64 = 1.0e-6
+/// How far the corners of a flat face with curved edges must be from a straight line, as a part of
+/// their extent, before they say which way the face lies.
+const IFC_MESH_CORNER_SPREAD_REL_TOL: f64 = 1.0e-3
 
 @derive(Eq)
 priv struct IfcMeshLeaf {
@@ -209,6 +229,19 @@ priv struct IfcMeshAcc {
     polygons: Vec<IfcPolygon2D>
     has_z: bool
     min_z: f64
+}
+
+/// The curve of an edge that isn't straight, and the edge it belongs to.
+priv struct IfcMeshCurve {
+    edge_id: u64
+    curve_id: u64
+    name: str
+}
+
+/// Corners of an `IFCADVANCEDFACE` over all its loops, and the first curved edge if there is one.
+priv struct IfcMeshEdgeAcc {
+    corners: Vec<IfcVec3>
+    curve: Option<IfcMeshCurve>
 }
 
 priv fn ifc_mesh_err(kind: IfcMeshErrorKind, record_id: u64, detail: str) -> IfcMeshError {
@@ -253,6 +286,8 @@ priv fn ifc_mesh_eq_ascii_ci(a: str, lower_target: str) -> bool {
 priv fn ifc_mesh_is_supported_mesh_name(name: str) -> bool {
     name == "IFCFACETEDBREP"
         || name == "IFCFACETEDBREPWITHVOIDS"
+        || name == "IFCADVANCEDBREP"
+        || name == "IFCADVANCEDBREPWITHVOIDS"
         || name == "IFCTRIANGULATEDFACESET"
         || name == "IFCPOLYGONALFACESET"
         || name == "IFCSHELLBASEDSURFACEMODEL"
@@ -491,15 +526,15 @@ priv fn ifc_mesh_read_leaf(
     mut acc: IfcMeshAcc,
 ) -> () fails { IfcMeshError } {
     let rec = ifc_mesh_find_single(file, item_id, item_id, "mesh item")?
-    if rec.name == "IFCFACETEDBREP" {
+    if rec.name == "IFCFACETEDBREP" || rec.name == "IFCADVANCEDBREP" {
         if rec.values.len() < 1u64 {
-            fail ifc_mesh_err(.RecordTooShort, item_id, "IFCFACETEDBREP")
+            fail ifc_mesh_err(.RecordTooShort, item_id, rec.name)
         }
         let outer_id = ifc_mesh_expect_ref(rec.values[0u64], item_id, "Outer")?
         ifc_mesh_read_shell(file, item_id, outer_id, true, false, transform, mut acc)?
-    } else if rec.name == "IFCFACETEDBREPWITHVOIDS" {
+    } else if rec.name == "IFCFACETEDBREPWITHVOIDS" || rec.name == "IFCADVANCEDBREPWITHVOIDS" {
         if rec.values.len() < 2u64 {
-            fail ifc_mesh_err(.RecordTooShort, item_id, "IFCFACETEDBREPWITHVOIDS")
+            fail ifc_mesh_err(.RecordTooShort, item_id, rec.name)
         }
         // Only Outer (position 1) is projected; Voids (position 2) are interior cavities not visible from above.
         let outer_id = ifc_mesh_expect_ref(rec.values[0u64], item_id, "Outer")?
@@ -621,6 +656,177 @@ priv fn ifc_mesh_read_polyloop(
     pts
 }
 
+/// Whether an `IFCADVANCEDFACE` lies on a plane. `false` is an upright cylinder, which covers
+/// nothing from above. Any other surface is an error.
+priv fn ifc_mesh_is_flat_surface(
+    file: StepFile,
+    face_id: u64,
+    surface_id: u64,
+    transform: IfcTransform,
+) -> bool fails { IfcMeshError } {
+    let rec = ifc_mesh_find_single(file, face_id, surface_id, "FaceSurface")?
+    if rec.name == "IFCPLANE" {
+        // Its position isn't needed: the corners say where the face lies.
+        return true
+    }
+    if rec.name != "IFCCYLINDRICALSURFACE" {
+        fail ifc_mesh_ref_err(.UnsupportedEntity, face_id, surface_id, rec.name)
+    }
+    if rec.values.len() < 2u64 {
+        fail ifc_mesh_err(.RecordTooShort, surface_id, "IFCCYLINDRICALSURFACE")
+    }
+    let position_id = ifc_mesh_expect_ref(rec.values[0u64], surface_id, "Position")?
+    let prec = ifc_mesh_find_single(file, surface_id, position_id, "Position")?
+    if prec.name != "IFCAXIS2PLACEMENT3D" {
+        fail ifc_mesh_ref_err(.WrongEntity, surface_id, position_id, prec.name)
+    }
+    let position = match try read_ifc_axis_placement(file, position_id) {
+        .Ok(t) => t,
+        .Err(e) => fail ifc_mesh_from_place_err(e),
+    }
+    let axis = transform.apply_direction(position.z_axis)
+    let lean = (axis.x * axis.x + axis.y * axis.y).sqrt()
+    if !(lean <= IFC_MESH_AXIS_REL_TOL * axis.z.abs()) {
+        fail ifc_mesh_ref_err(.UnsupportedEntity, face_id, surface_id, "IFCCYLINDRICALSURFACE")
+    }
+    false
+}
+
+/// The curve of an `IFCEDGECURVE` when it isn't straight: anything but an `IFCLINE`, an
+/// `IFCTRIMMEDCURVE` of one, or an `IFCPOLYLINE` with two points. For another trimmed curve it is
+/// the curve that was trimmed.
+priv fn ifc_mesh_find_bend(
+    file: StepFile,
+    edge_id: u64,
+    curve_id: u64,
+) -> Option<IfcMeshCurve> fails { IfcMeshError } {
+    let rec = ifc_mesh_find_single(file, edge_id, curve_id, "EdgeGeometry")?
+    if rec.name == "IFCLINE" {
+        return .None
+    }
+    if rec.name == "IFCTRIMMEDCURVE" {
+        if rec.values.len() < 5u64 {
+            fail ifc_mesh_err(.RecordTooShort, curve_id, "IFCTRIMMEDCURVE")
+        }
+        let basis_id = ifc_mesh_expect_ref(rec.values[0u64], curve_id, "BasisCurve")?
+        let basis = ifc_mesh_find_single(file, curve_id, basis_id, "BasisCurve")?
+        if basis.name == "IFCLINE" {
+            return .None
+        }
+        return .Some(IfcMeshCurve { edge_id, curve_id: basis_id, name: basis.name.clone() })
+    }
+    if rec.name == "IFCPOLYLINE" {
+        if rec.values.len() < 1u64 {
+            fail ifc_mesh_err(.RecordTooShort, curve_id, "IFCPOLYLINE")
+        }
+        if ifc_mesh_expect_ref_list(rec.values[0u64], curve_id, "Points")?.len() == 2u64 {
+            return .None
+        }
+    }
+    .Some(IfcMeshCurve { edge_id, curve_id, name: rec.name.clone() })
+}
+
+/// The point of an `IFCVERTEXPOINT`, placed by `transform`.
+priv fn ifc_mesh_read_vertex(
+    file: StepFile,
+    edge_id: u64,
+    vertex_id: u64,
+    transform: IfcTransform,
+) -> IfcVec3 fails { IfcMeshError } {
+    let rec = ifc_mesh_find_single(file, edge_id, vertex_id, "IFCVERTEXPOINT")?
+    if rec.name != "IFCVERTEXPOINT" {
+        fail ifc_mesh_ref_err(.WrongEntity, edge_id, vertex_id, rec.name)
+    }
+    if rec.values.len() < 1u64 {
+        fail ifc_mesh_err(.RecordTooShort, vertex_id, "IFCVERTEXPOINT")
+    }
+    let point_id = ifc_mesh_expect_ref(rec.values[0u64], vertex_id, "VertexGeometry")?
+    let p3 = transform.apply_point(ifc_mesh_read_cartesian_point_3d(file, vertex_id, point_id)?)
+    if !p3.x.is_finite() || !p3.y.is_finite() || !p3.z.is_finite() {
+        fail ifc_mesh_err(.UnexpectedValue, vertex_id, "non-finite transformed point")
+    }
+    p3
+}
+
+/// Reads an `IFCEDGELOOP` as the corners where its edges start. A loop with a curved edge may have
+/// fewer than 3 corners: `edges.curve` then says so, and the caller decides about the face.
+priv fn ifc_mesh_read_edge_loop(
+    file: StepFile,
+    bound_id: u64,
+    loop_id: u64,
+    transform: IfcTransform,
+    mut edges: IfcMeshEdgeAcc,
+    mut acc: IfcMeshAcc,
+) -> Vec<IfcPoint2D> fails { IfcMeshError } {
+    let rec = ifc_mesh_find_single(file, bound_id, loop_id, "Bound")?
+    if rec.name != "IFCEDGELOOP" {
+        fail ifc_mesh_ref_err(.UnsupportedEntity, bound_id, loop_id, rec.name)
+    }
+    if rec.values.len() < 1u64 {
+        fail ifc_mesh_err(.RecordTooShort, loop_id, "IFCEDGELOOP")
+    }
+    let oriented_ids = ifc_mesh_expect_ref_list(rec.values[0u64], loop_id, "EdgeList")?
+    let starts = Vec.with_capacity<IfcVec3>(oriented_ids.len())
+    let ends = Vec.with_capacity<IfcVec3>(oriented_ids.len())
+    let has_curve = false
+    for oid in oriented_ids {
+        let orec = ifc_mesh_find_single(file, loop_id, oid, "EdgeList")?
+        if orec.name != "IFCORIENTEDEDGE" {
+            fail ifc_mesh_ref_err(.WrongEntity, loop_id, oid, orec.name)
+        }
+        if orec.values.len() < 4u64 {
+            fail ifc_mesh_err(.RecordTooShort, oid, "IFCORIENTEDEDGE")
+        }
+        let edge_id = ifc_mesh_expect_ref(orec.values[2u64], oid, "EdgeElement")?
+        let forward = ifc_mesh_expect_bool_enum(orec.values[3u64], oid, "Orientation")?
+
+        let erec = ifc_mesh_find_single(file, oid, edge_id, "EdgeElement")?
+        if erec.name != "IFCEDGECURVE" {
+            fail ifc_mesh_ref_err(.WrongEntity, oid, edge_id, erec.name)
+        }
+        if erec.values.len() < 4u64 {
+            fail ifc_mesh_err(.RecordTooShort, edge_id, "IFCEDGECURVE")
+        }
+        let from_id = ifc_mesh_expect_ref(erec.values[0u64], edge_id, "EdgeStart")?
+        let to_id = ifc_mesh_expect_ref(erec.values[1u64], edge_id, "EdgeEnd")?
+        let curve_id = ifc_mesh_expect_ref(erec.values[2u64], edge_id, "EdgeGeometry")?
+        let from = ifc_mesh_read_vertex(file, edge_id, from_id, transform)?
+        let to = ifc_mesh_read_vertex(file, edge_id, to_id, transform)?
+        // SameSense is about the curve and says nothing about the corners.
+        starts.push(if forward { from } else { to })
+        ends.push(if forward { to } else { from })
+
+        if ifc_mesh_find_bend(file, edge_id, curve_id)? is .Some(bend) {
+            has_curve = true
+            if edges.curve is .None {
+                edges.curve = .Some(bend.clone())
+            }
+        }
+    }
+
+    let n = starts.len()
+    let max_gap = IFC_MESH_EDGE_GAP_REL_TOL * ifc_mesh_extent(starts.view_of())
+    for i in 0u64..n {
+        let next = (i + 1u64) % n
+        let a = ends[i]
+        let b = starts[next]
+        if (a.x - b.x).abs() > max_gap || (a.y - b.y).abs() > max_gap || (a.z - b.z).abs() > max_gap {
+            fail ifc_mesh_ref_err(.OpenLoop, loop_id, oriented_ids[next], "edge doesn't start where the last one ended")
+        }
+    }
+    if n < 3u64 && !has_curve {
+        fail ifc_mesh_err(.TooFewPoints, loop_id, "IFCEDGELOOP has fewer than 3 straight edges")
+    }
+
+    let pts = Vec.with_capacity<IfcPoint2D>(n)
+    for p3 in starts {
+        ifc_mesh_record_z(mut acc, p3.z)
+        edges.corners.push(p3)
+        pts.push(IfcPoint2D { x: p3.x, y: p3.y })
+    }
+    pts
+}
+
 priv fn ifc_mesh_read_face(
     file: StepFile,
     shell_id: u64,
@@ -629,22 +835,27 @@ priv fn ifc_mesh_read_face(
     mut acc: IfcMeshAcc,
 ) -> () fails { IfcMeshError } {
     let rec = ifc_mesh_find_single(file, shell_id, face_id, "CfsFaces")?
-    if rec.name == "IFCADVANCEDFACE" {
-        fail ifc_mesh_ref_err(.UnsupportedEntity, face_id, face_id, "IFCADVANCEDFACE")
-    }
-    if rec.name != "IFCFACE" {
+    let is_advanced = rec.name == "IFCADVANCEDFACE"
+    if !is_advanced && rec.name != "IFCFACE" {
         fail ifc_mesh_ref_err(.WrongEntity, shell_id, face_id, rec.name)
     }
-    if rec.values.len() < 1u64 {
-        fail ifc_mesh_err(.RecordTooShort, face_id, "IFCFACE")
+    if rec.values.len() < (if is_advanced { 3u64 } else { 1u64 }) {
+        fail ifc_mesh_err(.RecordTooShort, face_id, rec.name)
+    }
+    if is_advanced {
+        let surface_id = ifc_mesh_expect_ref(rec.values[1u64], face_id, "FaceSurface")?
+        if !ifc_mesh_is_flat_surface(file, face_id, surface_id, transform)? {
+            return
+        }
     }
     let bound_ids = ifc_mesh_expect_ref_list(rec.values[0u64], face_id, "Bounds")?
     if bound_ids.len() == 0u64 {
-        fail ifc_mesh_err(.TooFewPoints, face_id, "IFCFACE has no bounds")
+        fail ifc_mesh_err(.TooFewPoints, face_id, "${rec.name} has no bounds")
     }
 
     let outer_ring: Option<Vec<IfcPoint2D>> = .None
     let inner_rings: Vec<Vec<IfcPoint2D>> = []
+    let edges = IfcMeshEdgeAcc { corners: [], curve: .None }
     for bid in bound_ids {
         let brec = ifc_mesh_find_single(file, face_id, bid, "Bounds")?
         let is_outer = if brec.name == "IFCFACEOUTERBOUND" {
@@ -660,15 +871,29 @@ priv fn ifc_mesh_read_face(
         let loop_id = ifc_mesh_expect_ref(brec.values[0u64], bid, "Bound")?
         // Validate Orientation (.T. / .F.) per schema, but do not trust it for 2D winding.
         let _ = ifc_mesh_expect_bool_enum(brec.values[1u64], bid, "Orientation")?
-        let ring = ifc_mesh_read_polyloop(file, bid, loop_id, transform, mut acc)?
+        let ring = if is_advanced {
+            ifc_mesh_read_edge_loop(file, bid, loop_id, transform, mut edges, mut acc)?
+        } else {
+            ifc_mesh_read_polyloop(file, bid, loop_id, transform, mut acc)?
+        }
         if is_outer {
             if outer_ring is .Some(_) {
-                fail ifc_mesh_err(.UnexpectedValue, face_id, "IFCFACE has multiple IFCFACEOUTERBOUND records")
+                fail ifc_mesh_err(.UnexpectedValue, face_id, "${rec.name} has multiple IFCFACEOUTERBOUND records")
             }
             outer_ring = .Some(move ring)
         } else {
             inner_rings.push(move ring)
         }
+    }
+
+    if edges.curve is .Some(bend) {
+        // The corners are only part of the outline here, so the face can't be given. It isn't
+        // missed if it is upright, but corners on one line, such as the two of a half disc, fit a
+        // flat face as well as an upright one.
+        if ifc_mesh_is_upright_flat(edges.corners.view_of()) {
+            return
+        }
+        fail ifc_mesh_ref_err(.UnsupportedEntity, bend.edge_id, bend.curve_id, bend.name)
     }
 
     match outer_ring {
@@ -932,6 +1157,55 @@ priv fn ifc_mesh_is_upright_ring(pts: [IfcPoint2D]) -> bool {
         }
     }
     max_perp <= IFC_MESH_UPRIGHT_REL_TOL * span
+}
+
+/// The largest extent of the points along any of the three axes.
+priv fn ifc_mesh_extent(pts: [IfcVec3]) -> f64 {
+    if pts.len() == 0u64 {
+        return 0.0
+    }
+    let lo = pts[0u64]
+    let hi = lo
+    for p in pts {
+        lo = IfcVec3 { x: lo.x.min(p.x), y: lo.y.min(p.y), z: lo.z.min(p.z) }
+        hi = IfcVec3 { x: hi.x.max(p.x), y: hi.y.max(p.y), z: hi.z.max(p.z) }
+    }
+    (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z)
+}
+
+/// Whether the corners of a flat face show on their own that it is upright: they lie on one line
+/// seen from above, and not on one line in space.
+priv fn ifc_mesh_is_upright_flat(corners: [IfcVec3]) -> bool {
+    let flat = Vec.with_capacity<IfcPoint2D>(corners.len())
+    for p in corners {
+        flat.push(IfcPoint2D { x: p.x, y: p.y })
+    }
+    if corners.len() < 3u64 || !ifc_mesh_is_upright_ring(flat.view_of()) {
+        return false
+    }
+    let p0 = corners[0u64]
+    let far = p0
+    let best_d2 = 0.0
+    for p in corners {
+        let d = IfcVec3 { x: p.x - p0.x, y: p.y - p0.y, z: p.z - p0.z }
+        let d2 = d.x * d.x + d.y * d.y + d.z * d.z
+        if d2 > best_d2 {
+            best_d2 = d2
+            far = p
+        }
+    }
+    let b = IfcVec3 { x: far.x - p0.x, y: far.y - p0.y, z: far.z - p0.z }
+    for p in corners {
+        let d = IfcVec3 { x: p.x - p0.x, y: p.y - p0.y, z: p.z - p0.z }
+        let cx = d.y * b.z - d.z * b.y
+        let cy = d.z * b.x - d.x * b.z
+        let cz = d.x * b.y - d.y * b.x
+        // The cross product is the distance from the line times its length.
+        if (cx * cx + cy * cy + cz * cz).sqrt() > IFC_MESH_CORNER_SPREAD_REL_TOL * best_d2 {
+            return true
+        }
+    }
+    false
 }
 
 priv fn ifc_mesh_close_oriented_ring(move pts: Vec<IfcPoint2D>, want_ccw: bool) -> Vec<IfcPoint2D> {

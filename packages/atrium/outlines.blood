@@ -188,6 +188,7 @@ priv fn outline_mesh_error_reason(e: plasma.IfcMeshError) -> str {
         plasma.IfcMeshErrorKind.UnsupportedEntity => "unsupported:${e.detail}",
         plasma.IfcMeshErrorKind.IndexOutOfRange => "index_out_of_range",
         plasma.IfcMeshErrorKind.TooFewPoints => "too_few_points",
+        plasma.IfcMeshErrorKind.OpenLoop => "open_loop",
         plasma.IfcMeshErrorKind.DegenerateMesh => "degenerate_shape",
         plasma.IfcMeshErrorKind.PlacementError => "placement_error",
         plasma.IfcMeshErrorKind.Cycle => "cycle",
