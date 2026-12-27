@@ -33,6 +33,8 @@ Kanizu is compared on results, speed and size only. Its code is older, does more
 
 ## All parts side by side
 
+This table preserves the December 2026 scores. Its counts include small timing differences and predate the distance comparison. For new measurements, use the [workloads, seeds and reporting rules](WORKLOADS.md).
+
 How Blood compares with plain Rust. 1 means the same, and below 1 means that Blood takes less. The speeds were measured again for this table on 2026-12-26, all on one shared 4-core cloud machine (Intel Xeon at 2.30 GHz) with Blood 0.0.23 and Rust 1.100.1. Each is the middle of three whole runs, from the best job of the part to the worst.
 
 | Part | Time | Library size | Tokens to write it | Tokens to change it | Compiler stops while writing, Blood and Rust | Agents right |
@@ -79,7 +81,7 @@ Counted scores come out of a script. Judged ones are someone's opinion and are m
 | | Score | How | Kind |
 |---|---|---|---|
 | **Results** | Acceptance cases passed | The same cases in both languages, checked against an independent library | Counted |
-| **Speed** | Time per item, on one thread unless the part is about more | `run.sh`: same input, versions take turns, fastest of 15 | Counted |
+| **Speed** | Time per item, on one thread unless the part is about more | Same input, [median and range over three runs](WORKLOADS.md) of `run.sh` | Counted |
 | **Size** | Stripped shared library | `run.sh` | Counted |
 | **Code** | Hidden cases passed, times the compiler stopped the agent before its tests first passed, tokens, tool calls, lines of code | `ease/trial.py`, task `write`: a fresh agent writes the part from the spec | Counted |
 | **Build** | Seconds to check and lint, with an empty cache and after an edit | `ease/times.py` | Counted |
@@ -104,10 +106,12 @@ Counted scores come out of a script. Judged ones are someone's opinion and are m
 3. Write both versions. Plant 10 or more small bugs, the same in both, in `mutants.py`. The acceptance cases must catch all of them.
 4. Write `starter/`, and `change/` with a change, questions and their answers.
    A part can also have the task `hunt`: find a fault from a user's complaint. Its faults are in `hunt/faults.py`, and `trial.py new PART hunt LANGUAGE FOLDER --fault NAME` plants one. A part of several files lists them in `source`, and the packages it depends on in `needs`. [`cover/`](cover/) is the pattern for both.
-5. Run the speed and build scores with nothing else running:
+5. Document the input distribution and seed in [WORKLOADS.md](WORKLOADS.md). Keep timing details separate from the `SPEC.md` that agents get in the writing trials. Run speed and build scores with nothing else running. Save each speed log separately.
 
    ```sh
-   ./compare/PART/run.sh
+   ./compare/PART/run.sh > speed-1.txt
+   ./compare/PART/run.sh > speed-2.txt
+   ./compare/PART/run.sh > speed-3.txt
    python3 compare/ease/times.py PART
    ```
 
